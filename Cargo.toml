@@ -668,6 +668,7 @@ nanoid = "0.4"
 nbformat = "3.0.0"
 nix = "0.30"
 nucleo = { package = "nucleo-matcher", version = "0.3" }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
@@ -728,6 +729,7 @@ pulldown-cmark = { version = "0.13.0", default-features = false }
 quick-xml = "0.41"
 quote = "1.0.9"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
+raw-window-handle = "0.6"
 rayon = "1.8"
 regex = { version = "1.5", default-features = false, features = ["std", "perf"] }
 # WARNING: If you change this, you must also publish a new version of zed-reqwest to crates.io

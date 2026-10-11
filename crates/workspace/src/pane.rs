@@ -9,9 +9,11 @@ use crate::{
         PreviewTabsSettings, ProjectItemKind, SaveOptions, ShowCloseButton, ShowDiagnostics,
         TabContentParams, TabTooltipContent, WeakItemHandle,
     },
-    move_item,
+    move_item, move_window_on_drag,
     notifications::NotifyResultExt,
+    title_bar_area, title_bar_in_status_bar,
     toolbar::Toolbar,
+    traffic_light_row, traffic_lights_overlay_workspace,
     workspace_settings::{AutosaveSetting, FocusFollowsMouse, TabBarSettings, WorkspaceSettings},
 };
 use anyhow::Result;
@@ -3582,6 +3584,30 @@ impl Pane {
         }
     }
 
+    /// Whether this pane's header is the one the traffic lights sit in: the top-left pane, unless
+    /// the left dock covers that corner, or the pane the zoom overlay shows over everything.
+    fn holds_traffic_lights(&self, window: &Window, cx: &Context<Pane>) -> bool {
+        traffic_lights_overlay_workspace(window, cx)
+            && self.workspace.upgrade().is_some_and(|workspace| {
+                let workspace = workspace.read(cx);
+                if workspace.centered_traffic_light_row(Some((self, cx.entity_id())), cx) {
+                    return false;
+                }
+                let this = cx.entity();
+                // The zoom overlay covers the left dock too, so a zoomed pane needs the spacer
+                // whatever the dock shows.
+                let zoomed = workspace.zoomed.as_ref() == Some(&this.downgrade().into());
+                let maximized = workspace
+                    .maximized_pane
+                    .as_ref()
+                    .and_then(|pane| pane.upgrade())
+                    .is_some_and(|pane| pane == this);
+                zoomed
+                    || ((maximized || workspace.center.first_pane() == this)
+                        && workspace.left_dock.read(cx).visible_panel().is_none())
+            })
+    }
+
     fn configure_tab_bar_start(
         &mut self,
         tab_bar: TabBar,
@@ -3590,7 +3616,15 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> TabBar {
+        let traffic_light_spacer = self.holds_traffic_lights(window, cx);
         tab_bar
+            .when(traffic_light_spacer, |tab_bar| {
+                tab_bar.start_child(
+                    title_bar_area(div().id("traffic-light-spacer"), window, cx)
+                        .h_full()
+                        .w(px(ui::utils::TRAFFIC_LIGHT_PADDING)),
+                )
+            })
             .when(
                 self.display_nav_history_buttons.unwrap_or_default(),
                 |tab_bar| {
@@ -3646,7 +3680,7 @@ impl Pane {
                             .border_color(cx.theme().colors().border)
                     })
             }))
-            .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx));
+            .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, window, cx));
         tab_bar.into_any_element()
     }
 
@@ -3675,7 +3709,7 @@ impl Pane {
                     .overflow_x_scroll()
                     .w_full()
                     .children(pinned_tabs)
-                    .child(self.render_pinned_tab_bar_drop_target(cx)),
+                    .child(self.render_pinned_tab_bar_drop_target(window, cx)),
             );
         v_flex()
             .w_full()
@@ -3685,6 +3719,7 @@ impl Pane {
                 TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
                     unpinned_tabs,
                     tab_count,
+                    window,
                     cx,
                 )),
             )
@@ -3695,6 +3730,7 @@ impl Pane {
         &mut self,
         unpinned_tabs: Vec<AnyElement>,
         tab_count: usize,
+        window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement {
         h_flex()
@@ -3706,16 +3742,20 @@ impl Pane {
                 this.suppress_scroll = true;
             }))
             .children(unpinned_tabs)
-            .child(self.render_tab_bar_drop_target(tab_count, cx))
+            .child(self.render_tab_bar_drop_target(tab_count, window, cx))
     }
 
     fn render_tab_bar_drop_target(
         &self,
         tab_count: usize,
+        window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement {
         div()
             .id("tab_bar_drop_target")
+            .when(title_bar_in_status_bar(cx), |this| {
+                move_window_on_drag(this, window, cx)
+            })
             .min_w_6()
             .h(Tab::container_height(cx))
             .flex_grow_1()
@@ -3756,9 +3796,16 @@ impl Pane {
             }))
     }
 
-    fn render_pinned_tab_bar_drop_target(&self, cx: &mut Context<Pane>) -> impl IntoElement {
+    fn render_pinned_tab_bar_drop_target(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) -> impl IntoElement {
         div()
             .id("pinned_tabs_border")
+            .when(title_bar_in_status_bar(cx), |this| {
+                move_window_on_drag(this, window, cx)
+            })
             .debug_selector(|| "pinned_tabs_border".into())
             .min_w_6()
             .h(Tab::container_height(cx))
@@ -4435,6 +4482,11 @@ impl Render for Pane {
             let project = project.read(cx);
             project.is_local() || project.is_via_wsl(cx)
         };
+        let has_tab_bar = self.active_item().is_some() && display_tab_bar;
+        // Without a tab bar to hold the traffic-light spacer, the top-left pane gets a tab-bar-high
+        // header of its own so the lights keep off its toolbar and content.
+        let traffic_light_header = (!has_tab_bar && self.holds_traffic_lights(window, cx))
+            .then(|| traffic_light_row(window, cx));
 
         v_flex()
             .key_context(key_context)
@@ -4598,9 +4650,10 @@ impl Render for Pane {
                     cx.propagate();
                 }
             }))
-            .when(self.active_item().is_some() && display_tab_bar, |pane| {
+            .when(has_tab_bar, |pane| {
                 pane.child((self.render_tab_bar.clone())(self, window, cx))
             })
+            .children(traffic_light_header)
             .child({
                 let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
                 // main content
