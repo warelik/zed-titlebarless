@@ -324,6 +324,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
         .and_then(parse_pixel_position_env_var)
 });
 
+/// Whether the title bar's contents live in the status bar. Only macOS supports this: Windows and
+/// Linux draw their window controls in the title bar, so it has to stay there.
+pub fn title_bar_in_status_bar(cx: &App) -> bool {
+    cfg!(target_os = "macos")
+        && WorkspaceSettings::get_global(cx).title_bar_to_status_bar
+        && StatusBarSettings::get_global(cx).show
+}
+
+/// Where stock Zed puts the traffic lights; the title bar is centred on them.
+pub const TRAFFIC_LIGHT_INSET: Pixels = px(9.);
+
+/// Without the title bar the traffic lights are centred between the window's top edge and the
+/// bottom border of the tab-height header beside them, as far from the left edge as from the top.
+/// The button size depends on the macOS SDK, so it is only known once the window exists; until
+/// then (and with the title bar in place) they keep the stock inset. The headers' reserved width
+/// (`TRAFFIC_LIGHT_PADDING`) assumes that stock inset, so the centred lights leave up to ~2.5px
+/// more room before the first tab (compact density): not worth reading the live size every frame.
+#[cfg(target_os = "macos")]
+fn update_traffic_light_position(window: &Window, cx: &App) {
+    let inset = match window.traffic_light_size() {
+        Some(button) if title_bar_in_status_bar(cx) => {
+            // A header shorter than the buttons (tiny UI font) would push them off the window.
+            ((ui::Tab::content_height(cx) - button.height) / 2.).max(px(0.))
+        }
+        _ => TRAFFIC_LIGHT_INSET,
+    };
+    window.set_traffic_light_position(point(inset, inset));
+}
+
+/// Whether the system window tab row should render in this window.
+pub fn system_window_tabs_visible(window: &Window, cx: &App) -> bool {
+    let controller = cx.global::<SystemWindowTabController>();
+    (window.tab_bar_visible() || controller.is_visible())
+        && (WorkspaceSettings::get_global(cx).use_system_window_tabs
+            || controller
+                .tabs(window.window_handle().window_id())
+                .is_some_and(|tabs| tabs.len() > 1))
+}
+
+fn relocated_traffic_lights_at_workspace_corner(window: &Window, cx: &App) -> bool {
+    if !title_bar_in_status_bar(cx)
+        || window.is_fullscreen()
+        || window.is_simple_fullscreen()
+        || matches!(
+            WorkspaceSettings::get_global(cx).title_bar_visibility,
+            settings::TitleBarVisibility::Never
+        )
+    {
+        return false;
+    }
+    let sidebar = window
+        .root::<MultiWorkspace>()
+        .flatten()
+        .map(|multi_workspace| multi_workspace.read(cx).sidebar_render_state(cx))
+        .unwrap_or_default();
+    !(sidebar.open && sidebar.side == SidebarSide::Left)
+}
+
+/// Without the title bar the traffic lights overlay the workspace body unless a
+/// higher row or the sidebar beside it holds them.
+pub fn traffic_lights_overlay_workspace(window: &Window, cx: &App) -> bool {
+    relocated_traffic_lights_at_workspace_corner(window, cx)
+        && !system_window_tabs_visible(window, cx)
+}
+
+/// Lets a drag that starts on `element` move the window, as the title bar does.
+#[track_caller]
+pub fn move_window_on_drag(
+    element: Stateful<Div>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let drag_started = window.use_state(cx, |_, _| false);
+    element
+        .on_mouse_down(MouseButton::Left, {
+            let drag_started = drag_started.clone();
+            move |_, _, cx| drag_started.update(cx, |started, _| *started = true)
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let drag_started = drag_started.clone();
+            move |_, _, cx| drag_started.update(cx, |started, _| *started = false)
+        })
+        .on_mouse_down_out({
+            let drag_started = drag_started.clone();
+            move |_, _, cx| drag_started.update(cx, |started, _| *started = false)
+        })
+        .on_mouse_move(move |event, window, cx| {
+            if drag_started.update(cx, |started, _| std::mem::take(started)) && event.dragging() {
+                window.start_window_move();
+            }
+        })
+}
+
+/// Makes `element` an empty stretch of the title bar again: a drag moves the window and a
+/// double-click zooms it. Not for areas whose double-click already does something else.
+#[track_caller]
+pub fn title_bar_area(element: Stateful<Div>, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    move_window_on_drag(element, window, cx).on_click(|event, window, _| {
+        if event.click_count() == 2 {
+            window.titlebar_double_click();
+        }
+    })
+}
+
+/// A tab-bar-high strip that keeps the traffic lights off the content below it, for headers that
+/// have no tab bar of their own to hold the spacer: the left dock, zoomed panels and a top-left
+/// pane that shows no tab bar.
+#[track_caller]
+pub(crate) fn traffic_light_row(window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    title_bar_area(div().id("traffic-light-spacer"), window, cx)
+        .flex_none()
+        .h(ui::Tab::container_height(cx))
+        .bg(cx.theme().colors().tab_bar_background)
+        .border_b_1()
+        .border_color(cx.theme().colors().border)
+}
+
 pub trait TerminalProvider {
     fn spawn(
         &self,
@@ -1687,6 +1804,12 @@ pub struct Workspace {
     /// the window, used to skip title recomputation when unrelated settings
     /// change.
     last_window_title_settings: Option<(String, String)>,
+    /// Last seen `title_bar_in_status_bar`, to notice when it is toggled.
+    title_bar_to_status_bar: bool,
+    /// The header height the traffic lights were last centred in. UI font size shortcuts change
+    /// it without touching the settings.
+    #[cfg(target_os = "macos")]
+    traffic_light_header_height: Pixels,
     dirty_items: HashMap<EntityId, Subscription>,
     active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
     leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
@@ -2077,6 +2200,11 @@ impl Workspace {
 
         let subscriptions = vec![
             cx.observe_window_activation(window, Self::on_window_activation_changed),
+            cx.observe_global::<SystemWindowTabController>(|this, cx| {
+                if this.title_bar_to_status_bar {
+                    cx.notify();
+                }
+            }),
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                 // Settings can only affect the title through these two values,
                 // so skip the recomputation when they are unchanged.
@@ -2091,6 +2219,21 @@ impl Workspace {
                     .map(|(format, separator)| (format.as_str(), separator.as_str()));
                 if last_title_settings != Some(title_settings) {
                     this.update_window_title(window, cx);
+                }
+
+                let title_bar_to_status_bar = title_bar_in_status_bar(cx);
+                let title_bar_toggled = this.title_bar_to_status_bar != title_bar_to_status_bar;
+                this.title_bar_to_status_bar = title_bar_to_status_bar;
+                // The header the buttons are centred in follows the UI font size and density.
+                #[cfg(target_os = "macos")]
+                {
+                    if title_bar_toggled || title_bar_to_status_bar {
+                        this.traffic_light_header_height = ui::Tab::content_height(cx);
+                        update_traffic_light_position(window, cx);
+                    }
+                }
+                if title_bar_toggled {
+                    cx.notify();
                 }
             }),
             cx.subscribe_in(
@@ -2152,6 +2295,13 @@ impl Workspace {
             this.show_initial_notifications(cx);
         });
 
+        #[cfg(target_os = "macos")]
+        {
+            if title_bar_in_status_bar(cx) {
+                update_traffic_light_position(window, cx);
+            }
+        }
+
         let mut center = PaneGroup::new(center_pane.clone());
         center.set_is_center(true);
         center.mark_positions(cx);
@@ -2189,6 +2339,9 @@ impl Workspace {
             window_edited: false,
             last_window_title: None,
             last_window_title_settings: None,
+            title_bar_to_status_bar: title_bar_in_status_bar(cx),
+            #[cfg(target_os = "macos")]
+            traffic_light_header_height: ui::Tab::content_height(cx),
             dirty_items: Default::default(),
             active_call,
             database_id: workspace_id,
@@ -3516,12 +3669,18 @@ impl Workspace {
     }
 
     pub fn set_titlebar_item(&mut self, item: AnyView, _: &mut Window, cx: &mut Context<Self>) {
+        self.status_bar.update(cx, |status_bar, cx| {
+            status_bar
+                .set_titlebar_item(Some((item.clone(), self.titlebar_focus_handle.clone())), cx);
+        });
         self.titlebar_item = Some(item);
         cx.notify();
     }
 
     pub fn clear_titlebar_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.titlebar_item.take().is_some() {
+            self.status_bar
+                .update(cx, |status_bar, cx| status_bar.set_titlebar_item(None, cx));
             if self.titlebar_focus_handle.contains_focused(window, cx) {
                 window.focus(&self.fallback_focus_handle(window, cx), cx);
             }
@@ -9091,6 +9250,25 @@ impl Workspace {
             )
     }
 
+    fn pad_center_pane(&self, cx: &App) -> bool {
+        self.centered_layout && self.center.panes().len() == 1 && self.active_item(cx).is_some()
+    }
+
+    fn pad_zoomed_pane(&self) -> bool {
+        self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none()
+    }
+
+    fn centered_traffic_light_row(&self, cx: &App) -> bool {
+        let left_padding = WorkspaceSettings::get_global(cx)
+            .centered_layout
+            .left_padding;
+        Self::adjust_padding(left_padding.map(|padding| padding.0)) > 0.
+            && (self.pad_zoomed_pane()
+                || (self.zoomed.is_none()
+                    && self.pad_center_pane(cx)
+                    && self.left_dock.read(cx).visible_panel().is_none()))
+    }
+
     fn render_dock(
         &self,
         position: DockPosition,
@@ -9209,7 +9387,7 @@ impl Workspace {
         };
 
         let mut parts = Vec::new();
-        if self.titlebar_item.is_some() {
+        if self.titlebar_item.is_some() && !self.title_bar_to_status_bar {
             // The title bar is an ARIA toolbar, so region navigation lands on
             // its first control rather than the toolbar container.
             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
@@ -10150,11 +10328,19 @@ impl Render for Workspace {
             log::info!("Rendered first frame");
         }
 
-        let pad_center_pane = self.centered_layout
-            && self.center.panes().len() == 1
-            && self.active_item(cx).is_some();
-        let pad_zoomed_pane =
-            self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none();
+        let pad_center_pane = self.pad_center_pane(cx);
+        let pad_zoomed_pane = self.pad_zoomed_pane();
+        let titlebar_item = self
+            .titlebar_item
+            .clone()
+            .filter(|_| !self.title_bar_to_status_bar);
+        let relocated_traffic_lights = relocated_traffic_lights_at_workspace_corner(window, cx);
+        let window_tabs_hold_traffic_lights = relocated_traffic_lights
+            && self.window_tabs_item.is_some()
+            && system_window_tabs_visible(window, cx);
+        let centered_traffic_lights = relocated_traffic_lights
+            && !window_tabs_hold_traffic_lights
+            && self.centered_traffic_light_row(cx);
         let render_padding = |size| {
             (size > 0.0).then(|| {
                 div()
@@ -10181,6 +10367,18 @@ impl Render for Workspace {
         };
         let centered_paddings = render_centered_paddings(pad_center_pane);
         let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
+        // The zoom shortcuts change the UI font size without touching the settings, so the
+        // settings observer cannot see the header (and the buttons' centre) move.
+        #[cfg(target_os = "macos")]
+        {
+            if title_bar_in_status_bar(cx) {
+                let header_height = ui::Tab::content_height(cx);
+                if self.traffic_light_header_height != header_height {
+                    self.traffic_light_header_height = header_height;
+                    update_traffic_light_position(window, cx);
+                }
+            }
+        }
         let ui_font = theme_settings::setup_ui_font(window, cx);
 
         let theme = cx.theme().clone();
@@ -10218,7 +10416,7 @@ impl Render for Workspace {
             // a tab group: region navigation lands on the first control (per
             // the ARIA toolbar pattern), Tab steps through them, and arrow keys
             // move between them once focus is inside.
-            .when_some(self.titlebar_item.clone(), |this, item| {
+            .when_some(titlebar_item, |this, item| {
                 this.child(
                     div()
                         .id("titlebar-region")
@@ -10248,7 +10446,37 @@ impl Render for Workspace {
                         .child(item),
                 )
             })
-            .children(self.window_tabs_item.clone())
+            .when_some(self.window_tabs_item.clone(), |this, item| {
+                if window_tabs_hold_traffic_lights {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .flex_none()
+                            .child(
+                                title_bar_area(
+                                    div().id("system-tab-traffic-light-area"),
+                                    window,
+                                    cx,
+                                )
+                                .debug_selector(|| "system-tab-traffic-light-area".into())
+                                .flex_none()
+                                .w(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                                .h(ui::Tab::container_height(cx))
+                                .bg(colors.tab_bar_background),
+                            )
+                            .child(div().flex_1().min_w_0().child(item)),
+                    )
+                } else {
+                    this.child(item)
+                }
+            })
+            .when(centered_traffic_lights, |this| {
+                this.child(
+                    traffic_light_row(window, cx)
+                        .debug_selector(|| "centered-traffic-light-area".into())
+                        .w_full(),
+                )
+            })
             .on_modifiers_changed(move |_, _, cx| {
                 for &id in &notification_entities {
                     cx.notify(id);
@@ -10271,7 +10499,7 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .border_t_1()
+                            .when(!self.title_bar_to_status_bar, |this| this.border_t_1())
                             .border_b_1()
                             .border_color(colors.border)
                             .child({
@@ -10622,6 +10850,17 @@ impl Render for Workspace {
                                         })
                                         .into_any_element(),
                                 };
+                                let traffic_lights = traffic_lights_overlay_workspace(window, cx);
+                                let zoomed_element =
+                                    if traffic_lights && self.zoomed_position.is_some() {
+                                        v_flex()
+                                            .size_full()
+                                            .child(traffic_light_row(window, cx))
+                                            .child(div().flex_1().min_h_0().child(zoomed_element))
+                                            .into_any_element()
+                                    } else {
+                                        zoomed_element
+                                    };
                                 let overlay = div()
                                     .occlude()
                                     .absolute()
@@ -10636,13 +10875,20 @@ impl Render for Workspace {
                                     return Some(overlay);
                                 }
 
-                                Some(match self.zoomed_position {
+                                let overlay = match self.zoomed_position {
                                     Some(DockPosition::Left) => overlay.right_2().border_r_1(),
                                     Some(DockPosition::Right) => overlay.left_2().border_l_1(),
                                     Some(DockPosition::Bottom) => overlay.top_2().border_t_1(),
                                     None => {
                                         overlay.top_2().bottom_2().left_2().right_2().border_1()
                                     }
+                                };
+                                // The traffic lights are centred in a header that starts at the
+                                // window's top edge, as it does unzoomed.
+                                Some(if traffic_lights {
+                                    overlay.top_0().border_t_0()
+                                } else {
+                                    overlay
                                 })
                             }))
                             .children(self.render_notifications(window, cx)),
@@ -13815,6 +14061,202 @@ mod tests {
         assert_eq!(
             cx.window_title().as_deref(),
             Some(format!("Zed — root1, root2 — one — {expected_file_path}").as_str())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_title_bar_to_status_bar(enabled: bool, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.title_bar_to_status_bar = Some(enabled);
+                })
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_title_bar_to_status_bar(cx: &mut TestAppContext) {
+        struct TestTitleBar;
+        impl Render for TestTitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_4().debug_selector(|| "test_title_bar".into())
+            }
+        }
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_titlebar_item(cx.new(|_| TestTitleBar).into(), window, cx);
+        });
+
+        let title_bar_top = |enabled, cx: &mut VisualTestContext| {
+            set_title_bar_to_status_bar(enabled, cx);
+            cx.debug_bounds("test_title_bar")
+                .expect("title bar contents should be rendered")
+                .top()
+        };
+        let in_title_bar = title_bar_top(false, cx);
+        assert!(title_bar_top(true, cx) > in_title_bar + px(100.));
+        assert_eq!(title_bar_top(false, cx), in_title_bar);
+
+        set_title_bar_to_status_bar(true, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&workspace.titlebar_focus_handle, cx);
+            assert!(workspace.titlebar_focus_handle.contains_focused(window, cx));
+            workspace.clear_titlebar_item(window, cx);
+            assert!(workspace.active_pane.focus_handle(cx).is_focused(window));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("test_title_bar").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_title_bar_to_status_bar_keeps_title_when_status_bar_hidden(
+        cx: &mut TestAppContext,
+    ) {
+        struct TestTitleBar;
+        impl Render for TestTitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_4().debug_selector(|| "test_title_bar".into())
+            }
+        }
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_titlebar_item(cx.new(|_| TestTitleBar).into(), window, cx);
+        });
+        cx.run_until_parked();
+
+        set_title_bar_to_status_bar(false, cx);
+        let title_bar_top = cx
+            .debug_bounds("test_title_bar")
+            .expect("title bar contents should be rendered")
+            .top();
+        set_title_bar_to_status_bar(true, cx);
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.status_bar.get_or_insert_default().show = Some(false);
+                })
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.debug_bounds("test_title_bar")
+                .expect("hidden status bar must retain title bar contents")
+                .top(),
+            title_bar_top
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_title_bar_to_status_bar_reserves_traffic_lights(cx: &mut TestAppContext) {
+        struct TestWindowTabs;
+        impl Render for TestWindowTabs {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().when(system_window_tabs_visible(window, cx), |row| {
+                    row.w_full()
+                        .h(ui::Tab::container_height(cx))
+                        .debug_selector(|| "test-system-window-tabs".into())
+                })
+            }
+        }
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+
+        let first_tab_left = |enabled, cx: &mut VisualTestContext| {
+            set_title_bar_to_status_bar(enabled, cx);
+            cx.debug_bounds("TAB-0")
+                .expect("the tab should be rendered")
+                .left()
+        };
+        let without_spacer = first_tab_left(false, cx);
+        assert!(first_tab_left(true, cx) >= without_spacer + px(ui::utils::TRAFFIC_LIGHT_PADDING));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
+        });
+        cx.run_until_parked();
+        let centered_drag_area = |cx: &mut VisualTestContext| {
+            let drag_area = cx
+                .debug_bounds("centered-traffic-light-area")
+                .expect("centered panes need a drag area at the window edge");
+            let tab = cx.debug_bounds("TAB-0").expect("editor tab");
+            assert_eq!(drag_area.left(), px(0.));
+            assert!(tab.left() > drag_area.left());
+            assert!(tab.top() >= drag_area.bottom());
+        };
+        centered_drag_area(cx);
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |pane, _| pane.is_zoomed()));
+        centered_drag_area(cx);
+        pane.update_in(cx, |pane, window, cx| pane.zoom_out(&ZoomOut, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
+            workspace.set_window_tabs_item(cx.new(|_| TestWindowTabs).into(), cx);
+        });
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.use_system_window_tabs = Some(true);
+                })
+            });
+            SystemWindowTabController::set_visible(cx, true);
+        });
+        cx.run_until_parked();
+        let drag_area = cx
+            .debug_bounds("system-tab-traffic-light-area")
+            .expect("the system tab row needs the drag area when it is on top");
+        let system_tabs = cx.debug_bounds("test-system-window-tabs").unwrap();
+        let editor_tab = cx.debug_bounds("TAB-0").unwrap();
+        assert_eq!(drag_area.left(), px(0.));
+        assert_eq!(drag_area.top(), system_tabs.top());
+        assert!(system_tabs.left() >= drag_area.right());
+        assert!(editor_tab.top() >= system_tabs.bottom());
+        assert_eq!(editor_tab.left(), without_spacer);
+
+        cx.update(|_, cx| SystemWindowTabController::set_visible(cx, false));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("system-tab-traffic-light-area").is_none());
+        assert!(
+            cx.debug_bounds("TAB-0").unwrap().left()
+                >= without_spacer + px(ui::utils::TRAFFIC_LIGHT_PADDING)
+        );
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.title_bar.get_or_insert_default().show =
+                        Some(settings::TitleBarVisibility::Never);
+                })
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("TAB-0")
+                .expect("the tab should be rendered")
+                .left(),
+            without_spacer
         );
     }
 
