@@ -10,7 +10,9 @@ use gpui::{
 };
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use release_channel::ReleaseChannel;
-use remote::{ConnectionIdentifier, RemoteClient, RemoteConnectionOptions, RemotePlatform};
+use remote::{
+    ConnectionIdentifier, RemoteClient, RemoteConnection, RemoteConnectionOptions, RemotePlatform,
+};
 use semver::Version;
 use settings::Settings;
 use theme_settings::ThemeSettings;
@@ -640,8 +642,11 @@ pub fn connect_with_modal(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<Option<Entity<RemoteClient>>>> {
-    if remote::has_active_connection(&connection_options, cx) {
-        return connect_reusing_pool(connection_options, cx);
+    if let Some(connection) = remote::active_connection(&connection_options, cx) {
+        return connect_reusing_pool(connection, cx);
+    }
+    if let Some(connection) = remote::active_connection_for_options(&connection_options, cx) {
+        return connect_reusing_pool_with_options(connection, Some(connection_options), cx);
     }
 
     workspace.update(cx, |workspace, cx| {
@@ -681,23 +686,28 @@ pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::As
         .ok();
 }
 
-/// Creates a [`RemoteClient`] by reusing an existing connection from the
-/// global pool. No interactive UI is shown. This should only be called
-/// when [`remote::has_active_connection`] returns `true`.
+/// Creates a [`RemoteClient`] with a live pooled transport without showing interactive UI.
 pub fn connect_reusing_pool(
-    connection_options: RemoteConnectionOptions,
+    connection: Arc<dyn RemoteConnection>,
+    cx: &mut App,
+) -> Task<Result<Option<Entity<RemoteClient>>>> {
+    connect_reusing_pool_with_options(connection, None, cx)
+}
+
+pub fn connect_reusing_pool_with_options(
+    connection: Arc<dyn RemoteConnection>,
+    connection_options: Option<RemoteConnectionOptions>,
     cx: &mut App,
 ) -> Task<Result<Option<Entity<RemoteClient>>>> {
     let delegate: Arc<dyn remote::RemoteClientDelegate> = Arc::new(BackgroundRemoteClientDelegate);
 
     cx.spawn(async move |cx| {
-        let connection = remote::connect(connection_options, delegate.clone(), cx).await?;
-
         let (_cancel_guard, cancel_rx) = oneshot::channel::<()>();
         cx.update(|cx| {
-            RemoteClient::new(
+            RemoteClient::new_with_connection_options(
                 ConnectionIdentifier::setup(),
                 connection,
+                connection_options,
                 cancel_rx,
                 delegate,
                 cx,

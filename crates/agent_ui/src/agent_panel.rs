@@ -8205,7 +8205,11 @@ impl Render for AgentPanel {
                         .id("terminal-metadata-load-error")
                         .p_2()
                         .flex_shrink_0()
-                        .child(Label::new(error).size(LabelSize::Small).color(Color::Warning)),
+                        .child(
+                            Label::new(error)
+                                .size(LabelSize::Small)
+                                .color(Color::Warning),
+                        ),
                 )
             })
             .children(self.render_new_user_onboarding(window, cx))
@@ -11624,15 +11628,22 @@ mod tests {
 
         cx.update(|window, cx| {
             assert!(workspace::threads_sidebar_in_agent_panel(cx));
-            assert!(sidebar.update(cx, |sidebar, cx| {
-                workspace::Sidebar::agent_panel_tab_rows(sidebar, cx)
-            }).is_some(), "the provider must offer rows just as the production sidebar does");
+            assert!(
+                sidebar
+                    .update(cx, |sidebar, cx| {
+                        workspace::Sidebar::agent_panel_tab_rows(sidebar, cx)
+                    })
+                    .is_some(),
+                "the provider must offer rows just as the production sidebar does"
+            );
             assert!(
                 !AgentPanel::shows_sidebar_tab_rows(window, cx),
                 "empty tab rows must not replace the active entry toolbar"
             );
-            assert!(AgentPanel::sidebar_tab_rows(window, cx).is_none(),
-                "the rendering path must reject replacement rows without an active project group");
+            assert!(
+                AgentPanel::sidebar_tab_rows(window, cx).is_none(),
+                "the rendering path must reject replacement rows without an active project group"
+            );
         });
         let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
             cx.new(|cx| AgentPanel::new(workspace, window, cx))
