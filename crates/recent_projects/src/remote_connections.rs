@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 use askpass::EncryptedPassword;
 use editor::Editor;
 use futures::{FutureExt as _, channel::oneshot, select};
-use gpui::{AppContext, AsyncApp, Entity, PromptLevel, WindowHandle};
+use gpui::{App, AppContext, AsyncApp, Entity, EntityId, PromptLevel, WindowHandle};
 
 use project::{ProjectHost, trusted_worktrees};
 use remote::{
@@ -41,17 +41,67 @@ impl RemoteSettings {
         self.wsl_connections.clone().0.into_iter()
     }
 
-    pub fn fill_connection_options_from_settings(&self, options: &mut SshConnectionOptions) {
+    fn unique_ssh_profile(&self, options: &SshConnectionOptions) -> Option<&SshConnection> {
         let host = options.host.to_string();
-        for conn in self.ssh_connections() {
-            if conn.host == host && conn.username == options.username && conn.port == options.port {
-                options.nickname = conn.nickname;
-                options.upload_binary_over_ssh = conn.upload_binary_over_ssh.unwrap_or_default();
-                options.args = Some(conn.args);
-                options.port_forwards = conn.port_forwards;
-                break;
-            }
+        let mut profiles = self.ssh_connections.0.iter().filter(|conn| {
+            conn.host == host
+                && conn.username == options.username
+                && conn.port == options.port
+                && options
+                    .nickname
+                    .as_ref()
+                    .is_none_or(|nickname| conn.nickname.as_ref() == Some(nickname))
+        });
+        profiles.next().filter(|_| profiles.next().is_none())
+    }
+
+    fn fill_ssh_connection_options(options: &mut SshConnectionOptions, profile: &SshConnection) {
+        if options.nickname.is_none() {
+            options.nickname.clone_from(&profile.nickname);
         }
+        options.upload_binary_over_ssh = profile.upload_binary_over_ssh.unwrap_or_default();
+        options.connection_timeout = options.connection_timeout.or(profile.connection_timeout);
+        if options.args.is_none() && options.port_forwards.is_none() {
+            options.args = Some(profile.args.clone());
+            options.port_forwards.clone_from(&profile.port_forwards);
+        }
+    }
+
+    pub fn fill_connection_options_from_settings(&self, options: &mut SshConnectionOptions) {
+        if let Some(profile) = self.unique_ssh_profile(options) {
+            Self::fill_ssh_connection_options(options, profile);
+        }
+    }
+
+    pub fn fill_persisted_workspace_ssh_options(&self, options: &mut SshConnectionOptions) {
+        if options.args.is_some() || options.port_forwards.is_some() {
+            self.fill_connection_options_from_settings(options);
+            return;
+        }
+
+        // Older recent/startup records used the first matching profile.
+        let host = options.host.to_string();
+        if let Some(profile) = self.unique_ssh_profile(options).or_else(|| {
+            self.ssh_connections.0.iter().find(|profile| {
+                profile.host == host
+                    && profile.username == options.username
+                    && profile.port == options.port
+            })
+        }) {
+            Self::fill_ssh_connection_options(options, profile);
+        }
+    }
+
+    fn restore_project_group_ssh_options(&self, options: &mut SshConnectionOptions) -> Result<()> {
+        if options.args.is_some() || options.port_forwards.is_some() {
+            return Ok(());
+        }
+
+        let profile = self.unique_ssh_profile(options).context(
+            "Reopen this project group by selecting its SSH connection in the remote project picker",
+        )?;
+        Self::fill_ssh_connection_options(options, profile);
+        Ok(())
     }
 
     pub fn connection_options_for(
@@ -66,9 +116,34 @@ impl RemoteSettings {
             username,
             ..Default::default()
         };
-        self.fill_connection_options_from_settings(&mut options);
+        self.resolve_connection_options_for_open(&mut options);
         options
     }
+
+    /// Use at an open producer once its fallback is a direct connection.
+    /// A missing route in a persisted record remains unknown.
+    pub fn resolve_connection_options_for_open(&self, options: &mut SshConnectionOptions) {
+        self.fill_connection_options_from_settings(options);
+        if options.args.is_none() && options.port_forwards.is_none() {
+            options.args = Some(Vec::new());
+        }
+    }
+}
+
+pub fn restore_project_group_connection_options(
+    mut options: RemoteConnectionOptions,
+    cx: &App,
+) -> Result<RemoteConnectionOptions> {
+    // A saved empty argument list identifies a direct route; omitted arguments do not.
+    if let RemoteConnectionOptions::Ssh(ssh) = &mut options
+        && ssh.args.is_none()
+        && ssh.port_forwards.is_none()
+    {
+        RemoteSettings::try_get(cx)
+            .context("SSH connection settings are unavailable")?
+            .restore_project_group_ssh_options(ssh)?;
+    }
+    Ok(options)
 }
 
 #[derive(Clone, PartialEq)]
@@ -525,15 +600,20 @@ async fn path_exists(connection: &Arc<dyn RemoteConnection>, path: &Path) -> boo
 async fn wait_while_reconnecting(remote_client: &Entity<RemoteClient>, cx: &mut AsyncApp) {
     let (reconnect_ended_tx, reconnect_ended_rx) = oneshot::channel();
     let mut reconnect_ended_tx = Some(reconnect_ended_tx);
-    let _subscription = cx.update(|cx| {
-        cx.observe(remote_client, move |remote_client, cx| {
-            if remote_client.read(cx).connection_state() != ConnectionState::Reconnecting
-                && let Some(reconnect_ended_tx) = reconnect_ended_tx.take()
-            {
-                reconnect_ended_tx.send(()).ok();
-            }
+    let Some(_subscription) = cx.update(|cx| {
+        (remote_client.read(cx).connection_state() == ConnectionState::Reconnecting).then(|| {
+            cx.observe(remote_client, move |remote_client, cx| {
+                if remote_client.read(cx).connection_state() != ConnectionState::Reconnecting
+                    && let Some(reconnect_ended_tx) = reconnect_ended_tx.take()
+                {
+                    reconnect_ended_tx.send(()).ok();
+                }
+            })
         })
-    });
+    })
+    else {
+        return;
+    };
     reconnect_ended_rx.await.ok();
 }
 
@@ -552,6 +632,187 @@ mod tests {
     use serde_json::json;
     use util::path;
     use workspace::find_existing_workspace;
+
+    #[test]
+    fn test_restore_ssh_connection_timeout_from_matching_settings() {
+        let settings = RemoteSettings {
+            ssh_connections: ExtendingVec(vec![SshConnection {
+                host: "example.com".into(),
+                username: Some("dev".into()),
+                port: Some(2222),
+                connection_timeout: Some(30),
+                ..Default::default()
+            }]),
+            wsl_connections: ExtendingVec::default(),
+            read_ssh_config: false,
+        };
+        let record = json!({
+            "host": {"Hostname": "example.com"},
+            "username": "dev",
+            "port": 2222,
+            "upload_binary_over_ssh": false
+        });
+        let mut legacy: SshConnectionOptions = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(legacy.connection_timeout, None);
+        settings.fill_connection_options_from_settings(&mut legacy);
+        assert_eq!(legacy.connection_timeout, Some(30));
+
+        let mut explicit = record.clone();
+        explicit["connection_timeout"] = json!(60);
+        let mut explicit: SshConnectionOptions = serde_json::from_value(explicit).unwrap();
+        settings.fill_connection_options_from_settings(&mut explicit);
+        assert_eq!(explicit.connection_timeout, Some(60));
+
+        let mut unmatched = record;
+        unmatched["port"] = json!(2223);
+        let mut unmatched: SshConnectionOptions = serde_json::from_value(unmatched).unwrap();
+        let original = unmatched.clone();
+        settings.fill_connection_options_from_settings(&mut unmatched);
+        assert_eq!(unmatched, original);
+    }
+
+    #[test]
+    fn test_restore_project_group_ssh_route_requires_unique_profile() {
+        let ssh = SshConnectionOptions {
+            host: "example.com".into(),
+            username: Some("dev".into()),
+            port: Some(2222),
+            ..Default::default()
+        };
+        let profile = |nickname: &str, config: &str| SshConnection {
+            host: "example.com".into(),
+            username: Some("dev".into()),
+            port: Some(2222),
+            nickname: Some(nickname.into()),
+            args: vec!["-F".into(), config.into()],
+            connection_timeout: Some(30),
+            ..Default::default()
+        };
+        let mut settings = RemoteSettings {
+            ssh_connections: ExtendingVec(vec![
+                profile("personal", "personal.conf"),
+                profile("work", "work.conf"),
+            ]),
+            wsl_connections: ExtendingVec::default(),
+            read_ssh_config: false,
+        };
+        let mut ambiguous = ssh.clone();
+        assert!(
+            settings
+                .restore_project_group_ssh_options(&mut ambiguous)
+                .is_err()
+        );
+        assert_eq!(ambiguous, ssh);
+
+        let mut missing = SshConnectionOptions {
+            nickname: Some("missing".into()),
+            ..ssh.clone()
+        };
+        assert!(
+            settings
+                .restore_project_group_ssh_options(&mut missing)
+                .is_err()
+        );
+
+        let mut named = SshConnectionOptions {
+            nickname: Some("work".into()),
+            connection_timeout: Some(60),
+            ..ssh.clone()
+        };
+        settings.restore_project_group_ssh_options(&mut named).unwrap();
+        assert_eq!(named.args, Some(vec!["-F".into(), "work.conf".into()]));
+        assert_eq!(named.connection_timeout, Some(60));
+
+        settings
+            .ssh_connections
+            .0
+            .push(profile("work", "other-work.conf"));
+        let mut duplicate_nickname = SshConnectionOptions {
+            nickname: Some("work".into()),
+            ..ssh.clone()
+        };
+        assert!(
+            settings
+                .restore_project_group_ssh_options(&mut duplicate_nickname)
+                .is_err()
+        );
+
+        let mut direct = SshConnectionOptions {
+            args: Some(Vec::new()),
+            ..ssh.clone()
+        };
+        settings
+            .restore_project_group_ssh_options(&mut direct)
+            .unwrap();
+        assert_eq!(direct.args, Some(Vec::new()));
+
+        let mut explicit = SshConnectionOptions {
+            nickname: Some("personal".into()),
+            args: Some(vec!["-F".into(), "terminal.conf".into()]),
+            ..ssh
+        };
+        let saved_args = explicit.args.clone();
+        settings.fill_connection_options_from_settings(&mut explicit);
+        assert_eq!(explicit.args, saved_args);
+    }
+
+    #[test]
+    fn test_fresh_ssh_open_marks_direct_route_after_settings_resolution() {
+        let settings = RemoteSettings {
+            ssh_connections: ExtendingVec::default(),
+            wsl_connections: ExtendingVec::default(),
+            read_ssh_config: false,
+        };
+        let mut direct = SshConnectionOptions {
+            host: "example.com".into(),
+            ..Default::default()
+        };
+        settings.resolve_connection_options_for_open(&mut direct);
+        assert_eq!(direct.args, Some(Vec::new()));
+
+        let settings = RemoteSettings {
+            ssh_connections: ExtendingVec(vec![SshConnection {
+                host: "example.com".into(),
+                args: vec!["-F".into(), "work.conf".into()],
+                ..Default::default()
+            }]),
+            wsl_connections: ExtendingVec::default(),
+            read_ssh_config: false,
+        };
+        let configured = settings.connection_options_for("example.com".into(), None, None);
+        assert_eq!(configured.args, Some(vec!["-F".into(), "work.conf".into()]));
+        settings.resolve_connection_options_for_open(&mut direct);
+        assert_eq!(direct.args, Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_persisted_workspace_ssh_opts_keep_legacy_first_matching_profile() {
+        let profile = |nickname: &str| SshConnection {
+            host: "example.com".into(),
+            nickname: Some(nickname.into()),
+            args: vec!["-F".into(), format!("{nickname}.conf")],
+            ..Default::default()
+        };
+        let mut settings = RemoteSettings {
+            ssh_connections: ExtendingVec(vec![profile("first"), profile("second")]),
+            wsl_connections: ExtendingVec::default(),
+            read_ssh_config: false,
+        };
+        let persisted = SshConnectionOptions {
+            host: "example.com".into(),
+            ..Default::default()
+        };
+        let mut restored = persisted.clone();
+        settings.fill_persisted_workspace_ssh_options(&mut restored);
+        assert_eq!(restored.args, Some(vec!["-F".into(), "first.conf".into()]));
+        let fresh = settings.connection_options_for("example.com".into(), None, None);
+        assert_eq!(fresh.args, Some(Vec::new()));
+
+        settings.ssh_connections.0.clear();
+        let mut restored = persisted;
+        settings.fill_persisted_workspace_ssh_options(&mut restored);
+        assert_eq!(restored.args, None);
+    }
 
     // Each remote path style is set explicitly, so the client and remote styles differ on every
     // platform the tests run on.
@@ -1413,6 +1674,59 @@ mod tests {
             window_remote_client(new_window, cx)
                 .read_with(cx, |client, _| client.connection_state()),
             ConnectionState::Connected
+        );
+    }
+
+    #[gpui::test]
+    async fn test_project_observes_remote_client_notifications(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+        server_cx.update(|cx| {
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+        let (options, server_session, connection_guard) = RemoteClient::fake_server(cx, server_cx);
+        let ping_handler = server_cx.new(|_| ());
+        server_session.add_request_handler::<proto::Ping, _, _, _>(
+            ping_handler.downgrade(),
+            |_, _, _| async { Ok(proto::Ack {}) },
+        );
+        drop(connection_guard);
+
+        let remote_client = RemoteClient::connect_mock(options, cx).await;
+        let project = cx.update(|cx| {
+            Project::remote(
+                remote_client.clone(),
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                false,
+                cx,
+            )
+        });
+
+        cx.run_until_parked();
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_notifications = notifications.clone();
+        cx.update(|cx| {
+            cx.observe(&project, move |_, _cx| {
+                observed_notifications.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .detach();
+        });
+
+        remote_client.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        assert!(
+            notifications.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "project observers should be notified when the remote client changes"
         );
     }
 

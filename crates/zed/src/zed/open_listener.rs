@@ -952,7 +952,7 @@ async fn open_workspaces(
                 if let RemoteConnectionOptions::Ssh(options) = &mut connection {
                     cx.update(|cx| {
                         RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(options)
+                            .fill_persisted_workspace_ssh_options(options)
                     });
                 }
                 cx.spawn(async move |cx| {
@@ -1222,6 +1222,7 @@ mod tests {
                 host: host.into(),
                 username: username.map(str::to_string),
                 port,
+                args: Some(Vec::new()),
                 ..Default::default()
             })
         );
@@ -1496,6 +1497,7 @@ mod tests {
             RemoteConnectionOptions::Ssh(SshConnectionOptions {
                 host: "host".into(),
                 username: Some("me".into()),
+                args: Some(Vec::new()),
                 ..Default::default()
             })
         );

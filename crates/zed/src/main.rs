@@ -1932,7 +1932,7 @@ pub(crate) async fn restore_or_create_workspace(
                     if let RemoteConnectionOptions::Ssh(options) = &mut connection_options {
                         cx.update(|cx| {
                             RemoteSettings::get_global(cx)
-                                .fill_connection_options_from_settings(options)
+                                .fill_persisted_workspace_ssh_options(options)
                         });
                     }
 
