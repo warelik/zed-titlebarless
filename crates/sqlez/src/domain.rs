@@ -7,6 +7,13 @@ pub trait Domain: 'static {
     fn should_allow_migration_change(_index: usize, _old: &str, _new: &str) -> bool {
         false
     }
+
+    /// Another build of the application may have recorded one of this domain's migrations
+    /// at a different step. Returns the step of `MIGRATIONS` that the entry stored at `index`
+    /// really is. The entry is moved only when its SQL matches and its column exists.
+    fn relocate_migration(_index: usize, _proposed: &str, _stored: &str) -> Option<usize> {
+        None
+    }
 }
 
 pub trait Migrator: 'static {
@@ -21,10 +28,11 @@ impl Migrator for () {
 
 impl<D: Domain> Migrator for D {
     fn migrate(connection: &Connection) -> anyhow::Result<()> {
-        connection.migrate(
+        connection.migrate_with_relocation(
             Self::NAME,
             Self::MIGRATIONS,
             &mut Self::should_allow_migration_change,
+            &mut Self::relocate_migration,
         )
     }
 }
