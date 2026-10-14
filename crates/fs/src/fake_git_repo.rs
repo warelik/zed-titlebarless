@@ -35,7 +35,6 @@ use util::{paths::PathStyle, rel_path::RelPath};
 #[derive(Clone)]
 pub struct FakeGitRepository {
     pub(crate) fs: Arc<FakeFs>,
-    pub(crate) checkpoints: Arc<Mutex<HashMap<Oid, FakeFsEntry>>>,
     pub(crate) executor: BackgroundExecutor,
     pub(crate) dot_git_path: PathBuf,
     pub(crate) repository_dir_path: PathBuf,
@@ -1513,15 +1512,20 @@ impl GitRepository for FakeGitRepository {
     fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
         let executor = self.executor.clone();
         let fs = self.fs.clone();
-        let checkpoints = self.checkpoints.clone();
-        let repository_dir_path = self.repository_dir_path.parent().unwrap().to_path_buf();
+        let common_dir = self.common_dir_path.clone();
+        let checkout = self.dot_git_path.parent().unwrap().to_path_buf();
         async move {
             executor.simulate_random_delay().await;
             let staged_oid = git::Oid::random(&mut *executor.rng().lock());
             let unstaged_oid = git::Oid::random(&mut *executor.rng().lock());
-            let entry = fs.entry(&repository_dir_path)?;
-            checkpoints.lock().insert(staged_oid, entry.clone());
-            checkpoints.lock().insert(unstaged_oid, entry);
+            let mut entry = fs.entry(&checkout)?;
+            let FakeFsEntry::Dir { entries, .. } = &mut entry else {
+                bail!("archive checkpoint requires a checkout directory");
+            };
+            entries.remove(".git");
+            fs.archive_checkpoints
+                .lock()
+                .insert((common_dir, unstaged_oid), entry);
             Ok((staged_oid.to_string(), unstaged_oid.to_string()))
         }
         .boxed()
@@ -1536,18 +1540,24 @@ impl GitRepository for FakeGitRepository {
     ) -> BoxFuture<'_, Result<()>> {
         let executor = self.executor.clone();
         let fs = self.fs.clone();
-        let checkpoints = self.checkpoints.clone();
-        let repository_dir_path = self.repository_dir_path.parent().unwrap().to_path_buf();
+        let common_dir = self.common_dir_path.clone();
+        let dot_git_path = self.dot_git_path.clone();
         async move {
             let commit_sha: Oid = unstaged_sha
                 .parse()
                 .context("failed to parse unstaged SHA as Oid")?;
             executor.simulate_random_delay().await;
-            let checkpoints = checkpoints.lock();
-            let entry = checkpoints
-                .get(&commit_sha)
-                .context(format!("invalid checkpoint: {commit_sha}"))?;
-            fs.insert_entry(&repository_dir_path, entry.clone())?;
+            let mut entry = fs
+                .archive_checkpoints
+                .lock()
+                .get(&(common_dir, commit_sha))
+                .cloned()
+                .with_context(|| format!("invalid checkpoint: {commit_sha}"))?;
+            let FakeFsEntry::Dir { entries, .. } = &mut entry else {
+                bail!("archive checkpoint requires a checkout directory");
+            };
+            entries.insert(".git".into(), fs.entry(&dot_git_path)?);
+            fs.insert_entry(dot_git_path.parent().unwrap(), entry)?;
             Ok(())
         }
         .boxed()
