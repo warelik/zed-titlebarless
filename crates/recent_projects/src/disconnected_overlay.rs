@@ -1,17 +1,15 @@
 use gpui::{
     AsyncWindowContext, ClickEvent, DismissEvent, EntityId, EventEmitter, FocusHandle, Focusable,
-    Render, SharedString, WeakEntity, WindowHandle,
+    PromptLevel, Render, SharedString, WeakEntity, WindowHandle,
 };
 use project::project_settings::ProjectSettings;
 use remote::RemoteConnectionOptions;
 use settings::Settings;
 use ui::{ElevationIndex, Modal, ModalFooter, ModalHeader, Section, prelude::*};
 use util::ResultExt as _;
-use workspace::{
-    ModalView, MultiWorkspace, OpenOptions, Workspace, notifications::DetachAndPromptErr,
-};
+use workspace::{ModalView, MultiWorkspace, MultiWorkspaceEvent, Workspace};
 
-use crate::open_remote_project;
+use crate::remote_connections::reconnect_remote_project;
 
 enum Host {
     CollabGuestProject,
@@ -150,28 +148,47 @@ impl DisconnectedOverlay {
         drop(workspace_entity);
 
         cx.spawn_in(window, async move |_, cx| {
-            let result = open_remote_project(
+            let result = reconnect_remote_project(
                 connection_options,
                 paths,
                 app_state,
-                OpenOptions {
-                    requesting_window: Some(window_handle),
-                    ..Default::default()
-                },
+                window_handle,
+                workspace_id,
                 cx,
             )
             .await;
 
-            Self::finish_reconnect_attempt(
+            if let Err(error) = Self::finish_reconnect_attempt(
                 result,
                 window_handle,
                 workspace,
                 workspace_id,
                 server_not_running,
                 cx,
-            )
+            ) {
+                log::error!("Failed to reconnect: {error:#}");
+                let prompt = window_handle
+                    .update(cx, |multi_workspace, window, cx| {
+                        if multi_workspace.workspace().entity_id() == workspace_id {
+                            Some(window.prompt(
+                                PromptLevel::Critical,
+                                "Failed to reconnect",
+                                Some(&format!("{error:#}")),
+                                &["OK"],
+                                cx,
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .log_err()
+                    .flatten();
+                if let Some(prompt) = prompt {
+                    let _ = prompt.await;
+                }
+            }
         })
-        .detach_and_prompt_err("Failed to reconnect", window, cx, |_, _, _| None);
+        .detach();
     }
 
     fn finish_reconnect_attempt(
@@ -182,34 +199,104 @@ impl DisconnectedOverlay {
         server_not_running: bool,
         cx: &mut AsyncWindowContext,
     ) -> anyhow::Result<()> {
-        let is_old_workspace_displayed = window_handle
+        if Self::is_workspace_displayed(window_handle, workspace_id, cx) {
+            Self::show_retry_if_disconnected_in_origin(workspace, server_not_running, cx);
+        } else if result.is_err() {
+            window_handle
+                .update(cx, |multi_workspace, window, cx| {
+                    if !multi_workspace
+                        .workspaces()
+                        .any(|workspace| workspace.entity_id() == workspace_id)
+                    {
+                        return;
+                    }
+                    let (ready, done) = futures::channel::oneshot::channel();
+                    let mut ready = Some(ready);
+                    let subscription = window.subscribe(
+                        &cx.entity(),
+                        cx,
+                        move |multi_workspace, event, window, cx| {
+                            match event {
+                                MultiWorkspaceEvent::ActiveWorkspaceChanged { .. }
+                                    if multi_workspace.read(cx).workspace().entity_id()
+                                        == workspace_id =>
+                                {
+                                    workspace
+                                        .update(cx, |workspace, cx| {
+                                            Self::show_retry_if_disconnected(
+                                                workspace,
+                                                server_not_running,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                }
+                                MultiWorkspaceEvent::WorkspaceRemoved(id) if *id == workspace_id => {}
+                                _ => return,
+                            }
+                            if let Some(ready) = ready.take() {
+                                let _ = ready.send(());
+                            }
+                        },
+                    );
+                    let (closed, window_closed) = futures::channel::oneshot::channel();
+                    let mut closed = Some(closed);
+                    let origin_window = window.window_handle().window_id();
+                    let close_subscription = gpui::App::on_window_closed(cx, move |_, window_id| {
+                        if window_id == origin_window && let Some(closed) = closed.take() {
+                            let _ = closed.send(());
+                        }
+                    });
+                    cx.spawn(async move |_, _| {
+                        let _subscriptions = (subscription, close_subscription);
+                        let _ = futures::future::select(done, window_closed).await;
+                    })
+                    .detach();
+                })
+                .log_err();
+        }
+        result.map(|_| ())
+    }
+
+    fn is_workspace_displayed(
+        window: WindowHandle<MultiWorkspace>,
+        workspace_id: EntityId,
+        cx: &AsyncWindowContext,
+    ) -> bool {
+        window
             .read_with(cx, |multi_workspace, _| {
                 multi_workspace.workspace().entity_id() == workspace_id
             })
-            .log_err()
-            .unwrap_or(false);
-        if is_old_workspace_displayed {
-            let is_still_disconnected = workspace
-                .read_with(cx, |workspace, cx| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .remote_client()
-                        .is_some_and(|remote_client| remote_client.read(cx).is_disconnected())
-                })
-                .log_err()
-                .unwrap_or(false);
-            if is_still_disconnected {
-                workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        Self::show_for_workspace(workspace, server_not_running, window, cx);
-                    })
-                    .log_err();
-            }
-        }
+            .unwrap_or(false)
+    }
 
-        result?;
-        Ok(())
+    fn show_retry_if_disconnected_in_origin(
+        workspace: WeakEntity<Workspace>,
+        server_not_running: bool,
+        cx: &mut AsyncWindowContext,
+    ) {
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                Self::show_retry_if_disconnected(workspace, server_not_running, window, cx);
+            })
+            .log_err();
+    }
+
+    fn show_retry_if_disconnected(
+        workspace: &mut Workspace,
+        server_not_running: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let disconnected = workspace
+            .project()
+            .read(cx)
+            .remote_client()
+            .is_some_and(|remote_client| remote_client.read(cx).is_disconnected());
+        if disconnected {
+            Self::show_for_workspace(workspace, server_not_running, window, cx);
+        }
     }
 
     fn message_for_host(host: &Host, cx: &App) -> String {
@@ -606,6 +693,7 @@ mod tests {
                 workspace
             })
             .expect("switched workspace should activate");
+        let focused_after_switch = visual_cx.update(|window, cx| window.focused(cx));
         let mut async_cx = visual_cx.update(|window, cx| window.to_async(cx));
 
         assert!(
@@ -634,6 +722,27 @@ mod tests {
         }));
         assert!(switched_workspace.read_with(visual_cx, |workspace, cx| {
             workspace.active_modal::<DisconnectedOverlay>(cx).is_none()
+        }));
+        assert_eq!(
+            visual_cx.update(|window, cx| window.focused(cx)),
+            focused_after_switch,
+            "failed reconnect must not steal focus from the selected workspace"
+        );
+
+        window
+            .update(visual_cx, |multi_workspace, window, cx| {
+                assert!(multi_workspace.is_workspace_retained(&old_workspace));
+                multi_workspace.activate(old_workspace.clone(), None, window, cx);
+            })
+            .expect("the retained disconnected workspace should still be activatable");
+        visual_cx.run_until_parked();
+        let overlay = old_workspace
+            .read_with(visual_cx, |workspace, cx| {
+                workspace.active_modal::<DisconnectedOverlay>(cx)
+            })
+            .expect("returning to the disconnected workspace should restore its retry overlay");
+        assert!(overlay.read_with(visual_cx, |overlay, _| {
+            matches!(&overlay.host, Host::RemoteServerProject(_, true, _))
         }));
     }
 }
