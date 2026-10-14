@@ -1919,6 +1919,7 @@ pub(crate) async fn restore_or_create_workspace(
     let kvp = cx.update(|cx| KeyValueStore::global(cx));
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
         let mut error_count = 0;
+        let mut ssh_profile_error = None;
         for multi_workspace in multi_workspaces {
             let result = match &multi_workspace.active_workspace.location {
                 SerializedWorkspaceLocation::Local => {
@@ -1928,12 +1929,6 @@ pub(crate) async fn restore_or_create_workspace(
                 }
                 SerializedWorkspaceLocation::Remote(connection_options) => {
                     let mut connection_options = connection_options.clone();
-                    if let RemoteConnectionOptions::Ssh(options) = &mut connection_options {
-                        cx.update(|cx| {
-                            RemoteSettings::get_global(cx)
-                                .fill_connection_options_from_settings(options)
-                        });
-                    }
 
                     let paths = multi_workspace
                         .active_workspace
@@ -1944,6 +1939,15 @@ pub(crate) async fn restore_or_create_workspace(
                         .collect::<Vec<_>>();
                     let state = multi_workspace.state.clone();
                     async {
+                        if let RemoteConnectionOptions::Ssh(options) = &mut connection_options {
+                            cx.update(|cx| {
+                                RemoteSettings::get_global(cx)
+                                    .fill_persisted_workspace_ssh_options(options)
+                            })
+                            .inspect_err(|error| {
+                                ssh_profile_error.get_or_insert_with(|| error.to_string());
+                            })?;
+                        }
                         let window = open_remote_project(
                             connection_options,
                             paths,
@@ -1977,7 +1981,11 @@ pub(crate) async fn restore_or_create_workspace(
         }
 
         if error_count > 0 {
-            let message = restore_errors_message(error_count);
+            let mut message = restore_errors_message(error_count);
+            if let Some(error) = ssh_profile_error {
+                message.push(' ');
+                message.push_str(&error);
+            }
 
             // Try to find an active workspace to show the toast
             let toast_shown = cx.update(|cx| show_toast_in_active_workspace(&message, cx));
