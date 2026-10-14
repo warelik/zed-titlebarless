@@ -318,7 +318,7 @@ pub struct RemoveOptions {
     pub ignore_if_not_exists: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Metadata {
     pub inode: u64,
     pub mtime: MTime,
@@ -1452,6 +1452,8 @@ pub struct FakeFs {
     executor: gpui::BackgroundExecutor,
     native_watcher: Arc<fs_watcher::OsWatcher>,
     poll_watcher: Arc<fs_watcher::OsWatcher>,
+    // A fresh linked checkout reads objects from the same common Git directory.
+    archive_checkpoints: Mutex<std::collections::HashMap<(PathBuf, git::Oid), FakeFsEntry>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1470,7 +1472,7 @@ struct FakeFsState {
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
-    remove_dir_errors: std::collections::HashMap<PathBuf, String>,
+    remove_dir_errors: std::collections::HashMap<PathBuf, (String, Option<String>)>,
     case_sensitive: bool,
 }
 
@@ -1886,6 +1888,7 @@ impl FakeFs {
             state,
             native_watcher,
             poll_watcher,
+            archive_checkpoints: Mutex::default(),
         });
 
         executor.spawn({
@@ -2688,7 +2691,22 @@ impl FakeFs {
         self.state
             .lock()
             .remove_dir_errors
-            .insert(Self::remove_dir_error_key(path.as_ref()), message);
+            .insert(Self::remove_dir_error_key(path.as_ref()), (message, None));
+    }
+
+    /// Deletes one child file before failing recursive directory removal.
+    pub fn set_partial_remove_dir_error(
+        &self,
+        path: impl AsRef<Path>,
+        child: &str,
+        message: String,
+    ) {
+        let mut components = Path::new(child).components();
+        assert!(matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none());
+        self.state.lock().remove_dir_errors.insert(
+            Self::remove_dir_error_key(path.as_ref()),
+            (message, Some(child.to_owned())),
+        );
     }
 
     pub fn clear_remove_dir_error(&self, path: impl AsRef<Path>) {
@@ -2842,12 +2860,23 @@ impl FakeFs {
         self.simulate_random_delay().await;
 
         let path = normalize_path(path);
-        if let Some(message) = self
+        let error = self
             .state
             .lock()
             .remove_dir_errors
             .get(&Self::remove_dir_error_key(&path))
-        {
+            .cloned();
+        if let Some((message, child)) = error {
+            if let Some(child) = child.filter(|_| options.recursive) {
+                self.remove_file_inner(
+                    &path.join(child),
+                    RemoveOptions {
+                        ignore_if_not_exists: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            }
             anyhow::bail!("{message}");
         }
         let parent_path = path.parent().context("cannot remove the root")?;
@@ -3483,7 +3512,6 @@ impl Fs for FakeFs {
                     dot_git_path: abs_dot_git.to_path_buf(),
                     repository_dir_path: repository_dir_path.to_owned(),
                     common_dir_path: common_dir_path.to_owned(),
-                    checkpoints: Arc::default(),
                     is_trusted: Arc::default(),
                 }) as _
             },

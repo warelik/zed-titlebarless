@@ -395,16 +395,19 @@ pub fn parse_worktrees_from_str<T: AsRef<str>>(
         let mut is_bare = false;
 
         for line in entry.lines() {
-            let line = line.trim();
+            // Keep trailing spaces in worktree paths: they are valid path
+            // characters. Other porcelain fields still accept surrounding
+            // whitespace.
+            let line = line.trim_start();
             if line.is_empty() {
                 continue;
             }
             if let Some(rest) = line.strip_prefix("worktree ") {
                 path = Some(rest.to_string());
             } else if let Some(rest) = line.strip_prefix("HEAD ") {
-                sha = Some(rest.to_string());
+                sha = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("branch ") {
-                ref_name = Some(rest.to_string());
+                ref_name = Some(rest.trim().to_string());
             } else if line == "bare" {
                 is_bare = true;
             }
@@ -6266,13 +6269,18 @@ mod tests {
 
         // Leading/trailing whitespace on lines should be tolerated
         let input =
-            "  worktree /home/user/project  \n  HEAD abc123  \n  branch refs/heads/main  \n\n";
+            "  worktree /home/user/project\n  HEAD abc123  \n  branch refs/heads/main  \n\n";
         let result = parse_worktrees_from_str(input, Some(Path::new("/home/user/project")));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
         assert_eq!(result[0].sha.as_ref(), "abc123");
         assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
         assert!(result[0].is_main);
+
+        // A trailing space in a real directory name must be preserved.
+        let input = "worktree /home/user/project \nHEAD abc123\nbranch refs/heads/main\n\n";
+        let result = parse_worktrees_from_str(input, None);
+        assert_eq!(result[0].path, PathBuf::from("/home/user/project "));
 
         // Windows-style line endings should be handled
         let input = "worktree /home/user/project\r\nHEAD abc123\r\nbranch refs/heads/main\r\n\r\n";
