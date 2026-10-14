@@ -413,18 +413,30 @@ pub async fn connect(
     .map_err(|e| e.cloned())
 }
 
-/// Returns `true` if the global [`ConnectionPool`] already has a live
-/// connection for the given options. Callers can use this to decide
-/// whether to show interactive UI (e.g., a password modal) before
-/// connecting.
-pub fn has_active_connection(opts: &RemoteConnectionOptions, cx: &App) -> bool {
-    cx.try_global::<ConnectionPool>().is_some_and(|pool| {
-        matches!(
-            pool.connections.get(opts),
-            Some(ConnectionPoolEntry::Connected(remote))
-                if remote.upgrade().is_some_and(|r| !r.has_been_killed())
-        )
-    })
+/// Gets the live pooled connection for the exact options, if one exists.
+pub fn active_connection(opts: &RemoteConnectionOptions, cx: &App) -> Option<Arc<dyn RemoteConnection>> {
+    cx.try_global::<ConnectionPool>()?
+        .connections
+        .get(opts)?
+        .active_connection()
+}
+
+/// Finds a live pooled connection whose options match the caller's route.
+pub fn active_connection_matching(
+    matches: impl Fn(&RemoteConnectionOptions) -> bool,
+    cx: &App,
+) -> Option<Arc<dyn RemoteConnection>> {
+    active_connections(cx).find_map(|(opts, connection)| matches(opts).then_some(connection))
+}
+
+/// Lists live pooled connections and the options used to open them.
+pub fn active_connections(
+    cx: &App,
+) -> impl Iterator<Item = (&RemoteConnectionOptions, Arc<dyn RemoteConnection>)> {
+    cx.try_global::<ConnectionPool>()
+        .into_iter()
+        .flat_map(|pool| &pool.connections)
+        .filter_map(|(opts, entry)| Some((opts, entry.active_connection()?)))
 }
 
 impl RemoteClient {
@@ -1347,6 +1359,15 @@ impl RemoteClient {
 enum ConnectionPoolEntry {
     Connecting(WeakShared<Task<Result<Arc<dyn RemoteConnection>, Arc<anyhow::Error>>>>),
     Connected(Weak<dyn RemoteConnection>),
+}
+
+impl ConnectionPoolEntry {
+    fn active_connection(&self) -> Option<Arc<dyn RemoteConnection>> {
+        match self {
+            Self::Connected(remote) => remote.upgrade().filter(|remote| !remote.has_been_killed()),
+            Self::Connecting(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
