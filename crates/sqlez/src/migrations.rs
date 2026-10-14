@@ -40,6 +40,26 @@ impl Connection {
         migrations: &[&'static str],
         should_allow_migration_change: &mut dyn FnMut(usize, &str, &str) -> bool,
     ) -> Result<()> {
+        self.migrate_with_relocation(
+            domain,
+            migrations,
+            should_allow_migration_change,
+            &mut |_, _, _| None,
+        )
+    }
+
+    /// Like [`Self::migrate`], and also accepts a journal entry that another build of the
+    /// application recorded at the wrong step. `relocate_migration(index, proposed, stored)`
+    /// names the step of `migrations` that the stored entry really is. The entry is moved there
+    /// only when its SQL is identical and its column already exists, so every step in between
+    /// then runs normally and the moved step is not run twice.
+    pub fn migrate_with_relocation(
+        &self,
+        domain: &'static str,
+        migrations: &[&'static str],
+        should_allow_migration_change: &mut dyn FnMut(usize, &str, &str) -> bool,
+        relocate_migration: &mut dyn FnMut(usize, &str, &str) -> Option<usize>,
+    ) -> Result<()> {
         self.with_savepoint("migrating", || {
             // Setup the migrations table unconditionally
             self.exec(indoc! {"
@@ -49,27 +69,81 @@ impl Connection {
                     migration TEXT
                 )"})?()?;
 
-            let completed_migrations =
-                self.select_bound::<&str, (String, usize, String)>(indoc! {"
+            let mut completed_migrations: std::collections::BTreeMap<usize, String> = self
+                .select_bound::<&str, (String, usize, String)>(indoc! {"
                     SELECT domain, step, migration FROM migrations
                     WHERE domain = ?
                     ORDER BY step
-                    "})?(domain)?;
+                    "})?(domain)?
+            .into_iter()
+            .map(|(_, step, migration)| (step, migration))
+            .collect();
+
+            let mut relocated = false;
+            for (index, proposed) in migrations.iter().enumerate() {
+                let Some(stored) = completed_migrations.get(&index) else {
+                    continue;
+                };
+                if stored.as_str() == *proposed {
+                    continue;
+                }
+                let proposed =
+                    sqlformat::format(proposed, &sqlformat::QueryParams::None, Default::default());
+                let stored = sqlformat::format(
+                    stored,
+                    &sqlformat::QueryParams::None,
+                    Default::default(),
+                );
+                if stored == proposed {
+                    continue;
+                }
+                let Some(to) = relocate_migration(index, &proposed, &stored) else {
+                    continue;
+                };
+                let confirmed = to > index
+                    && to < migrations.len()
+                    && !completed_migrations.contains_key(&to)
+                    && stored
+                        == sqlformat::format(
+                            migrations[to],
+                            &sqlformat::QueryParams::None,
+                            Default::default(),
+                        )
+                    && match added_column(&stored) {
+                        Some((table, column)) => {
+                            self.select_row_bound::<(&str, &str), i64>(
+                                "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+                            )?((table.as_str(), column.as_str()))?
+                                == Some(1)
+                        }
+                        None => false,
+                    };
+                if !confirmed {
+                    continue;
+                }
+                self.exec_bound::<(&str, usize, usize)>(
+                    "UPDATE migrations SET step = ?3 WHERE domain = ?1 AND step = ?2",
+                )?((domain, index, to))?;
+                if let Some(stored) = completed_migrations.remove(&index) {
+                    completed_migrations.insert(to, stored);
+                }
+                relocated = true;
+            }
 
             let mut store_completed_migration = self
                 .exec_bound("INSERT INTO migrations (domain, step, migration) VALUES (?, ?, ?)")?;
 
-            let mut did_migrate = false;
+            let mut did_migrate = relocated;
             for (index, migration) in migrations.iter().enumerate() {
                 if completed_migrations
-                    .get(index)
-                    .is_some_and(|(_, _, completed)| completed.as_str() == *migration)
+                    .get(&index)
+                    .is_some_and(|completed| completed.as_str() == *migration)
                 {
                     continue;
                 }
                 let migration =
                     sqlformat::format(migration, &sqlformat::QueryParams::None, Default::default());
-                if let Some((_, _, completed_migration)) = completed_migrations.get(index) {
+                if let Some(completed_migration) = completed_migrations.get(&index) {
                     // Reformat completed migrations with the current `sqlformat` version, so that past migrations stored
                     // conform to the new formatting rules.
                     let completed_migration = sqlformat::format(
@@ -148,6 +222,24 @@ impl Connection {
 
         Ok(())
     }
+}
+
+/// The table and column of a `ALTER TABLE <table> ADD COLUMN <column> ...` statement.
+fn added_column(migration: &str) -> Option<(String, String)> {
+    let mut words = migration.split_whitespace();
+    let (alter, table_keyword, table, add, column_keyword, column) = (
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+    );
+    (alter.eq_ignore_ascii_case("ALTER")
+        && table_keyword.eq_ignore_ascii_case("TABLE")
+        && add.eq_ignore_ascii_case("ADD")
+        && column_keyword.eq_ignore_ascii_case("COLUMN"))
+    .then(|| (table.to_string(), column.trim_end_matches(';').to_string()))
 }
 
 #[cfg(test)]
@@ -392,5 +484,144 @@ mod test {
 
     fn disallow_migration_change(_: usize, _: &str, _: &str) -> bool {
         false
+    }
+
+    fn journal_steps(connection: &Connection, domain: &str) -> Option<i64> {
+        connection
+            .select_row_bound::<&str, i64>("SELECT COUNT(*) FROM migrations WHERE domain = ?")
+            .unwrap()(domain)
+        .unwrap()
+    }
+
+    #[test]
+    fn test_relocated_migration_runs_skipped_steps_once() {
+        let connection =
+            Connection::open_memory(Some("test_relocated_migration_runs_skipped_steps_once"));
+        let create = "CREATE TABLE items(id INTEGER) STRICT;";
+        let relocated = "ALTER TABLE items ADD COLUMN extra TEXT;";
+        connection
+            .migrate("relocation", &[create, relocated], &mut disallow_migration_change)
+            .unwrap();
+        connection
+            .exec("INSERT INTO items(id, extra) VALUES (1, 'kept')")
+            .unwrap()()
+        .unwrap();
+
+        let wanted = [create, "CREATE TABLE audit(id INTEGER) STRICT;", relocated];
+        for _ in 0..2 {
+            connection
+                .migrate_with_relocation(
+                    "relocation",
+                    &wanted,
+                    &mut disallow_migration_change,
+                    &mut |index, _, _| (index == 1).then_some(2),
+                )
+                .unwrap();
+        }
+
+        assert_eq!(journal_steps(&connection, "relocation"), Some(3));
+        assert_eq!(
+            connection
+                .select_row::<String>("SELECT extra FROM items")
+                .unwrap()()
+            .unwrap(),
+            Some("kept".to_string())
+        );
+        assert_eq!(
+            connection
+                .select_row::<i64>("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'audit'")
+                .unwrap()()
+            .unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn test_relocation_requires_identical_sql_and_an_existing_column() {
+        let connection = Connection::open_memory(Some(
+            "test_relocation_requires_identical_sql_and_an_existing_column",
+        ));
+        let create = "CREATE TABLE items(id INTEGER) STRICT;";
+        connection
+            .migrate(
+                "relocation",
+                &[create, "ALTER TABLE items ADD COLUMN other TEXT;"],
+                &mut disallow_migration_change,
+            )
+            .unwrap();
+
+        let wanted = [
+            create,
+            "CREATE TABLE audit(id INTEGER) STRICT;",
+            "ALTER TABLE items ADD COLUMN extra TEXT;",
+        ];
+        // The stored step is not the SQL of the step it claims to be.
+        assert!(
+            connection
+                .migrate_with_relocation(
+                    "relocation",
+                    &wanted,
+                    &mut disallow_migration_change,
+                    &mut |index, _, _| (index == 1).then_some(2),
+                )
+                .is_err()
+        );
+        // Without an opt-in from the domain, a changed step is still rejected.
+        assert!(
+            connection
+                .migrate("relocation", &wanted, &mut disallow_migration_change)
+                .is_err()
+        );
+        assert_eq!(journal_steps(&connection, "relocation"), Some(2));
+
+        let missing_column = Connection::open_memory(Some(
+            "test_relocation_rejects_missing_physical_column",
+        ));
+        missing_column
+            .migrate(
+                "relocation",
+                &[create, "ALTER TABLE items ADD COLUMN extra TEXT;"],
+                &mut disallow_migration_change,
+            )
+            .unwrap();
+        missing_column
+            .exec("ALTER TABLE items DROP COLUMN extra;")
+            .unwrap()()
+            .unwrap();
+        let stored_migration = |connection: &Connection| {
+            connection
+                .select_row::<String>(
+                    "SELECT migration FROM migrations WHERE domain = 'relocation' AND step = 1",
+                )
+                .unwrap()()
+                .unwrap()
+        };
+        let before = stored_migration(&missing_column).expect("step 1 was recorded");
+        assert!(
+            missing_column
+                .migrate_with_relocation(
+                    "relocation",
+                    &wanted,
+                    &mut disallow_migration_change,
+                    &mut |index, _, _| (index == 1).then_some(2),
+                )
+                .is_err()
+        );
+        assert_eq!(journal_steps(&missing_column, "relocation"), Some(2));
+        assert_eq!(stored_migration(&missing_column), Some(before));
+
+        let no_opt_in = Connection::open_memory(Some("test_relocation_requires_opt_in"));
+        no_opt_in
+            .migrate(
+                "relocation",
+                &[create, "ALTER TABLE items ADD COLUMN extra TEXT;"],
+                &mut disallow_migration_change,
+            )
+            .unwrap();
+        assert!(
+            no_opt_in
+                .migrate("relocation", &wanted, &mut disallow_migration_change)
+                .is_err()
+        );
     }
 }
