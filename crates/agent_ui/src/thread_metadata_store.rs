@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use agent::{ThreadStore, ZED_AGENT_ID};
@@ -19,7 +19,7 @@ use db::{
     sqlez_macros::sql,
 };
 use fs::Fs;
-use futures::{FutureExt, future::Shared};
+use futures::{FutureExt, future::Shared, lock::Mutex};
 use gpui::{AppContext as _, Entity, Global, Subscription, Task, TaskExt};
 pub use project::WorktreePaths;
 use project::{AgentId, linked_worktree_short_name};
@@ -456,6 +456,7 @@ impl From<&ThreadMetadata> for acp_thread::AgentSessionInfo {
 
 /// Record of a git worktree that was archived (deleted from disk) when its
 /// last thread was archived.
+#[derive(Debug, Clone)]
 pub struct ArchivedGitWorktree {
     /// Auto-incrementing primary key.
     pub id: i64,
@@ -464,6 +465,8 @@ pub struct ArchivedGitWorktree {
     /// If the path already exists on disk, the worktree is assumed to be
     /// already restored and is used as-is.
     pub worktree_path: PathBuf,
+    /// Path of the checkout created by a completed restore, if any.
+    pub restored_path: Option<PathBuf>,
     /// Absolute path of the main repository ("main worktree") that owned this worktree.
     /// Used when restoring, to reattach the recreated worktree to the correct main repo.
     /// If the main repo isn't found on disk, unarchiving fails because we only store
@@ -507,8 +510,9 @@ pub struct ThreadMetadataStore {
     threads_by_session: HashMap<acp::SessionId, ThreadId>,
     reload_task: Option<Shared<Task<()>>>,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
-    pending_thread_ops_tx: async_channel::Sender<DbOperation>,
-    in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
+    pending_thread_ops_tx: async_channel::Sender<DbRequest>,
+    in_flight_archives: HashMap<ThreadId, (Shared<Task<()>>, async_channel::Sender<()>)>,
+    archived_worktree_locks: HashMap<i64, Weak<Mutex<()>>>,
     _db_operations_task: Task<()>,
 }
 
@@ -516,6 +520,14 @@ pub struct ThreadMetadataStore {
 enum DbOperation {
     Upsert(ThreadMetadata),
     Delete(ThreadId),
+}
+
+enum DbRequest {
+    Deferred(DbOperation),
+    PersistRestoredPaths(
+        Vec<ThreadMetadata>,
+        futures::channel::oneshot::Sender<anyhow::Result<()>>,
+    ),
 }
 
 impl DbOperation {
@@ -740,7 +752,7 @@ impl ThreadMetadataStore {
         self.save(metadata, cx);
     }
 
-    fn save_internal(&mut self, metadata: ThreadMetadata) {
+    fn update_cached_thread(&mut self, metadata: ThreadMetadata) {
         if let Some(thread) = self.threads.get(&metadata.thread_id) {
             if thread.folder_paths() != metadata.folder_paths() {
                 if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
@@ -759,9 +771,13 @@ impl ThreadMetadataStore {
             }
         }
 
-        self.cache_thread_metadata(metadata.clone());
+        self.cache_thread_metadata(metadata);
+    }
+
+    fn save_internal(&mut self, metadata: ThreadMetadata) {
+        self.update_cached_thread(metadata.clone());
         self.pending_thread_ops_tx
-            .try_send(DbOperation::Upsert(metadata))
+            .try_send(DbRequest::Deferred(DbOperation::Upsert(metadata)))
             .log_err();
     }
 
@@ -865,8 +881,9 @@ impl ThreadMetadataStore {
     ) {
         self.update_archived(thread_id, true, cx);
 
-        if let Some(job) = archive_job {
-            self.in_flight_archives.insert(thread_id, job);
+        if let Some((task, cancel)) = archive_job {
+            self.in_flight_archives
+                .insert(thread_id, (task.shared(), cancel));
         }
 
         cx.emit(ThreadMetadataStoreEvent::ThreadArchived(thread_id));
@@ -880,6 +897,12 @@ impl ThreadMetadataStore {
 
     pub fn cleanup_completed_archive(&mut self, thread_id: ThreadId) {
         self.in_flight_archives.remove(&thread_id);
+    }
+
+    pub fn cancel_pending_archive(&self, thread_id: ThreadId) -> Option<Shared<Task<()>>> {
+        let (task, cancel) = self.in_flight_archives.get(&thread_id)?;
+        cancel.close();
+        Some(task.clone())
     }
 
     /// Returns `true` if any unarchived thread other than `thread_id`
@@ -973,6 +996,56 @@ impl ThreadMetadataStore {
         }
     }
 
+    pub fn persist_restored_worktree_paths(
+        &mut self,
+        linked_thread_ids: &[ThreadId],
+        old_path: &Path,
+        restored_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        if old_path == restored_path {
+            return Task::ready(Ok(()));
+        }
+        let mut threads = Vec::new();
+        for id in linked_thread_ids {
+            let Some(mut thread) = self.entry(*id).cloned() else {
+                continue;
+            };
+            if !thread.references_folder_path(old_path) {
+                continue;
+            }
+            let mut paths = thread.folder_paths().paths().to_vec();
+            for path in &mut paths {
+                if path.as_path() == old_path {
+                    *path = restored_path.to_path_buf();
+                }
+            }
+            let new_paths = PathList::new(&paths);
+            thread.worktree_paths = WorktreePaths::from_path_lists(
+                thread.main_worktree_paths().clone(),
+                new_paths.clone(),
+            )
+            .unwrap_or_else(|_| WorktreePaths::from_folder_paths(&new_paths));
+            // A previous write may have updated the cache before the database failed.
+            threads.push(thread);
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if self
+            .pending_thread_ops_tx
+            .try_send(DbRequest::PersistRestoredPaths(threads.clone(), tx))
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("thread metadata writer closed")));
+        }
+        for thread in &threads {
+            self.update_cached_thread(thread.clone());
+        }
+        cx.notify();
+        cx.background_spawn(async move {
+            rx.await.context("thread metadata writer dropped the restore result")?
+        })
+    }
+
     /// Apply a mutation to the worktree paths of all threads whose current
     /// `folder_paths` matches `current_folder_paths`, then re-index.
     /// When `remote_connection` is provided, only threads with a matching
@@ -1034,7 +1107,7 @@ impl ThreadMetadataStore {
                     .insert(*thread_id);
 
                 self.pending_thread_ops_tx
-                    .try_send(DbOperation::Upsert(thread.clone()))
+                    .try_send(DbRequest::Deferred(DbOperation::Upsert(thread.clone())))
                     .log_err();
             }
         }
@@ -1088,6 +1161,39 @@ impl ThreadMetadataStore {
         cx.background_spawn(async move { db.get_archived_worktrees_for_thread(thread_id).await })
     }
 
+    pub fn archived_worktree_lock(&mut self, id: i64) -> Arc<Mutex<()>> {
+        self.archived_worktree_locks
+            .retain(|_, lock| lock.strong_count() > 0);
+        let entry = self.archived_worktree_locks.entry(id).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
+    }
+
+    pub fn archived_worktree_thread_ids(
+        &self,
+        id: i64,
+        cx: &App,
+    ) -> Task<anyhow::Result<Vec<ThreadId>>> {
+        let db = self.db.clone();
+        cx.background_spawn(async move { db.archived_worktree_thread_ids(id) })
+    }
+
+    pub fn mark_archived_worktree_restored(
+        &self,
+        id: i64,
+        restored_path: PathBuf,
+        cx: &App,
+    ) -> Task<anyhow::Result<bool>> {
+        let db = self.db.clone();
+        cx.background_spawn(async move {
+            db.mark_archived_worktree_restored(id, restored_path).await
+        })
+    }
+
     pub fn delete_archived_worktree(&self, id: i64, cx: &App) -> Task<anyhow::Result<()>> {
         let db = self.db.clone();
         cx.background_spawn(async move { db.delete_archived_worktree(id).await })
@@ -1113,6 +1219,22 @@ impl ThreadMetadataStore {
         let db = self.db.clone();
         cx.background_spawn(async move {
             db.is_archived_worktree_referenced(archived_worktree_id)
+                .await
+        })
+    }
+
+    /// Releases this thread's link only when another thread still owns the
+    /// archived worktree. A false result leaves the sole link in place so
+    /// ref cleanup can safely be retried after a transient failure.
+    pub fn release_archived_worktree_link_if_shared(
+        &self,
+        thread_id: ThreadId,
+        archived_worktree_id: i64,
+        cx: &App,
+    ) -> Task<anyhow::Result<bool>> {
+        let db = self.db.clone();
+        cx.background_spawn(async move {
+            db.release_archived_worktree_link_if_shared(thread_id, archived_worktree_id)
                 .await
         })
     }
@@ -1154,7 +1276,7 @@ impl ThreadMetadataStore {
         }
         self.threads.remove(&thread_id);
         self.pending_thread_ops_tx
-            .try_send(DbOperation::Delete(thread_id))
+            .try_send(DbRequest::Deferred(DbOperation::Delete(thread_id)))
             .log_err();
         crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
         cx.notify();
@@ -1218,17 +1340,24 @@ impl ThreadMetadataStore {
                     while let Ok(update) = rx.try_recv() {
                         updates.push(update);
                     }
-                    let updates = Self::dedup_db_operations(updates);
-                    for operation in updates {
-                        match operation {
-                            DbOperation::Upsert(metadata) => {
-                                db.save(metadata).await.log_err();
-                            }
-                            DbOperation::Delete(thread_id) => {
-                                db.delete(thread_id).await.log_err();
+                    let mut deferred = Vec::new();
+                    for request in updates {
+                        match request {
+                            DbRequest::Deferred(operation) => deferred.push(operation),
+                            DbRequest::PersistRestoredPaths(threads, result) => {
+                                Self::flush_db_operations(&db, std::mem::take(&mut deferred)).await;
+                                let outcome = async {
+                                    for thread in threads {
+                                        db.save(thread).await?;
+                                    }
+                                    anyhow::Ok(())
+                                }
+                                .await;
+                                let _ = result.send(outcome);
                             }
                         }
                     }
+                    Self::flush_db_operations(&db, deferred).await;
                 }
             }
         });
@@ -1243,6 +1372,7 @@ impl ThreadMetadataStore {
             conversation_subscriptions: HashMap::default(),
             pending_thread_ops_tx: tx,
             in_flight_archives: HashMap::default(),
+            archived_worktree_locks: HashMap::default(),
             _db_operations_task,
         };
         let _ = this.reload(cx);
@@ -1258,6 +1388,15 @@ impl ThreadMetadataStore {
             ops.insert(operation.id(), operation);
         }
         ops.into_values().collect()
+    }
+
+    async fn flush_db_operations(db: &ThreadMetadataDb, operations: Vec<DbOperation>) {
+        for operation in Self::dedup_db_operations(operations) {
+            match operation {
+                DbOperation::Upsert(metadata) => db.save(metadata).await.log_err(),
+                DbOperation::Delete(thread_id) => db.delete(thread_id).await.log_err(),
+            };
+        }
     }
 
     fn handle_conversation_event(
@@ -1460,6 +1599,7 @@ impl Domain for ThreadMetadataDb {
         sql!(
             ALTER TABLE sidebar_threads ADD COLUMN title_override TEXT;
         ),
+        sql!(ALTER TABLE archived_git_worktrees ADD COLUMN restored_path TEXT),
     ];
 }
 
@@ -1628,11 +1768,40 @@ impl ThreadMetadataDb {
         thread_id: ThreadId,
     ) -> anyhow::Result<Vec<ArchivedGitWorktree>> {
         self.select_bound::<ThreadId, ArchivedGitWorktree>(
-            "SELECT a.id, a.worktree_path, a.main_repo_path, a.branch_name, a.staged_commit_hash, a.unstaged_commit_hash, a.original_commit_hash \
+            "SELECT a.id, a.worktree_path, a.main_repo_path, a.branch_name, a.staged_commit_hash, a.unstaged_commit_hash, a.original_commit_hash, a.restored_path \
              FROM archived_git_worktrees a \
              JOIN thread_archived_worktrees t ON a.id = t.archived_worktree_id \
-             WHERE t.thread_id = ?1",
+             WHERE t.thread_id = ?1 ORDER BY a.id",
         )?(thread_id)
+    }
+
+    fn archived_worktree_thread_ids(&self, id: i64) -> anyhow::Result<Vec<ThreadId>> {
+        self.select_bound::<i64, ThreadId>(
+            "SELECT thread_id FROM thread_archived_worktrees WHERE archived_worktree_id = ?1",
+        )?(id)
+    }
+
+    pub async fn mark_archived_worktree_restored(
+        &self,
+        id: i64,
+        restored_path: PathBuf,
+    ) -> anyhow::Result<bool> {
+        let restored_path = restored_path
+            .to_str()
+            .context("restored worktree path is not UTF-8")?
+            .to_owned();
+        self.write(move |conn| {
+            let mut stmt = Statement::prepare(
+                conn,
+                "UPDATE archived_git_worktrees SET restored_path = ?1 \
+                 WHERE id = ?2 AND (restored_path IS NULL OR restored_path = ?1) \
+                 RETURNING id",
+            )?;
+            let next = stmt.bind(&restored_path, 1)?;
+            stmt.bind(&id, next)?;
+            Ok(stmt.maybe_row::<i64>()?.is_some())
+        })
+        .await
     }
 
     pub async fn delete_archived_worktree(&self, id: i64) -> anyhow::Result<()> {
@@ -1675,6 +1844,27 @@ impl ThreadMetadataDb {
             "SELECT COUNT(*) FROM thread_archived_worktrees WHERE archived_worktree_id = ?1",
         )?(archived_worktree_id)
         .map(|count| count.unwrap_or(0) > 0)
+    }
+
+    pub async fn release_archived_worktree_link_if_shared(
+        &self,
+        thread_id: ThreadId,
+        archived_worktree_id: i64,
+    ) -> anyhow::Result<bool> {
+        self.write(move |conn| {
+            let mut stmt = Statement::prepare(
+                conn,
+                "DELETE FROM thread_archived_worktrees \
+                 WHERE thread_id = ?1 AND archived_worktree_id = ?2 \
+                   AND EXISTS (SELECT 1 FROM thread_archived_worktrees \
+                               WHERE archived_worktree_id = ?2 AND thread_id != ?1) \
+                 RETURNING archived_worktree_id",
+            )?;
+            let i = stmt.bind(&thread_id, 1)?;
+            stmt.bind(&archived_worktree_id, i)?;
+            Ok(stmt.maybe_row::<i64>()?.is_some())
+        })
+        .await
     }
 
     pub fn get_all_archived_branch_names(
@@ -1800,11 +1990,13 @@ impl Column for ArchivedGitWorktree {
         let (staged_commit_hash, next): (String, i32) = Column::column(statement, next)?;
         let (unstaged_commit_hash, next): (String, i32) = Column::column(statement, next)?;
         let (original_commit_hash, next): (String, i32) = Column::column(statement, next)?;
+        let (restored_path, next): (Option<String>, i32) = Column::column(statement, next)?;
 
         Ok((
             ArchivedGitWorktree {
                 id,
                 worktree_path: PathBuf::from(worktree_path_str),
+                restored_path: restored_path.map(PathBuf::from),
                 main_repo_path: PathBuf::from(main_repo_path_str),
                 branch_name,
                 staged_commit_hash,
