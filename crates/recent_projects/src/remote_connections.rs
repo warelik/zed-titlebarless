@@ -183,6 +183,47 @@ pub async fn open_remote_project(
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
+    open_remote_project_inner(connection_options, paths, app_state, open_options, None, cx).await
+}
+
+pub(crate) async fn reconnect_remote_project(
+    connection_options: RemoteConnectionOptions,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    window: WindowHandle<MultiWorkspace>,
+    origin: EntityId,
+    cx: &mut AsyncApp,
+) -> Result<WindowHandle<MultiWorkspace>> {
+    open_remote_project_inner(
+        connection_options,
+        paths,
+        app_state,
+        OpenOptions {
+            requesting_window: Some(window),
+            ..Default::default()
+        },
+        Some(origin),
+        cx,
+    )
+    .await
+}
+
+fn check_reconnect_origin(multi_workspace: &MultiWorkspace, origin: Option<EntityId>) -> Result<()> {
+    anyhow::ensure!(
+        origin.is_none_or(|origin| multi_workspace.workspace().entity_id() == origin),
+        "reconnect workspace is no longer active",
+    );
+    Ok(())
+}
+
+async fn open_remote_project_inner(
+    connection_options: RemoteConnectionOptions,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    open_options: OpenOptions,
+    reconnect_origin: Option<EntityId>,
+    cx: &mut AsyncApp,
+) -> Result<WindowHandle<MultiWorkspace>> {
     let created_new_window = open_options.requesting_window.is_none();
 
     let existing = find_existing_workspace(
@@ -190,7 +231,8 @@ pub async fn open_remote_project(
         &open_options,
         &ProjectHost::Remote(&connection_options),
         cx,
-    );
+    )
+    .filter(|existing| reconnect_origin.is_none_or(|id| existing.workspace.entity_id() == id));
 
     if let Some(existing) = existing {
         let existing_window = existing.window;
@@ -208,9 +250,11 @@ pub async fn open_remote_project(
         });
         if let Some(reconnecting_client) = reconnecting_client {
             existing_window.update(cx, |multi_workspace, window, cx| {
+                check_reconnect_origin(multi_workspace, reconnect_origin)?;
                 window.activate_window();
                 multi_workspace.activate(existing_workspace.clone(), None, window, cx);
-            })?;
+                Ok::<_, anyhow::Error>(())
+            })??;
             wait_while_reconnecting(&reconnecting_client, cx).await;
         }
 
@@ -229,9 +273,10 @@ pub async fn open_remote_project(
 
             let open_results = existing_window
                 .update(cx, |multi_workspace, window, cx| {
+                    check_reconnect_origin(multi_workspace, reconnect_origin)?;
                     window.activate_window();
                     multi_workspace.activate(existing_workspace.clone(), None, window, cx);
-                    existing_workspace.update(cx, |workspace, cx| {
+                    Ok::<_, anyhow::Error>(existing_workspace.update(cx, |workspace, cx| {
                         workspace.open_paths(
                             resolved_paths,
                             OpenOptions {
@@ -242,11 +287,14 @@ pub async fn open_remote_project(
                             window,
                             cx,
                         )
-                    })
-                })?
+                    }))
+                })??
                 .await;
 
             _ = existing_window.update(cx, |multi_workspace, _, cx| {
+                if check_reconnect_origin(multi_workspace, reconnect_origin).is_err() {
+                    return;
+                }
                 let workspace = multi_workspace.workspace().clone();
                 workspace.update(cx, |workspace, cx| {
                     for item in open_results.iter().flatten() {
@@ -273,9 +321,10 @@ pub async fn open_remote_project(
     }
 
     let (window, initial_workspace) = if let Some(window) = open_options.requesting_window {
-        let workspace = window.update(cx, |multi_workspace, _, _| {
-            multi_workspace.workspace().clone()
-        })?;
+        let workspace = window.read_with(cx, |multi_workspace, _| {
+            check_reconnect_origin(multi_workspace, reconnect_origin)?;
+            Ok::<_, anyhow::Error>(multi_workspace.workspace().clone())
+        })??;
         (window, workspace)
     } else {
         let workspace_position = cx
@@ -322,9 +371,10 @@ pub async fn open_remote_project(
             let paths = paths.clone();
             let connection_options = connection_options.clone();
             let initial_workspace = initial_workspace.clone();
-            move |_multi_workspace: &mut MultiWorkspace, window, cx| {
+            move |multi_workspace: &mut MultiWorkspace, window, cx| {
+                check_reconnect_origin(multi_workspace, reconnect_origin)?;
                 window.activate_window();
-                initial_workspace.update(cx, |workspace, cx| {
+                Ok::<_, anyhow::Error>(initial_workspace.update(cx, |workspace, cx| {
                     workspace.hide_modal(window, cx);
                     workspace.toggle_modal(window, cx, |window, cx| {
                         RemoteConnectionModal::new(&connection_options, paths, window, cx)
@@ -352,9 +402,9 @@ pub async fn open_remote_project(
                             None
                         },
                     )))
-                })
+                }))
             }
-        })?;
+        })??;
 
         let Some(delegate) = delegate else { break };
 
@@ -381,8 +431,11 @@ pub async fn open_remote_project(
                 });
                 log::error!("Failed to open project: {e:#}");
                 let response = window
-                    .update(cx, |_, window, cx| {
-                        window.prompt(
+                    .update(cx, |multi_workspace, window, cx| {
+                        if check_reconnect_origin(multi_workspace, reconnect_origin).is_err() {
+                            return None;
+                        }
+                        Some(window.prompt(
                             PromptLevel::Critical,
                             match connection_options {
                                 RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
@@ -398,11 +451,11 @@ pub async fn open_remote_project(
                             Some(&format!("{e:#}")),
                             &["Retry", "Cancel"],
                             cx,
-                        )
-                    })?
-                    .await;
+                        ))
+                    })?;
+                let Some(response) = response else { return Err(e) };
 
-                if response == Ok(0) {
+                if response.await == Ok(0) {
                     continue;
                 }
 
@@ -410,6 +463,11 @@ pub async fn open_remote_project(
                     window
                         .update(cx, |_, window, _| window.remove_window())
                         .ok();
+                }
+                if reconnect_origin.is_some() {
+                    window.read_with(cx, |multi_workspace, _| {
+                        check_reconnect_origin(multi_workspace, reconnect_origin)
+                    })??;
                 }
                 return Ok(window);
             }
@@ -427,6 +485,7 @@ pub async fn open_remote_project(
                     delegate.clone(),
                     app_state.clone(),
                     paths.clone(),
+                    reconnect_origin,
                     cx,
                 )
             })
@@ -442,8 +501,11 @@ pub async fn open_remote_project(
             Err(e) => {
                 log::error!("Failed to open project: {e:#}");
                 let response = window
-                    .update(cx, |_, window, cx| {
-                        window.prompt(
+                    .update(cx, |multi_workspace, window, cx| {
+                        if check_reconnect_origin(multi_workspace, reconnect_origin).is_err() {
+                            return None;
+                        }
+                        Some(window.prompt(
                             PromptLevel::Critical,
                             match connection_options {
                                 RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
@@ -459,10 +521,10 @@ pub async fn open_remote_project(
                             Some(&format!("{e:#}")),
                             &["Retry", "Cancel"],
                             cx,
-                        )
-                    })?
-                    .await;
-                if response == Ok(0) {
+                        ))
+                    })?;
+                let Some(response) = response else { return Err(e) };
+                if response.await == Ok(0) {
                     continue;
                 }
 
@@ -482,14 +544,21 @@ pub async fn open_remote_project(
                 });
             }
 
-            Ok((_, items)) => {
+            Ok((Some(_), items)) => {
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
+                return Ok(window);
             }
+            Ok((None, _)) => {}
         }
 
         break;
     }
 
+    if reconnect_origin.is_some() {
+        window.read_with(cx, |multi_workspace, _| {
+            check_reconnect_origin(multi_workspace, reconnect_origin)
+        })??;
+    }
     Ok(window)
 }
 
