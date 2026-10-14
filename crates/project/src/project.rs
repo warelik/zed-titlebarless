@@ -2573,6 +2573,21 @@ impl Project {
         self.worktree_store.read(cx).visible_worktrees(cx)
     }
 
+    pub fn has_worktree_at_or_below(
+        &self,
+        root: &Path,
+        ignore: impl Fn(WorktreeId) -> bool,
+        cx: &App,
+    ) -> bool {
+        let style = self.path_style(cx);
+        let store = self.worktree_store.read(cx);
+        store.is_loading_worktree_at_or_below(root, style)
+            || store.worktrees().any(|worktree| {
+                let worktree = worktree.read(cx);
+                !ignore(worktree.id()) && style.starts_with(worktree.abs_path().as_ref(), root)
+            })
+    }
+
     pub(crate) fn default_visible_worktree_paths(
         worktree_store: &WorktreeStore,
         cx: &App,

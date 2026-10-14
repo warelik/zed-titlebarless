@@ -31,11 +31,12 @@ mod workspace_settings;
 
 pub use dock::Panel;
 pub use multi_workspace::{
-    CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
-    MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
-    NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup, ProjectGroupKey,
-    RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent, SidebarHandle,
-    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, sidebar_side_context_menu,
+    AgentPanelTabRows, CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar,
+    MoveProjectDown, MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent,
+    NewThread, NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup,
+    ProjectGroupKey, RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent,
+    SidebarHandle, SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar,
+    sidebar_side_context_menu, threads_sidebar_in_agent_panel,
 };
 pub use path_list::{PathList, SerializedPathList};
 pub use remote::RemoteConnectionIdentity;
@@ -431,15 +432,26 @@ pub fn panel_row_height(cx: &App) -> Option<Pixels> {
 /// then (and with the title bar in place) they keep the stock inset. The headers' reserved width
 /// (`TRAFFIC_LIGHT_PADDING`) assumes that stock inset, so the centred lights leave up to ~2.5px
 /// more room before the first tab (compact density): not worth reading the live size every frame.
+pub fn traffic_light_inset(_window: &Window, _cx: &App) -> Pixels {
+    #[cfg(target_os = "macos")]
+    {
+        match _window.traffic_light_size() {
+            Some(button) if title_bar_in_status_bar(_cx) => {
+                // A header shorter than the buttons (tiny UI font) would push them off the window.
+                ((ui::Tab::content_height(_cx) - button.height) / 2.).max(px(0.))
+            }
+            _ => TRAFFIC_LIGHT_INSET,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        TRAFFIC_LIGHT_INSET
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn update_traffic_light_position(window: &Window, cx: &App) {
-    let inset = match window.traffic_light_size() {
-        Some(button) if title_bar_in_status_bar(cx) => {
-            // A header shorter than the buttons (tiny UI font) would push them off the window.
-            ((ui::Tab::content_height(cx) - button.height) / 2.).max(px(0.))
-        }
-        _ => TRAFFIC_LIGHT_INSET,
-    };
+    let inset = traffic_light_inset(window, cx);
     window.set_traffic_light_position(point(inset, inset));
 }
 
@@ -1900,7 +1912,7 @@ pub struct Workspace {
     dirty_items: HashMap<EntityId, Subscription>,
     active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
     leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
-    database_id: Option<WorkspaceId>,
+    database_id: Rc<Cell<Option<WorkspaceId>>>,
     app_state: Arc<AppState>,
     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
     _subscriptions: Vec<Subscription>,
@@ -2524,7 +2536,7 @@ impl Workspace {
             traffic_light_header_height: ui::Tab::content_height(cx),
             dirty_items: Default::default(),
             active_call,
-            database_id: workspace_id,
+            database_id: Rc::new(Cell::new(workspace_id)),
             app_state,
             _observe_current_user,
             _apply_leader_updates,
@@ -8205,7 +8217,7 @@ impl Workspace {
 
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
-            if let Some(database_id) = self.database_id {
+            if let Some(database_id) = self.database_id() {
                 let db = WorkspaceDb::global(cx);
                 cx.background_spawn(async move { db.update_timestamp(database_id).await })
                     .detach();
@@ -8273,7 +8285,12 @@ impl Workspace {
     }
 
     pub fn database_id(&self) -> Option<WorkspaceId> {
-        self.database_id
+        self.database_id.get()
+    }
+
+    /// Keep a live persistence ID without borrowing the workspace through GPUI.
+    pub fn database_id_handle(&self) -> Rc<Cell<Option<WorkspaceId>>> {
+        self.database_id.clone()
     }
 
     pub fn serialization_revoked(&self) -> bool {
@@ -8282,7 +8299,7 @@ impl Workspace {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
-        self.database_id = Some(id);
+        self.database_id.set(Some(id));
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -8301,7 +8318,7 @@ impl Workspace {
         };
 
         let window_bounds = window.inner_window_bounds();
-        let database_id = self.database_id;
+        let database_id = self.database_id();
         let has_paths = !self.root_paths(cx).is_empty();
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
@@ -8535,6 +8552,7 @@ impl Workspace {
 
     fn revoke_serialization(&mut self) {
         self.serialization_revoked = true;
+        self.database_id.set(None);
         self.clear_serialization_for_detach();
     }
 
@@ -9566,7 +9584,8 @@ impl Workspace {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_random_database_id(&mut self) {
-        self.database_id = Some(WorkspaceId(Uuid::new_v4().as_u64_pair().0 as i64));
+        self.database_id
+            .set(Some(WorkspaceId(Uuid::new_v4().as_u64_pair().0 as i64)));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -11413,7 +11432,17 @@ impl Render for Workspace {
                                         })
                                         .into_any_element(),
                                 };
-                                let traffic_lights = traffic_lights_overlay_workspace(window, cx);
+                                let traffic_lights = relocated_traffic_lights
+                                    && !window_tabs_hold_traffic_lights
+                                    && !centered_traffic_lights
+                                    && !self.zoomed_position.is_some_and(|position| {
+                                        self.dock_at_position(position)
+                                            .read(cx)
+                                            .active_panel()
+                                            .is_some_and(|panel| {
+                                                panel.holds_traffic_lights(window, cx)
+                                            })
+                                    });
                                 let zoomed_element =
                                     if traffic_lights && self.zoomed_position.is_some() {
                                         v_flex()
