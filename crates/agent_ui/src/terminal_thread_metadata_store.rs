@@ -10,17 +10,44 @@ use db::{
     },
     sqlez_macros::sql,
 };
+use futures::channel::oneshot;
 use futures::{FutureExt, future::Shared};
 use gpui::{AppContext as _, Entity, Global, Task};
 use remote::RemoteConnectionOptions;
 use ui::{App, Context, SharedString};
-use util::ResultExt as _;
+use util::{ResultExt as _, paths::PathStyle};
 use workspace::PathList;
 
 use crate::{TerminalId, thread_metadata_store::WorktreePaths};
 
 pub fn init(cx: &mut App) {
     TerminalThreadMetadataStore::init_global(cx);
+}
+
+/// An empty saved SSH argument list identifies a direct route; omitted options do not.
+pub fn terminal_remote_route_is_known(options: Option<&RemoteConnectionOptions>) -> bool {
+    !matches!(options, Some(RemoteConnectionOptions::Ssh(ssh))
+        if ssh.args.is_none() && ssh.port_forwards.is_none())
+}
+
+/// Terminal ownership uses persisted routing details in addition to workspace host identity.
+pub fn same_terminal_remote_connection(
+    left: Option<&RemoteConnectionOptions>,
+    right: Option<&RemoteConnectionOptions>,
+) -> bool {
+    if left.map(RemoteConnectionOptions::identity) != right.map(RemoteConnectionOptions::identity) {
+        return false;
+    }
+    match (left, right) {
+        (Some(RemoteConnectionOptions::Ssh(left)), Some(RemoteConnectionOptions::Ssh(right))) => {
+            left.args.as_deref().unwrap_or_default() == right.args.as_deref().unwrap_or_default()
+        }
+        (
+            Some(RemoteConnectionOptions::Docker(left)),
+            Some(RemoteConnectionOptions::Docker(right)),
+        ) => left.name == right.name,
+        _ => true,
+    }
 }
 
 struct GlobalTerminalThreadMetadataStore(Entity<TerminalThreadMetadataStore>);
@@ -53,6 +80,7 @@ pub struct TerminalThreadMetadata {
     pub worktree_paths: WorktreePaths,
     pub remote_connection: Option<RemoteConnectionOptions>,
     pub working_directory: Option<PathBuf>,
+    pub shpool_context: Option<project::terminals::ShpoolSessionContext>,
 }
 
 impl TerminalThreadMetadata {
@@ -160,24 +188,49 @@ pub struct TerminalThreadMetadataStore {
     terminals_by_paths: HashMap<PathList, HashSet<TerminalId>>,
     terminals_by_main_paths: HashMap<PathList, HashSet<TerminalId>>,
     reload_task: Option<Shared<Task<()>>>,
+    load_error: Option<SharedString>,
     pending_terminal_ops_tx: async_channel::Sender<DbOperation>,
     _db_operations_task: Task<()>,
+    deleted_terminal_ids: HashSet<TerminalId>,
+    closing_terminal_ids: HashSet<TerminalId>,
+    intentionally_closed_terminal_ids: HashSet<TerminalId>,
+    shpool_reservations: HashMap<TerminalId, Vec<ShpoolSessionReservation>>,
+    shpool_operations: HashMap<TerminalId, (oneshot::Sender<()>, Shared<Task<()>>)>,
+    shpool_ledger_load_failed: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShpoolSessionReservation {
+    pub physical_id: TerminalId,
+    pub context: project::terminals::ShpoolSessionContext,
+    pub remote_connection: Option<RemoteConnectionOptions>,
+    pub ready: bool,
+    pub active: bool,
+}
+
 enum DbOperation {
     Upsert(TerminalThreadMetadata),
     Delete(TerminalId),
+    Reserve {
+        metadata: TerminalThreadMetadata,
+        reservation: ShpoolSessionReservation,
+        replace: Option<TerminalId>,
+        result: oneshot::Sender<anyhow::Result<()>>,
+    },
+    Acknowledge {
+        logical_id: TerminalId,
+        physical_id: TerminalId,
+        result: oneshot::Sender<anyhow::Result<()>>,
+    },
+    Forget {
+        logical_id: TerminalId,
+        physical_id: TerminalId,
+        active: bool,
+        result: oneshot::Sender<anyhow::Result<()>>,
+    },
 }
 
-impl DbOperation {
-    fn id(&self) -> TerminalId {
-        match self {
-            DbOperation::Upsert(metadata) => metadata.terminal_id,
-            DbOperation::Delete(terminal_id) => *terminal_id,
-        }
-    }
-}
+const MAX_SHPOOL_RESERVATIONS: usize = 4;
 
 impl TerminalThreadMetadataStore {
     #[cfg(not(any(test, feature = "test-support")))]
@@ -212,14 +265,33 @@ impl TerminalThreadMetadataStore {
         self.terminals.get(&terminal_id)
     }
 
+    pub(crate) fn entry_for_remote_connection(
+        &self,
+        terminal_id: TerminalId,
+        remote_connection: Option<&RemoteConnectionOptions>,
+    ) -> Option<&TerminalThreadMetadata> {
+        self.entry(terminal_id).filter(|metadata| {
+            same_terminal_remote_connection(metadata.remote_connection.as_ref(), remote_connection)
+        })
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &TerminalThreadMetadata> + '_ {
         self.terminals.values()
+    }
+
+    pub fn load_error(&self) -> Option<&SharedString> {
+        self.load_error.as_ref()
     }
 
     pub fn reload_task(&self) -> Shared<Task<()>> {
         self.reload_task
             .clone()
             .unwrap_or_else(|| Task::ready(()).shared())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_deleted_terminal_id(&self, terminal_id: TerminalId) -> bool {
+        self.deleted_terminal_ids.contains(&terminal_id)
     }
 
     pub fn entries_for_path<'a>(
@@ -233,8 +305,10 @@ impl TerminalThreadMetadataStore {
             .flatten()
             .filter_map(|id| self.terminals.get(id))
             .filter(move |terminal| {
-                terminal.remote_connection.as_ref().map(|o| o.identity())
-                    == remote_connection.map(|o| o.identity())
+                same_terminal_remote_connection(
+                    terminal.remote_connection.as_ref(),
+                    remote_connection,
+                )
             })
     }
 
@@ -249,11 +323,14 @@ impl TerminalThreadMetadataStore {
             .flatten()
             .filter_map(|id| self.terminals.get(id))
             .filter(move |terminal| {
-                terminal.remote_connection.as_ref().map(|o| o.identity())
-                    == remote_connection.map(|o| o.identity())
+                same_terminal_remote_connection(
+                    terminal.remote_connection.as_ref(),
+                    remote_connection,
+                )
             })
     }
 
+    /// Unknown legacy routes can still own this root.
     pub fn path_is_referenced_by_terminal(
         &self,
         terminal_id: Option<TerminalId>,
@@ -262,8 +339,10 @@ impl TerminalThreadMetadataStore {
     ) -> bool {
         self.entries().any(|terminal| {
             Some(terminal.terminal_id) != terminal_id
-                && terminal.remote_connection.as_ref().map(|o| o.identity())
-                    == remote_connection.map(|o| o.identity())
+                && crate::thread_worktree_archive::archive_root_owner_matches(
+                    terminal.remote_connection.as_ref(),
+                    remote_connection,
+                )
                 && terminal
                     .folder_paths()
                     .paths()
@@ -273,8 +352,303 @@ impl TerminalThreadMetadataStore {
     }
 
     pub fn save(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
+        if self.closing_terminal_ids.contains(&metadata.terminal_id)
+            || self.intentionally_closed_terminal_ids.contains(&metadata.terminal_id)
+        {
+            return;
+        }
+        self.deleted_terminal_ids.remove(&metadata.terminal_id);
         self.save_internal(metadata);
         cx.notify();
+    }
+
+    pub fn begin_intentional_close(&mut self, terminal_id: TerminalId) -> bool {
+        !self.shpool_ledger_load_failed
+            && !self
+                .intentionally_closed_terminal_ids
+                .contains(&terminal_id)
+            && self.closing_terminal_ids.insert(terminal_id)
+    }
+
+    pub fn is_intentionally_closing(&self, terminal_id: TerminalId) -> bool {
+        self.closing_terminal_ids.contains(&terminal_id)
+    }
+
+    pub fn is_restore_blocked(&self, terminal_id: TerminalId) -> bool {
+        self.shpool_ledger_load_failed
+            || self.closing_terminal_ids.contains(&terminal_id)
+            || self
+                .intentionally_closed_terminal_ids
+                .contains(&terminal_id)
+    }
+
+    pub(crate) fn shpool_reservations(
+        &self,
+        logical_id: TerminalId,
+    ) -> &[ShpoolSessionReservation] {
+        self.shpool_reservations
+            .get(&logical_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn reservation_for(
+        &self,
+        logical_id: TerminalId,
+    ) -> Option<&ShpoolSessionReservation> {
+        self.shpool_reservations(logical_id)
+            .iter()
+            .find(|reservation| reservation.active)
+    }
+
+    /// Acquire an app-scoped lease for a spawn/observation operation. The
+    /// completion task remains alive after a window disappears, allowing close
+    /// to wait for the operation instead of racing its reservation.
+    pub(crate) fn begin_shpool_operation(
+        &mut self,
+        terminal_id: TerminalId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_restore_blocked(terminal_id) || self.shpool_operations.contains_key(&terminal_id)
+        {
+            return false;
+        }
+        let (done, rx) = oneshot::channel();
+        let waiter = cx
+            .background_spawn(async move {
+                let _ = rx.await;
+            })
+            .shared();
+        self.shpool_operations.insert(terminal_id, (done, waiter));
+        true
+    }
+
+    pub(crate) fn end_shpool_operation(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        if let Some((done, _)) = self.shpool_operations.remove(&terminal_id) {
+            let _ = done.send(());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn wait_for_shpool_operation(
+        &self,
+        terminal_id: TerminalId,
+    ) -> Option<Shared<Task<()>>> {
+        self.shpool_operations
+            .get(&terminal_id)
+            .map(|(_, waiter)| waiter.clone())
+    }
+
+    /// Persist a locator before dispatching the corresponding physical
+    /// session. Existing reservations remain in the table for later cleanup.
+    pub(crate) fn reserve_shpool_session(
+        &mut self,
+        metadata: TerminalThreadMetadata,
+        physical_id: TerminalId,
+        context: project::terminals::ShpoolSessionContext,
+        replace: Option<TerminalId>,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        if physical_id == metadata.terminal_id {
+            return Task::ready(Err(anyhow::anyhow!(
+                "new shpool reservation requires a fresh physical identity"
+            )));
+        }
+        self.reserve_shpool_session_internal(metadata, physical_id, context, replace, false, cx)
+    }
+
+    pub(crate) fn enroll_legacy_shpool_session(
+        &mut self,
+        metadata: TerminalThreadMetadata,
+        context: project::terminals::ShpoolSessionContext,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let logical_id = metadata.terminal_id;
+        self.reserve_shpool_session_internal(metadata, logical_id, context, None, true, cx)
+    }
+
+    fn reserve_shpool_session_internal(
+        &mut self,
+        mut metadata: TerminalThreadMetadata,
+        physical_id: TerminalId,
+        context: project::terminals::ShpoolSessionContext,
+        replace: Option<TerminalId>,
+        ready: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let logical_id = metadata.terminal_id;
+        if self.is_restore_blocked(logical_id) || self.reload_task.is_some() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot reserve shpool while the terminal is closing or metadata is unavailable"
+            )));
+        }
+        if ready {
+            metadata
+                .shpool_context
+                .get_or_insert_with(|| context.clone());
+        }
+        let reservation = ShpoolSessionReservation {
+            physical_id,
+            context,
+            remote_connection: remote_connection_for_persistence(
+                metadata.remote_connection.clone(),
+            ),
+            ready,
+            active: true,
+        };
+        let (result, rx) = oneshot::channel();
+        if self
+            .pending_terminal_ops_tx
+            .try_send(DbOperation::Reserve {
+                metadata: metadata.clone(),
+                reservation: reservation.clone(),
+                replace,
+                result,
+            })
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("terminal metadata writer stopped")));
+        }
+        cx.spawn(async move |store, cx| {
+            rx.await.context("terminal metadata writer stopped")??;
+            store.update(cx, |store, cx| {
+                let rows = store.shpool_reservations.entry(logical_id).or_default();
+                for row in rows.iter_mut() {
+                    row.active = false;
+                }
+                rows.push(reservation);
+                store.deleted_terminal_ids.remove(&logical_id);
+                if !store.terminals.contains_key(&logical_id) {
+                    store.cache_terminal_metadata(metadata);
+                }
+                cx.notify();
+            })?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn acknowledge_shpool_session(
+        &mut self,
+        logical_id: TerminalId,
+        physical_id: TerminalId,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let (result, rx) = oneshot::channel();
+        if self
+            .pending_terminal_ops_tx
+            .try_send(DbOperation::Acknowledge {
+                logical_id,
+                physical_id,
+                result,
+            })
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("terminal metadata writer stopped")));
+        }
+        cx.spawn(async move |store, cx| {
+            rx.await.context("terminal metadata writer stopped")??;
+            store.update(cx, |store, cx| {
+                if let Some(row) = store
+                    .shpool_reservations
+                    .get_mut(&logical_id)
+                    .and_then(|rows| rows.iter_mut().find(|row| row.physical_id == physical_id))
+                {
+                    row.ready = true;
+                    cx.notify();
+                }
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Only call after a kill receipt proves the exact physical session ended.
+    /// The active row is removed last, together with the logical metadata.
+    pub(crate) fn forget_shpool_session(
+        &mut self,
+        logical_id: TerminalId,
+        physical_id: TerminalId,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let rows = self.shpool_reservations(logical_id);
+        let Some(row) = rows.iter().find(|row| row.physical_id == physical_id) else {
+            return Task::ready(Err(anyhow::anyhow!("unknown shpool reservation")));
+        };
+        if !row.ready {
+            return Task::ready(Err(anyhow::anyhow!(
+                "cannot forget an unresolved shpool reservation"
+            )));
+        }
+        let active = row.active;
+        if active && (rows.len() != 1 || !self.is_intentionally_closing(logical_id)) {
+            return Task::ready(Err(anyhow::anyhow!(
+                "active shpool reservation can only be forgotten last during close"
+            )));
+        }
+        let (result, rx) = oneshot::channel();
+        if self
+            .pending_terminal_ops_tx
+            .try_send(DbOperation::Forget {
+                logical_id,
+                physical_id,
+                active,
+                result,
+            })
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("terminal metadata writer stopped")));
+        }
+        cx.spawn(async move |store, cx| {
+            rx.await.context("terminal metadata writer stopped")??;
+            store.update(cx, |store, cx| {
+                if active {
+                    store.shpool_reservations.remove(&logical_id);
+                    store.remove_cached_metadata(logical_id);
+                } else if let Some(rows) = store.shpool_reservations.get_mut(&logical_id) {
+                    rows.retain(|row| row.physical_id != physical_id);
+                }
+                cx.notify();
+            })?;
+            Ok(())
+        })
+    }
+
+    pub fn complete_intentional_close(
+        &mut self,
+        terminal_id: TerminalId,
+        succeeded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.closing_terminal_ids.remove(&terminal_id);
+        if succeeded && self.shpool_reservations(terminal_id).is_empty() {
+            self.intentionally_closed_terminal_ids.insert(terminal_id);
+            self.delete(terminal_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn can_forget_unlocated_terminal(&self, terminal_id: TerminalId) -> bool {
+        !self.is_restore_blocked(terminal_id)
+            && self.reload_task.is_none()
+            && !self.shpool_operations.contains_key(&terminal_id)
+            && self.shpool_reservations(terminal_id).is_empty()
+            && self
+                .entry(terminal_id)
+                .is_some_and(|entry| entry.shpool_context.is_none())
+    }
+
+    /// Removes the saved record after explicit user confirmation, without contacting a daemon.
+    pub fn forget_unlocated_terminal(
+        &mut self,
+        terminal_id: TerminalId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_forget_unlocated_terminal(terminal_id) {
+            return false;
+        }
+        self.intentionally_closed_terminal_ids.insert(terminal_id);
+        self.delete(terminal_id, cx);
+        true
     }
 
     pub fn rename_terminal(
@@ -283,6 +657,9 @@ impl TerminalThreadMetadataStore {
         title: SharedString,
         cx: &mut Context<Self>,
     ) {
+        if self.is_restore_blocked(terminal_id) {
+            return;
+        }
         let Some(mut metadata) = self.entry(terminal_id).cloned() else {
             return;
         };
@@ -310,8 +687,10 @@ impl TerminalThreadMetadataStore {
             .flatten()
             .filter(|id| {
                 self.terminals.get(id).is_some_and(|terminal| {
-                    terminal.remote_connection.as_ref().map(|o| o.identity())
-                        == remote_connection.map(|o| o.identity())
+                    same_terminal_remote_connection(
+                        terminal.remote_connection.as_ref(),
+                        remote_connection,
+                    )
                 })
             })
             .copied()
@@ -322,7 +701,9 @@ impl TerminalThreadMetadataStore {
         }
 
         for terminal_id in terminal_ids {
-            if let Some(mut terminal) = self.terminals.get(&terminal_id).cloned() {
+            if !self.is_restore_blocked(terminal_id)
+                && let Some(mut terminal) = self.terminals.get(&terminal_id).cloned()
+            {
                 mutate(&mut terminal.worktree_paths);
                 self.save_internal(terminal);
             }
@@ -331,8 +712,118 @@ impl TerminalThreadMetadataStore {
         cx.notify();
     }
 
-    fn save_internal(&mut self, metadata: TerminalThreadMetadata) {
+    pub fn update_worktree_paths_for_project(
+        &mut self,
+        worktree_paths: &WorktreePaths,
+        path_style: PathStyle,
+        remote_connection: Option<&RemoteConnectionOptions>,
+        cx: &mut Context<Self>,
+    ) {
+        if worktree_paths.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let terminal_ids: Vec<TerminalId> = self.terminals.keys().copied().collect();
+        for terminal_id in terminal_ids {
+            if !self.is_restore_blocked(terminal_id)
+                && let Some(terminal) = self.terminals.get(&terminal_id).cloned()
+            {
+                if terminal.folder_paths().is_empty()
+                    && same_terminal_remote_connection(
+                        terminal.remote_connection.as_ref(),
+                        remote_connection,
+                    )
+                    && terminal
+                        .working_directory
+                        .as_ref()
+                        .is_some_and(|working_directory| {
+                            worktree_paths
+                                .folder_path_list()
+                                .paths()
+                                .iter()
+                                .any(|folder_path| {
+                                    path_style.starts_with(working_directory, folder_path)
+                                })
+                        })
+                {
+                    let mut updated = terminal;
+                    updated.worktree_paths = worktree_paths.clone();
+                    self.save_internal(updated);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Update the locator of a legacy record once it has been found.
+    pub fn reserve_shpool_context(
+        &mut self,
+        terminal_id: TerminalId,
+        context: project::terminals::ShpoolSessionContext,
+        remote_connection: Option<RemoteConnectionOptions>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        context.validate()?;
+        anyhow::ensure!(!self.intentionally_closed_terminal_ids.contains(&terminal_id),
+            "terminal was already closed before its daemon reservation");
+        if let Some(existing) = self.entry(terminal_id).and_then(|row| row.shpool_context.as_ref()) {
+            anyhow::ensure!(existing == &context,
+                "another project reserved a different original shpool locator");
+            return Ok(());
+        }
+        self.remember_shpool_context(terminal_id, context, remote_connection, cx);
+        Ok(())
+    }
+
+    /// Pin only an existing row. Pending closes may learn the locator, but
+    /// completed closes must never be resurrected by a late spawn result.
+    pub fn remember_shpool_context(
+        &mut self,
+        terminal_id: TerminalId,
+        context: project::terminals::ShpoolSessionContext,
+        remote_connection: Option<RemoteConnectionOptions>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .intentionally_closed_terminal_ids
+            .contains(&terminal_id)
+            || self.reservation_for(terminal_id).is_some()
+        {
+            return;
+        }
+        let Some(mut metadata) = self.entry(terminal_id).cloned() else {
+            return;
+        };
+        if let Some(existing) = &metadata.shpool_context {
+            if !existing.same_daemon(&context) {
+                log::warn!("refusing to replace an original shpool context");
+            }
+            return;
+        }
+        if metadata.remote_connection.is_none() {
+            metadata.remote_connection = remote_connection;
+        }
+        metadata.shpool_context = Some(context);
+        self.save_internal(metadata);
+        cx.notify();
+    }
+
+    fn save_internal(&mut self, mut metadata: TerminalThreadMetadata) {
         if let Some(existing) = self.terminals.get(&metadata.terminal_id) {
+            metadata.created_at = existing.created_at;
+            if existing.shpool_context.is_some() {
+                metadata.shpool_context = existing.shpool_context.clone();
+            }
+            if metadata.folder_paths().is_empty() && !existing.folder_paths().is_empty() {
+                metadata.worktree_paths = existing.worktree_paths.clone();
+            }
+            if metadata.remote_connection.is_none() && existing.remote_connection.is_some() {
+                metadata.remote_connection = existing.remote_connection.clone();
+            }
+
             if existing.folder_paths() != metadata.folder_paths()
                 && let Some(ids) = self.terminals_by_paths.get_mut(existing.folder_paths())
             {
@@ -372,6 +863,20 @@ impl TerminalThreadMetadataStore {
     }
 
     pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        if !self.shpool_reservations(terminal_id).is_empty() {
+            return;
+        }
+        self.remove_cached_metadata(terminal_id);
+        self.pending_terminal_ops_tx
+            .try_send(DbOperation::Delete(terminal_id))
+            .log_err();
+        cx.notify();
+    }
+
+    fn remove_cached_metadata(&mut self, terminal_id: TerminalId) {
+        if self.reload_task.is_some() {
+            self.deleted_terminal_ids.insert(terminal_id);
+        }
         if let Some(terminal) = self.terminals.remove(&terminal_id) {
             if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                 ids.remove(&terminal_id);
@@ -384,10 +889,6 @@ impl TerminalThreadMetadataStore {
                 ids.remove(&terminal_id);
             }
         }
-        self.pending_terminal_ops_tx
-            .try_send(DbOperation::Delete(terminal_id))
-            .log_err();
-        cx.notify();
     }
 
     fn new(db: TerminalThreadMetadataDb, cx: &mut Context<Self>) -> Self {
@@ -400,17 +901,59 @@ impl TerminalThreadMetadataStore {
                     while let Ok(update) = rx.try_recv() {
                         updates.push(update);
                     }
-                    let updates = Self::dedup_db_operations(updates);
+                    let mut pending = HashMap::default();
                     for operation in updates {
-                        match operation {
+                        let operation = match operation {
                             DbOperation::Upsert(metadata) => {
-                                db.save(metadata).await.log_err();
+                                pending.insert(metadata.terminal_id, Some(metadata));
+                                continue;
                             }
                             DbOperation::Delete(terminal_id) => {
-                                db.delete(terminal_id).await.log_err();
+                                pending.insert(terminal_id, None);
+                                continue;
                             }
+                            operation => operation,
+                        };
+                        Self::flush_metadata(&db, &mut pending).await;
+                        match operation {
+                            DbOperation::Reserve {
+                                metadata,
+                                reservation,
+                                replace,
+                                result,
+                            } => {
+                                let _ = result.send(
+                                    db.save_with_reservation(
+                                        metadata,
+                                        Some((reservation, replace)),
+                                    )
+                                    .await,
+                                );
+                            }
+                            DbOperation::Acknowledge {
+                                logical_id,
+                                physical_id,
+                                result,
+                            } => {
+                                let _ = result.send(
+                                    db.acknowledge_shpool_session(logical_id, physical_id).await,
+                                );
+                            }
+                            DbOperation::Forget {
+                                logical_id,
+                                physical_id,
+                                active,
+                                result,
+                            } => {
+                                let _ = result.send(
+                                    db.forget_shpool_session(logical_id, physical_id, active)
+                                        .await,
+                                );
+                            }
+                            DbOperation::Upsert(_) | DbOperation::Delete(_) => unreachable!(),
                         }
                     }
+                    Self::flush_metadata(&db, &mut pending).await;
                 }
             }
         });
@@ -420,7 +963,14 @@ impl TerminalThreadMetadataStore {
             terminals: HashMap::default(),
             terminals_by_paths: HashMap::default(),
             terminals_by_main_paths: HashMap::default(),
+            deleted_terminal_ids: HashSet::default(),
+            closing_terminal_ids: HashSet::default(),
+            intentionally_closed_terminal_ids: HashSet::default(),
+            shpool_reservations: HashMap::default(),
+            shpool_operations: HashMap::default(),
+            shpool_ledger_load_failed: false,
             reload_task: None,
+            load_error: None,
             pending_terminal_ops_tx: tx,
             _db_operations_task,
         };
@@ -428,15 +978,17 @@ impl TerminalThreadMetadataStore {
         this
     }
 
-    fn dedup_db_operations(operations: Vec<DbOperation>) -> Vec<DbOperation> {
-        let mut ops = HashMap::default();
-        for operation in operations.into_iter().rev() {
-            if ops.contains_key(&operation.id()) {
-                continue;
+    async fn flush_metadata(
+        db: &TerminalThreadMetadataDb,
+        pending: &mut HashMap<TerminalId, Option<TerminalThreadMetadata>>,
+    ) {
+        for (id, metadata) in pending.drain() {
+            if let Some(metadata) = metadata {
+                db.save(metadata).await.log_err();
+            } else {
+                db.delete(id).await.log_err();
             }
-            ops.insert(operation.id(), operation);
         }
-        ops.into_values().collect()
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -445,22 +997,50 @@ impl TerminalThreadMetadataStore {
             cx.spawn(async move |this, cx| {
                 let rows = cx
                     .background_spawn(async move {
-                        db.list()
-                            .context("Failed to fetch terminal thread metadata")
+                        let metadata = db
+                            .list()
+                            .context("Failed to fetch terminal thread metadata")?;
+                        let reservations = db
+                            .list_shpool_reservations()
+                            .context("Failed to fetch shpool reservations")?;
+                        Ok::<_, anyhow::Error>((metadata, reservations))
                     })
-                    .await
-                    .log_err()
-                    .unwrap_or_default();
+                    .await;
 
                 this.update(cx, |this, cx| {
-                    this.terminals.clear();
-                    this.terminals_by_paths.clear();
-                    this.terminals_by_main_paths.clear();
-
+                    let (rows, reservations) = match rows {
+                        Ok((loaded, reservations)) => {
+                            this.shpool_ledger_load_failed = false;
+                            this.load_error = (loaded.failed_rows > 0).then(|| {
+                                log::warn!("Unable to decode {} saved terminal metadata rows; originals retained", loaded.failed_rows);
+                                format!("Some saved terminals could not be restored ({}). Their saved data was kept.", loaded.failed_rows).into()
+                            });
+                            (loaded.rows, reservations)
+                        }
+                        Err(error) => {
+                            this.shpool_ledger_load_failed = true;
+                            log::error!("Failed to fetch terminal thread metadata: {error:#}");
+                            this.load_error = Some("Saved terminals could not be loaded. Their saved data was kept.".into());
+                            (Vec::new(), Vec::new())
+                        }
+                    };
+                    this.shpool_reservations.clear();
+                    for (logical_id, reservation) in reservations {
+                        this.shpool_reservations
+                            .entry(logical_id)
+                            .or_default()
+                            .push(reservation);
+                    }
                     for row in rows {
-                        this.cache_terminal_metadata(row);
+                        if !this.deleted_terminal_ids.contains(&row.terminal_id)
+                            && !this.terminals.contains_key(&row.terminal_id)
+                        {
+                            this.cache_terminal_metadata(row);
+                        }
                     }
 
+                    this.deleted_terminal_ids.clear();
+                    this.reload_task = None;
                     cx.notify();
                 })
                 .ok();
@@ -471,6 +1051,11 @@ impl TerminalThreadMetadataStore {
 }
 
 struct TerminalThreadMetadataDb(ThreadSafeConnection);
+
+struct LoadedTerminalMetadata {
+    rows: Vec<TerminalThreadMetadata>,
+    failed_rows: usize,
+}
 
 impl Domain for TerminalThreadMetadataDb {
     const NAME: &str = stringify!(TerminalThreadMetadataDb);
@@ -488,23 +1073,78 @@ impl Domain for TerminalThreadMetadataDb {
             main_worktree_paths_order TEXT,
             remote_connection TEXT
         ) STRICT;
-    )];
+    ), r#"
+        UPDATE sidebar_terminal_threads
+        SET remote_connection = CASE WHEN json_valid(remote_connection)
+            THEN json_remove(remote_connection, '$.Ssh.password')
+            ELSE remote_connection END
+        WHERE remote_connection IS NOT NULL;
+    "#,
+        sql!(
+            ALTER TABLE sidebar_terminal_threads ADD COLUMN shpool_context TEXT;
+        ),
+        "
+        CREATE TABLE sidebar_terminal_shpool_reservations (
+            terminal_id TEXT NOT NULL REFERENCES sidebar_terminal_threads(terminal_id),
+            physical_id TEXT NOT NULL UNIQUE,
+            context TEXT NOT NULL,
+            remote_connection TEXT,
+            ready INTEGER NOT NULL CHECK(ready IN (0, 1)),
+            active INTEGER NOT NULL CHECK(active IN (0, 1)),
+            PRIMARY KEY (terminal_id, physical_id)
+        ) STRICT;
+        CREATE UNIQUE INDEX sidebar_terminal_active_shpool_reservation
+            ON sidebar_terminal_shpool_reservations(terminal_id) WHERE active = 1;
+    ",
+    ];
 }
 
 db::static_connection!(TerminalThreadMetadataDb, []);
 
+fn remote_connection_for_persistence(
+    remote_connection: Option<RemoteConnectionOptions>,
+) -> Option<RemoteConnectionOptions> {
+    remote_connection.map(|connection| match connection {
+        RemoteConnectionOptions::Ssh(mut options) => {
+            options.password = None;
+            RemoteConnectionOptions::Ssh(options)
+        }
+        connection => connection,
+    })
+}
+
 impl TerminalThreadMetadataDb {
-    pub fn list(&self) -> anyhow::Result<Vec<TerminalThreadMetadata>> {
-        self.select::<TerminalThreadMetadata>(
+    fn list(&self) -> anyhow::Result<LoadedTerminalMetadata> {
+        let mut statement = Statement::prepare(
+            &self.0,
             "SELECT terminal_id, title, custom_title, created_at, \
             working_directory, folder_paths, folder_paths_order, main_worktree_paths, \
-            main_worktree_paths_order, remote_connection \
+            main_worktree_paths_order, remote_connection, shpool_context \
             FROM sidebar_terminal_threads \
             ORDER BY created_at DESC",
-        )?()
+        )?;
+        // Decode each row independently. Never treat an invalid remote host as
+        // local, rewrite its payload, or let it hide unrelated valid terminals.
+        let decoded = statement.map(|row| Ok(row.column::<TerminalThreadMetadata>()))?;
+        let mut loaded = LoadedTerminalMetadata { rows: Vec::new(), failed_rows: 0 };
+        for row in decoded {
+            match row {
+                Ok(row) => loaded.rows.push(row),
+                Err(_) => loaded.failed_rows += 1,
+            }
+        }
+        Ok(loaded)
     }
 
     pub async fn save(&self, row: TerminalThreadMetadata) -> anyhow::Result<()> {
+        self.save_with_reservation(row, None).await
+    }
+
+    async fn save_with_reservation(
+        &self,
+        row: TerminalThreadMetadata,
+        reservation: Option<(ShpoolSessionReservation, Option<TerminalId>)>,
+    ) -> anyhow::Result<()> {
         let terminal_id = row.terminal_id.to_key_string();
         let title = row.title.to_string();
         let custom_title = row.custom_title.as_ref().map(ToString::to_string);
@@ -526,27 +1166,36 @@ impl TerminalThreadMetadataDb {
             } else {
                 (Some(main_serialized.paths), Some(main_serialized.order))
             };
-        let remote_connection = row
-            .remote_connection
+        let remote_connection = remote_connection_for_persistence(row.remote_connection)
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
             .context("serialize terminal thread remote connection")?;
 
-        self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection) \
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-                       ON CONFLICT(terminal_id) DO UPDATE SET \
+        let shpool_context = row.shpool_context.as_ref().map(|context| {
+            context.validate()?;
+            serde_json::to_string(context).context("serialize original shpool context")
+        }).transpose()?;
+
+        self.write(move |conn| conn.with_savepoint("save_sidebar_terminal", || {
+            let mut sql = String::from("INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, shpool_context) \
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ");
+            if reservation.is_some() {
+                sql.push_str("ON CONFLICT(terminal_id) DO NOTHING");
+            } else {
+                sql.push_str("ON CONFLICT(terminal_id) DO UPDATE SET \
                            title = excluded.title, \
                            custom_title = excluded.custom_title, \
-                           created_at = excluded.created_at, \
+                           created_at = sidebar_terminal_threads.created_at, \
                            working_directory = excluded.working_directory, \
-                           folder_paths = excluded.folder_paths, \
-                           folder_paths_order = excluded.folder_paths_order, \
-                           main_worktree_paths = excluded.main_worktree_paths, \
-                           main_worktree_paths_order = excluded.main_worktree_paths_order, \
-                           remote_connection = excluded.remote_connection";
-            let mut stmt = Statement::prepare(conn, sql)?;
+                           folder_paths = COALESCE(excluded.folder_paths, sidebar_terminal_threads.folder_paths), \
+                           folder_paths_order = COALESCE(excluded.folder_paths_order, sidebar_terminal_threads.folder_paths_order), \
+                           main_worktree_paths = COALESCE(excluded.main_worktree_paths, sidebar_terminal_threads.main_worktree_paths), \
+                           main_worktree_paths_order = COALESCE(excluded.main_worktree_paths_order, sidebar_terminal_threads.main_worktree_paths_order), \
+                           remote_connection = COALESCE(excluded.remote_connection, sidebar_terminal_threads.remote_connection), \
+                           shpool_context = COALESCE(sidebar_terminal_threads.shpool_context, excluded.shpool_context)");
+            }
+            let mut stmt = Statement::prepare(conn, &sql)?;
             let mut i = stmt.bind(&terminal_id, 1)?;
             i = stmt.bind(&title, i)?;
             i = stmt.bind(&custom_title, i)?;
@@ -556,9 +1205,118 @@ impl TerminalThreadMetadataDb {
             i = stmt.bind(&folder_paths_order, i)?;
             i = stmt.bind(&main_worktree_paths, i)?;
             i = stmt.bind(&main_worktree_paths_order, i)?;
-            stmt.bind(&remote_connection, i)?;
-            stmt.exec()
+            i = stmt.bind(&remote_connection, i)?;
+            stmt.bind(&shpool_context, i)?;
+            stmt.exec()?;
+            if let Some((reservation, replace)) = reservation {
+                reservation.context.validate()?;
+                let context = serde_json::to_string(&reservation.context)?;
+                let remote_connection = remote_connection_for_persistence(reservation.remote_connection)
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                let mut active = conn.select_row_bound::<_, String>(
+                    "SELECT physical_id FROM sidebar_terminal_shpool_reservations \
+                     WHERE terminal_id = ? AND active = 1",
+                )?;
+                anyhow::ensure!(
+                    active(terminal_id.as_str())? == replace.map(TerminalId::to_key_string),
+                    "active shpool reservation changed before replacement",
+                );
+                let mut count = conn.select_row_bound::<_, i64>(
+                    "SELECT COUNT(*) FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?",
+                )?;
+                anyhow::ensure!(
+                    count(terminal_id.as_str())?.context("missing reservation count")? < MAX_SHPOOL_RESERVATIONS as i64,
+                    "too many unresolved shpool sessions; close the terminal to resolve them before replacing it",
+                );
+                conn.exec_bound(
+                    "UPDATE sidebar_terminal_shpool_reservations SET active = 0 \
+                     WHERE terminal_id = ? AND active = 1",
+                )?(terminal_id.as_str())?;
+                conn.exec_bound(
+                    "INSERT INTO sidebar_terminal_shpool_reservations \
+                     (terminal_id, physical_id, context, remote_connection, ready, active) \
+                     VALUES (?, ?, ?, ?, ?, 1)",
+                )?((terminal_id.as_str(), reservation.physical_id.to_key_string(), context,
+                     remote_connection, reservation.ready))?;
+            }
+            Ok(())
+        }))
+        .await
+    }
+
+    fn list_shpool_reservations(
+        &self,
+    ) -> anyhow::Result<Vec<(TerminalId, ShpoolSessionReservation)>> {
+        Statement::prepare(
+            &self.0,
+            "SELECT terminal_id, physical_id, context, remote_connection, ready, active \
+             FROM sidebar_terminal_shpool_reservations ORDER BY active",
+        )?
+        .map(|row| {
+            let (logical_id, physical_id, context, remote_connection, ready, active) =
+                row.column::<(String, String, String, Option<String>, bool, bool)>()?;
+            let context: project::terminals::ShpoolSessionContext = serde_json::from_str(&context)?;
+            context.validate()?;
+            let remote_connection = remote_connection
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            Ok((
+                TerminalId::from_key_string(&logical_id)?,
+                ShpoolSessionReservation {
+                    physical_id: TerminalId::from_key_string(&physical_id)?,
+                    context,
+                    remote_connection: remote_connection_for_persistence(remote_connection),
+                    ready,
+                    active,
+                },
+            ))
         })
+    }
+
+    async fn acknowledge_shpool_session(
+        &self,
+        logical_id: TerminalId,
+        physical_id: TerminalId,
+    ) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            conn.select_row_bound::<_, String>(
+                "UPDATE sidebar_terminal_shpool_reservations SET ready = 1 \
+                 WHERE terminal_id = ? AND physical_id = ? RETURNING physical_id",
+            )?((logical_id.to_key_string(), physical_id.to_key_string()))?
+            .context("unknown shpool reservation")?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn forget_shpool_session(
+        &self,
+        logical_id: TerminalId,
+        physical_id: TerminalId,
+        active: bool,
+    ) -> anyhow::Result<()> {
+        self.write(move |conn| conn.with_savepoint("forget_shpool_session", || {
+            let logical_id = logical_id.to_key_string();
+            if active {
+                let count = conn.select_row_bound::<_, i64>(
+                    "SELECT COUNT(*) FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?",
+                )?(logical_id.as_str())?;
+                anyhow::ensure!(count == Some(1), "cannot forget active shpool before retired reservations are cleaned");
+            }
+            conn.select_row_bound::<_, String>(
+                "DELETE FROM sidebar_terminal_shpool_reservations \
+                 WHERE terminal_id = ? AND physical_id = ? AND active = ? AND ready = 1 \
+                 RETURNING physical_id",
+            )?((logical_id.as_str(), physical_id.to_key_string(), active))?
+                .context("unknown shpool reservation")?;
+            if active {
+                conn.exec_bound("DELETE FROM sidebar_terminal_threads WHERE terminal_id = ?")?(logical_id.as_str())?;
+            }
+            Ok(())
+        }))
         .await
     }
 
@@ -567,7 +1325,9 @@ impl TerminalThreadMetadataDb {
         self.write(move |conn| {
             let mut stmt = Statement::prepare(
                 conn,
-                "DELETE FROM sidebar_terminal_threads WHERE terminal_id = ?",
+                "DELETE FROM sidebar_terminal_threads WHERE terminal_id = ?1 AND NOT EXISTS ( \
+                     SELECT 1 FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?1 \
+                 )",
             )?;
             stmt.bind(&terminal_id, 1)?;
             stmt.exec()
@@ -592,6 +1352,12 @@ impl Column for TerminalThreadMetadata {
             Column::column(statement, next)?;
         let (remote_connection_json, next): (Option<String>, i32) =
             Column::column(statement, next)?;
+        let (shpool_context_json, next): (Option<String>, i32) =
+            Column::column(statement, next)?;
+        let shpool_context = shpool_context_json.as_deref()
+            .map(serde_json::from_str::<project::terminals::ShpoolSessionContext>)
+            .transpose().context("deserialize original shpool context")?;
+        if let Some(context) = &shpool_context { context.validate()?; }
 
         let folder_paths = folder_paths_str
             .map(|paths| {
@@ -616,12 +1382,15 @@ impl Column for TerminalThreadMetadata {
             .map(serde_json::from_str::<RemoteConnectionOptions>)
             .transpose()
             .context("deserialize terminal thread remote connection")?;
+        // Defense for legacy rows read outside the normal migration/open path.
+        let remote_connection = remote_connection_for_persistence(remote_connection);
 
         let worktree_paths = WorktreePaths::from_path_lists(main_worktree_paths, folder_paths)
-            .unwrap_or_else(|_| WorktreePaths::default());
+            .context("deserialize terminal thread worktree paths")?;
 
         Ok((
             TerminalThreadMetadata {
+                shpool_context,
                 terminal_id: TerminalId::from_key_string(&terminal_id)?,
                 title: SharedString::from(title),
                 custom_title: custom_title
@@ -653,6 +1422,7 @@ mod tests {
     fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
         let now = Utc::now();
         TerminalThreadMetadata {
+            shpool_context: None,
             terminal_id: TerminalId::new(),
             title: SharedString::from(title.to_string()),
             custom_title: None,
@@ -661,6 +1431,409 @@ mod tests {
             remote_connection: None,
             working_directory: None,
         }
+    }
+
+    #[gpui::test]
+    async fn test_forget_unlocated_terminal_only_removes_unowned_record(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let legacy = metadata("Old ordinary terminal", WorktreePaths::default());
+        let mut located = metadata("Managed terminal", WorktreePaths::default());
+        located.shpool_context = Some(project::terminals::ShpoolSessionContext::for_test());
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(legacy.clone(), cx);
+                store.save(located.clone(), cx);
+                assert!(!store.forget_unlocated_terminal(located.terminal_id, cx));
+                assert!(store.begin_intentional_close(legacy.terminal_id));
+                assert!(!store.forget_unlocated_terminal(legacy.terminal_id, cx));
+                store.complete_intentional_close(legacy.terminal_id, false, cx);
+                assert!(store.forget_unlocated_terminal(legacy.terminal_id, cx));
+                assert!(store.entry(legacy.terminal_id).is_none());
+                assert_eq!(store.entry(located.terminal_id), Some(&located));
+                assert!(store.is_restore_blocked(legacy.terminal_id));
+                store.save(legacy.clone(), cx);
+                assert!(store.entry(legacy.terminal_id).is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_intentional_close_blocks_restore_and_tombstones_stale_snapshots(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let metadata = metadata("Closing", WorktreePaths::default());
+        let terminal_id = metadata.terminal_id;
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(metadata.clone(), cx);
+                assert!(store.begin_intentional_close(terminal_id));
+                assert!(store.is_intentionally_closing(terminal_id));
+                store.save(metadata.clone(), cx);
+                store.complete_intentional_close(terminal_id, false, cx);
+                assert!(!store.is_intentionally_closing(terminal_id));
+                assert!(store.begin_intentional_close(terminal_id));
+                store.complete_intentional_close(terminal_id, true, cx);
+                assert!(store.is_restore_blocked(terminal_id));
+                assert!(!store.begin_intentional_close(terminal_id));
+                store.save(metadata, cx);
+                assert!(
+                    store.entry(terminal_id).is_none(),
+                    "a stale restore snapshot must not resurrect an intentionally closed terminal"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_terminal_daemon_locator_remains_immutable_in_cache_and_database(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
+        let paths = PathList::new(&[PathBuf::from("/original")]);
+        let mut original = metadata("Original", WorktreePaths::from_folder_paths(&paths));
+        let context = project::terminals::ShpoolSessionContext::for_test();
+        original.shpool_context = Some(context.clone());
+        let mut changed = original.clone();
+        changed.title = "Retitled".into();
+        changed.remote_connection = Some(RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: 77 }));
+        changed.shpool_context = Some(project::terminals::ShpoolSessionContext::new(
+            "/different/shpool".into(), "/tmp/different.socket".into(),
+        ).unwrap());
+        let changed_paths = PathList::new(&[PathBuf::from("/reordered")]);
+        changed.worktree_paths = WorktreePaths::from_folder_paths(&changed_paths);
+        store.update(cx, |store, cx| {
+            store.save(original.clone(), cx);
+            store.save(changed.clone(), cx);
+        });
+        store.read_with(cx, |store, _| {
+            let saved = store.entry(original.terminal_id).unwrap();
+            assert_eq!(saved.shpool_context.as_ref(), Some(&context));
+            assert_eq!(saved.remote_connection,
+                Some(RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: 77 })),
+                "connection routing keeps its existing update contract");
+            assert_eq!(saved.folder_paths(), &changed_paths);
+            assert_eq!(saved.title.as_ref(), "Retitled");
+        });
+        let db = TerminalThreadMetadataDb(
+            db::open_test_db::<TerminalThreadMetadataDb>("TERMINAL_DAEMON_LOCATOR_ROUNDTRIP").await,
+        );
+        db.save(original.clone()).await.unwrap();
+        db.save(changed).await.unwrap();
+        let loaded = db.list().unwrap();
+        assert_eq!(loaded.failed_rows, 0);
+        assert_eq!(loaded.rows.len(), 1);
+        assert_eq!(loaded.rows[0].shpool_context.as_ref(), Some(&context));
+        assert_eq!(loaded.rows[0].remote_connection,
+            Some(RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: 77 })));
+        assert_eq!(loaded.rows[0].folder_paths(), &changed_paths);
+        let legacy = metadata("Legacy", WorktreePaths::from_folder_paths(&paths));
+        db.save(legacy.clone()).await.unwrap();
+        assert!(db.list().unwrap().rows.iter()
+            .find(|row| row.terminal_id == legacy.terminal_id).unwrap().shpool_context.is_none());
+    }
+
+    #[gpui::test]
+    async fn test_corrupt_daemon_locator_is_isolated_without_rewriting_legacy_rows(
+        _cx: &mut TestAppContext,
+    ) {
+        let db = TerminalThreadMetadataDb(
+            db::open_test_db::<TerminalThreadMetadataDb>("TERMINAL_DAEMON_LOCATOR_CORRUPTION").await,
+        );
+        let paths = PathList::new(&[PathBuf::from("/saved")]);
+        let valid = metadata("Valid legacy", WorktreePaths::from_folder_paths(&paths));
+        let mut invalid = metadata("Invalid locator", WorktreePaths::from_folder_paths(&paths));
+        let context = project::terminals::ShpoolSessionContext::for_test();
+        invalid.shpool_context = Some(context.clone());
+        db.save(valid.clone()).await.unwrap();
+        db.save(invalid.clone()).await.unwrap();
+        for raw in [
+            "not-json",
+            r#"{"program":"relative","socket":"/tmp/original.socket"}"#,
+            r#"{"program":"/shpool","socket":"relative"}"#,
+            r#"{"program":"/shpool","socket":"/tmp/original.socket","env":{"TOKEN":"synthetic"}}"#,
+        ] {
+            let key = invalid.terminal_id.to_key_string();
+            let raw_value = raw.to_string();
+            db.write(move |conn| {
+                let mut statement = Statement::prepare(conn,
+                    "UPDATE sidebar_terminal_threads SET shpool_context = ?1 WHERE terminal_id = ?2")?;
+                let next = statement.bind(&raw_value, 1)?;
+                statement.bind(&key, next)?;
+                statement.exec()
+            }).await.unwrap();
+            let loaded = db.list().unwrap();
+            assert_eq!(loaded.failed_rows, 1);
+            assert_eq!(loaded.rows, vec![valid.clone()]);
+            let raw_values = db.select::<String>(
+                "SELECT shpool_context FROM sidebar_terminal_threads WHERE shpool_context IS NOT NULL",
+            ).unwrap()().unwrap();
+            assert_eq!(raw_values, vec![raw.to_string()]);
+        }
+        let key = invalid.terminal_id.to_key_string();
+        let repaired = serde_json::to_string(&context).unwrap();
+        db.write(move |conn| {
+            let mut statement = Statement::prepare(conn,
+                "UPDATE sidebar_terminal_threads SET shpool_context = ?1 WHERE terminal_id = ?2")?;
+            let next = statement.bind(&repaired, 1)?;
+            statement.bind(&key, next)?;
+            statement.exec()
+        }).await.unwrap();
+        let loaded = db.list().unwrap();
+        assert_eq!(loaded.failed_rows, 0);
+        assert!(loaded.rows.contains(&valid));
+        assert!(loaded.rows.contains(&invalid));
+    }
+
+    #[test]
+    fn test_terminal_metadata_persistence_strips_ssh_password() {
+        let connection = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "example.com".into(),
+            username: Some("alice".into()),
+            port: Some(2222),
+            password: Some("plaintext-secret".into()),
+            ..Default::default()
+        });
+
+        let persisted = remote_connection_for_persistence(Some(connection))
+            .expect("remote connection should be retained");
+        let RemoteConnectionOptions::Ssh(options) = persisted else {
+            panic!("SSH connection should remain SSH")
+        };
+        assert_eq!(options.host.to_string(), "example.com");
+        assert_eq!(options.username.as_deref(), Some("alice"));
+        assert_eq!(options.port, Some(2222));
+        assert_eq!(options.password, None);
+        assert!(
+            !serde_json::to_string(&options)
+                .expect("sanitized options should serialize")
+                .contains("plaintext-secret")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_legacy_terminal_password_migration_scrubs_rows_and_loaded_values(
+        _cx: &mut TestAppContext,
+    ) {
+        let db = TerminalThreadMetadataDb(
+            db::open_test_db::<TerminalThreadMetadataDb>("TERMINAL_LEGACY_PASSWORD_MIGRATION").await,
+        );
+        let paths = PathList::new(&[PathBuf::from("/z-project"), PathBuf::from("/a-project")]);
+        let mut legacy = metadata("Legacy terminal", WorktreePaths::from_folder_paths(&paths));
+        legacy.custom_title = Some("Custom title".into());
+        legacy.working_directory = Some(PathBuf::from("/z-project/subdir"));
+        legacy.remote_connection = Some(RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "example.com".into(), username: Some("alice".into()), port: Some(2222),
+            password: Some("synthetic-legacy-secret".into()), ..Default::default()
+        }));
+        db.save(legacy.clone()).await.unwrap();
+        let mut raw = serde_json::to_value(legacy.remote_connection.as_ref().unwrap()).unwrap();
+        raw["Ssh"]["password"] = serde_json::Value::String("synthetic-legacy-secret".into());
+        let raw = serde_json::to_string(&raw).unwrap();
+        db.write(move |conn| {
+            let mut statement = Statement::prepare(conn, "UPDATE sidebar_terminal_threads SET remote_connection = ?1")?;
+            statement.bind(&raw, 1)?;
+            statement.exec()
+        }).await.unwrap();
+        let mut expected = legacy;
+        expected.remote_connection = remote_connection_for_persistence(expected.remote_connection);
+        // Loading must never expose the historical password, even before scrub.
+        let loaded = db.list().unwrap();
+        assert_eq!(loaded.failed_rows, 0);
+        assert_eq!(loaded.rows, vec![expected.clone()]);
+        let before = db.select::<String>("SELECT remote_connection FROM sidebar_terminal_threads").unwrap()().unwrap();
+        assert!(before[0].contains("synthetic-legacy-secret"));
+        for _ in 0..2 {
+            db.write(|conn| {
+                Statement::prepare(conn, <TerminalThreadMetadataDb as Domain>::MIGRATIONS[1])?.exec()
+            }).await.unwrap();
+        }
+        let after = db.select::<String>("SELECT remote_connection FROM sidebar_terminal_threads").unwrap()().unwrap();
+        assert!(!after[0].contains("synthetic-legacy-secret"));
+        let decoded: serde_json::Value = serde_json::from_str(&after[0]).unwrap();
+        assert!(decoded["Ssh"].get("password").is_none());
+        let loaded = db.list().unwrap();
+        assert_eq!(loaded.failed_rows, 0);
+        assert_eq!(loaded.rows, vec![expected]);
+        // Malformed legacy payloads and unrelated connection variants must not
+        // abort the scrub or silently become a local connection.
+        for raw in [Some("not-json".to_string()), Some(r#"{"Mock":{"id":7}}"#.to_string()), None] {
+            let value = raw.clone();
+            db.write(move |conn| {
+                let mut statement = Statement::prepare(conn, "UPDATE sidebar_terminal_threads SET remote_connection = ?1")?;
+                statement.bind(&value, 1)?;
+                statement.exec()
+            }).await.unwrap();
+            db.write(|conn| {
+                Statement::prepare(conn, <TerminalThreadMetadataDb as Domain>::MIGRATIONS[1])?.exec()
+            }).await.unwrap();
+            let values = db.select::<Option<String>>("SELECT remote_connection FROM sidebar_terminal_threads").unwrap()().unwrap();
+            assert_eq!(values, vec![raw]);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_corrupt_terminal_metadata_rows_are_isolated_and_recoverable(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let paths = PathList::new(&[Path::new("/saved-project")]);
+        let valid = metadata("Valid", WorktreePaths::from_folder_paths(&paths));
+        let malformed = metadata("Malformed remote", WorktreePaths::from_folder_paths(&paths));
+        let unknown = metadata("Unknown remote", WorktreePaths::from_folder_paths(&paths));
+        let bad_date = metadata("Invalid date", WorktreePaths::from_folder_paths(&paths));
+        let all = [valid.clone(), malformed.clone(), unknown.clone(), bad_date.clone()];
+        for row in &all {
+            db.save(row.clone()).await.unwrap();
+        }
+        for (id, raw) in [
+            (malformed.terminal_id, "not-json"),
+            (unknown.terminal_id, r#"{"UnknownFutureTransport":{"host":"example.com"}}"#),
+        ] {
+            let key = id.to_key_string();
+            let raw = raw.to_string();
+            db.write(move |conn| {
+                let mut statement = Statement::prepare(conn, "UPDATE sidebar_terminal_threads SET remote_connection = ?1 WHERE terminal_id = ?2")?;
+                let next = statement.bind(&raw, 1)?;
+                statement.bind(&key, next)?;
+                statement.exec()
+            }).await.unwrap();
+        }
+        let key = bad_date.terminal_id.to_key_string();
+        db.write(move |conn| {
+            let mut statement = Statement::prepare(conn, "UPDATE sidebar_terminal_threads SET created_at = 'invalid-date' WHERE terminal_id = ?1")?;
+            statement.bind(&key, 1)?;
+            statement.exec()
+        }).await.unwrap();
+        store.update(cx, |store, cx| store.reload(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(valid.terminal_id), Some(&valid));
+            assert_eq!(store.entries().count(), 1);
+            assert!(store.entries_for_path(&paths, None).any(|row| row.terminal_id == valid.terminal_id));
+            for row in [&malformed, &unknown, &bad_date] {
+                assert!(store.entry(row.terminal_id).is_none(), "corrupt metadata must not become a local terminal");
+            }
+            assert!(store.load_error().unwrap().contains("(3)"));
+        });
+        // Loading is read-only: preserve the exact original payloads for recovery.
+        let raw = db.select::<String>("SELECT remote_connection FROM sidebar_terminal_threads WHERE remote_connection IS NOT NULL ORDER BY title").unwrap()().unwrap();
+        assert_eq!(raw, vec!["not-json", r#"{"UnknownFutureTransport":{"host":"example.com"}}"#]);
+        let date = db.select::<String>("SELECT created_at FROM sidebar_terminal_threads WHERE title = 'Invalid date'").unwrap()().unwrap();
+        assert_eq!(date, vec!["invalid-date"]);
+        // Once the stored values are repaired, reload restores every row and
+        // clears the visible error without restarting or deleting anything.
+        let restored_date = bad_date.created_at.to_rfc3339();
+        db.write(move |conn| {
+            Statement::prepare(conn, "UPDATE sidebar_terminal_threads SET remote_connection = NULL")?.exec()?;
+            let mut statement = Statement::prepare(conn, "UPDATE sidebar_terminal_threads SET created_at = ?1 WHERE title = 'Invalid date'")?;
+            statement.bind(&restored_date, 1)?;
+            statement.exec()
+        }).await.unwrap();
+        store.update(cx, |store, cx| store.reload(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        store.read_with(cx, |store, _| {
+            assert!(store.load_error().is_none());
+            assert_eq!(store.entries().count(), all.len());
+            for row in &all {
+                assert_eq!(store.entry(row.terminal_id), Some(row));
+            }
+        });
+    }
+
+    #[gpui::test]
+    async fn test_invalid_terminal_worktree_pairs_do_not_adopt_other_project_context(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let saved_paths = PathList::new(&[Path::new("/saved-project")]);
+        let multiple_paths = PathList::new(&[
+            Path::new("/saved-project"),
+            Path::new("/another-saved-project"),
+        ]);
+        let empty_paths = PathList::default();
+        let valid = metadata("Valid saved roots", WorktreePaths::from_folder_paths(&saved_paths));
+        let rootless = metadata("Valid rootless terminal", WorktreePaths::default());
+        let linked_main_paths = PathList::new(&[Path::new("/main-project"), Path::new("/main-project")]);
+        let linked_folder_paths = PathList::new(&[Path::new("/z-linked"), Path::new("/a-linked")]);
+        let linked = metadata("Valid linked roots",
+            WorktreePaths::from_path_lists(linked_main_paths, linked_folder_paths).unwrap());
+        let mut invalid = metadata("Invalid path pairs", WorktreePaths::from_folder_paths(&saved_paths));
+        invalid.working_directory = Some(PathBuf::from("/adopting-project/subdir"));
+        for row in [&valid, &rootless, &linked, &invalid] {
+            db.save(row.clone()).await.unwrap();
+        }
+        let terminal_key = invalid.terminal_id.to_key_string();
+        let adopting_paths = PathList::new(&[Path::new("/adopting-project")]);
+        let adopting_context = WorktreePaths::from_folder_paths(&adopting_paths);
+        for (main_paths, folder_paths) in [
+            (&multiple_paths, &saved_paths),
+            (&saved_paths, &multiple_paths),
+            (&empty_paths, &saved_paths),
+            (&saved_paths, &empty_paths),
+        ] {
+            let main = main_paths.serialize();
+            let folders = folder_paths.serialize();
+            let raw_paths = (main.paths, main.order, folders.paths, folders.order);
+            let update_paths = raw_paths.clone();
+            let update_key = terminal_key.clone();
+            db.write(move |connection| {
+                let mut statement = Statement::prepare(connection,
+                    "UPDATE sidebar_terminal_threads SET main_worktree_paths = ?1, main_worktree_paths_order = ?2, folder_paths = ?3, folder_paths_order = ?4 WHERE terminal_id = ?5")?;
+                let next = statement.bind(&update_paths, 1)?;
+                statement.bind(&update_key, next)?;
+                statement.exec()
+            }).await.unwrap();
+            store.update(cx, |store, cx| store.reload(cx));
+            store.read_with(cx, |store, _| store.reload_task()).await;
+            // A corrupted pair must not become a rootless cached terminal that
+            // can be adopted by this unrelated project's matching cwd.
+            store.update(cx, |store, cx| {
+                store.update_worktree_paths_for_project(
+                    &adopting_context,
+                    PathStyle::Unix,
+                    None,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let stored = db.select_bound::<String, (String, String, String, String)>(
+                "SELECT main_worktree_paths, main_worktree_paths_order, folder_paths, folder_paths_order FROM sidebar_terminal_threads WHERE terminal_id = ?1",
+            ).unwrap()(terminal_key.clone()).unwrap();
+            assert_eq!(stored, vec![raw_paths], "failed restoration must preserve every raw path field");
+            store.read_with(cx, |store, _| {
+                assert_eq!(store.entry(valid.terminal_id), Some(&valid));
+                assert_eq!(store.entry(rootless.terminal_id), Some(&rootless));
+                assert_eq!(store.entry(linked.terminal_id), Some(&linked));
+                assert!(store.entry(invalid.terminal_id).is_none());
+                assert_eq!(store.entries().count(), 3);
+                assert!(store.load_error().unwrap().contains("(1)"));
+            });
+        }
+        let main = saved_paths.serialize();
+        let folders = saved_paths.serialize();
+        let restored_paths = (main.paths, main.order, folders.paths, folders.order);
+        db.write(move |connection| {
+            let mut statement = Statement::prepare(connection,
+                "UPDATE sidebar_terminal_threads SET main_worktree_paths = ?1, main_worktree_paths_order = ?2, folder_paths = ?3, folder_paths_order = ?4 WHERE terminal_id = ?5")?;
+            let next = statement.bind(&restored_paths, 1)?;
+            statement.bind(&terminal_key, next)?;
+            statement.exec()
+        }).await.unwrap();
+        store.update(cx, |store, cx| store.reload(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        store.read_with(cx, |store, _| {
+            assert!(store.load_error().is_none());
+            assert_eq!(store.entries().count(), 4);
+            for row in [&valid, &rootless, &linked, &invalid] {
+                assert_eq!(store.entry(row.terminal_id), Some(row));
+            }
+        });
     }
 
     #[test]
@@ -791,5 +1964,674 @@ mod tests {
                 old_main_paths.paths()
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_created_at_immutable_on_resave(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let initial_time = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut meta = metadata(
+            "Test",
+            WorktreePaths::from_folder_paths(&PathList::default()),
+        );
+        meta.created_at = initial_time;
+        let terminal_id = meta.terminal_id;
+
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(meta.clone(), cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let new_time = DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        meta.created_at = new_time;
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(meta, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            let entry = store.read(cx).entry(terminal_id).unwrap().clone();
+            assert_eq!(
+                entry.created_at, initial_time,
+                "in-memory created_at must be immutable"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_worktree_paths_not_overwritten_by_empty(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let paths = PathList::new(&[Path::new("/project")]);
+        let worktree_paths = WorktreePaths::from_folder_paths(&paths);
+        let mut meta = metadata("Test", worktree_paths.clone());
+        let terminal_id = meta.terminal_id;
+
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(meta.clone(), cx);
+            });
+        });
+        cx.run_until_parked();
+
+        meta.worktree_paths = WorktreePaths::default();
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(meta, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            let entry = store.read(cx).entry(terminal_id).unwrap().clone();
+            assert_eq!(
+                entry.worktree_paths, worktree_paths,
+                "worktree paths must not be overwritten by empty"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_reload_preserves_concurrent_writes_and_honors_deleted_tombstones(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let database = cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            store.read(cx).db.clone()
+        });
+        let deleted_metadata = metadata("Deleted", WorktreePaths::default());
+        let old_folder_paths = PathList::new(&[Path::new("/project/old")]);
+        let old_worktree_paths = WorktreePaths::from_folder_paths(&old_folder_paths);
+        let old_metadata = metadata("Old value", old_worktree_paths.clone());
+        let deleted_terminal_id = deleted_metadata.terminal_id;
+        let replaced_terminal_id = old_metadata.terminal_id;
+        database
+            .save(deleted_metadata)
+            .await
+            .expect("deleted metadata should seed the database");
+        database
+            .save(old_metadata.clone())
+            .await
+            .expect("old metadata should seed the database");
+
+        let new_folder_paths = PathList::new(&[Path::new("/project/new")]);
+        let new_worktree_paths = WorktreePaths::from_folder_paths(&new_folder_paths);
+        let mut replacement_metadata = old_metadata;
+        replacement_metadata.title = "New value".into();
+        replacement_metadata.worktree_paths = new_worktree_paths.clone();
+        let added_metadata = metadata("Added during reload", new_worktree_paths.clone());
+        let added_terminal_id = added_metadata.terminal_id;
+
+        let (pending_terminal_ops_tx, pending_terminal_ops_rx) = async_channel::unbounded();
+        let store = cx.update(|cx| {
+            cx.new(|_| TerminalThreadMetadataStore {
+                db: database.clone(),
+                terminals: HashMap::default(),
+                terminals_by_paths: HashMap::default(),
+                terminals_by_main_paths: HashMap::default(),
+                reload_task: None,
+                load_error: None,
+                pending_terminal_ops_tx,
+                _db_operations_task: Task::ready(()),
+                deleted_terminal_ids: HashSet::default(),
+                closing_terminal_ids: HashSet::default(),
+                intentionally_closed_terminal_ids: HashSet::default(),
+                shpool_reservations: HashMap::default(),
+                shpool_operations: HashMap::default(),
+                shpool_ledger_load_failed: false,
+            })
+        });
+        let _held_operations_receiver = pending_terminal_ops_rx;
+
+        store.update(cx, |store, cx| store.reload(cx));
+        let reload_task = store.read_with(cx, |store, _cx| store.reload_task());
+        store.update(cx, |store, cx| {
+            store.delete(deleted_terminal_id, cx);
+            store.save(replacement_metadata.clone(), cx);
+            store.save(added_metadata.clone(), cx);
+        });
+
+        reload_task.await;
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _cx| {
+            assert!(
+                store.entry(deleted_terminal_id).is_none(),
+                "deleted database row must not return during reload"
+            );
+            let replacement = store
+                .entry(replaced_terminal_id)
+                .expect("replacement metadata should remain in the store");
+            assert_eq!(replacement.title.as_ref(), "New value");
+            assert_eq!(
+                replacement.worktree_paths,
+                replacement_metadata.worktree_paths
+            );
+            assert!(store.entry(added_terminal_id).is_some());
+            assert!(
+                store
+                    .entries_for_path(&old_folder_paths, None)
+                    .next()
+                    .is_none(),
+                "replaced metadata must leave the old path index"
+            );
+            let new_path_terminal_ids = store
+                .entries_for_path(&new_folder_paths, None)
+                .map(|metadata| metadata.terminal_id)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                new_path_terminal_ids,
+                [replaced_terminal_id, added_terminal_id]
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            );
+            let new_main_path_terminal_ids = store
+                .entries_for_main_worktree_path(new_worktree_paths.main_worktree_path_list(), None)
+                .map(|metadata| metadata.terminal_id)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                new_main_path_terminal_ids,
+                [replaced_terminal_id, added_terminal_id]
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            );
+            assert!(
+                store.deleted_terminal_ids.is_empty(),
+                "reload completion should clear deleted tombstones"
+            );
+            assert!(
+                store.reload_task.is_none(),
+                "completed reload should clear the in-flight task"
+            );
+        });
+
+        store.update(cx, |store, cx| store.delete(added_terminal_id, cx));
+        store.read_with(cx, |store, _cx| {
+            assert!(
+                !store.deleted_terminal_ids.contains(&added_terminal_id),
+                "a delete after reload should not create a tombstone"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_update_worktree_paths_for_project_scopes_adoption_to_working_directory(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let remote_connection = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "same-host".into(),
+            ..Default::default()
+        });
+        let other_remote_connection = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "other-host".into(),
+            ..Default::default()
+        });
+        let project_folder_paths = PathList::new(&[Path::new("/repo")]);
+        let project_worktree_paths = WorktreePaths::from_folder_paths(&project_folder_paths);
+        let existing_folder_paths = PathList::new(&[Path::new("/existing")]);
+        let existing_worktree_paths = WorktreePaths::from_folder_paths(&existing_folder_paths);
+
+        let mut nested_metadata = metadata("Nested", WorktreePaths::default());
+        nested_metadata.working_directory = Some(PathBuf::from("/repo/nested"));
+        nested_metadata.remote_connection = Some(remote_connection.clone());
+        let nested_terminal_id = nested_metadata.terminal_id;
+
+        let mut root_metadata = metadata("Root", WorktreePaths::default());
+        root_metadata.working_directory = Some(PathBuf::from("/repo"));
+        root_metadata.remote_connection = Some(remote_connection.clone());
+        let root_terminal_id = root_metadata.terminal_id;
+
+        let mut sibling_metadata = metadata("Sibling prefix", WorktreePaths::default());
+        sibling_metadata.working_directory = Some(PathBuf::from("/repo-other/nested"));
+        sibling_metadata.remote_connection = Some(remote_connection.clone());
+        let sibling_terminal_id = sibling_metadata.terminal_id;
+
+        let mut other_host_metadata = metadata("Other host", WorktreePaths::default());
+        other_host_metadata.working_directory = Some(PathBuf::from("/repo/nested"));
+        other_host_metadata.remote_connection = Some(other_remote_connection);
+        let other_host_terminal_id = other_host_metadata.terminal_id;
+
+        let mut no_directory_metadata = metadata("No directory", WorktreePaths::default());
+        no_directory_metadata.remote_connection = Some(remote_connection.clone());
+        let no_directory_terminal_id = no_directory_metadata.terminal_id;
+
+        let mut existing_metadata = metadata("Existing paths", existing_worktree_paths.clone());
+        existing_metadata.working_directory = Some(PathBuf::from("/repo/nested"));
+        existing_metadata.remote_connection = Some(remote_connection.clone());
+        let existing_terminal_id = existing_metadata.terminal_id;
+
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(nested_metadata, cx);
+                store.save(root_metadata, cx);
+                store.save(sibling_metadata, cx);
+                store.save(other_host_metadata, cx);
+                store.save(no_directory_metadata, cx);
+                store.save(existing_metadata, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.update_worktree_paths_for_project(
+                    &project_worktree_paths,
+                    PathStyle::local(),
+                    Some(&remote_connection),
+                    cx,
+                );
+            });
+        });
+
+        cx.update(|cx| {
+            let store_entity = TerminalThreadMetadataStore::global(cx);
+            let store = store_entity.read(cx);
+            assert_eq!(
+                store
+                    .entry(nested_terminal_id)
+                    .expect("nested directory metadata should remain")
+                    .worktree_paths,
+                project_worktree_paths
+            );
+            assert_eq!(
+                store
+                    .entry(root_terminal_id)
+                    .expect("root directory metadata should remain")
+                    .worktree_paths,
+                project_worktree_paths
+            );
+            assert!(
+                store
+                    .entry(sibling_terminal_id)
+                    .expect("sibling metadata should remain")
+                    .worktree_paths
+                    .is_empty(),
+                "a sibling path with a shared string prefix must not be adopted"
+            );
+            assert!(
+                store
+                    .entry(other_host_terminal_id)
+                    .expect("other-host metadata should remain")
+                    .worktree_paths
+                    .is_empty(),
+                "paths from another remote identity must not be adopted"
+            );
+            assert!(
+                store
+                    .entry(no_directory_terminal_id)
+                    .expect("metadata without a working directory should remain")
+                    .worktree_paths
+                    .is_empty(),
+                "missing working directory is insufficient evidence for adoption"
+            );
+            assert_eq!(
+                store
+                    .entry(existing_terminal_id)
+                    .expect("metadata with existing paths should remain")
+                    .worktree_paths,
+                existing_worktree_paths
+            );
+            let indexed_terminal_ids = store
+                .entries_for_path(&project_folder_paths, Some(&remote_connection))
+                .map(|metadata| metadata.terminal_id)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                indexed_terminal_ids,
+                [nested_terminal_id, root_terminal_id]
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            );
+            let indexed_main_worktree_ids = store
+                .entries_for_main_worktree_path(
+                    project_worktree_paths.main_worktree_path_list(),
+                    Some(&remote_connection),
+                )
+                .map(|metadata| metadata.terminal_id)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                indexed_main_worktree_ids,
+                [nested_terminal_id, root_terminal_id]
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_remote_windows_working_directory_uses_project_path_style(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let remote_connection = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "windows-host".into(),
+            ..Default::default()
+        });
+        let project_paths = PathList::new(&[Path::new(r"C:\repo")]);
+        let project_worktree_paths = WorktreePaths::from_folder_paths(&project_paths);
+
+        let mut nested = metadata("Windows nested", WorktreePaths::default());
+        nested.working_directory = Some(PathBuf::from(r"C:\repo\nested"));
+        nested.remote_connection = Some(remote_connection.clone());
+        let nested_id = nested.terminal_id;
+
+        let mut sibling = metadata("Windows sibling prefix", WorktreePaths::default());
+        sibling.working_directory = Some(PathBuf::from(r"C:\repo-other\nested"));
+        sibling.remote_connection = Some(remote_connection.clone());
+        let sibling_id = sibling.terminal_id;
+
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(nested, cx);
+                store.save(sibling, cx);
+                store.update_worktree_paths_for_project(
+                    &project_worktree_paths,
+                    PathStyle::Windows,
+                    Some(&remote_connection),
+                    cx,
+                );
+            });
+        });
+
+        cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            let store = store.read(cx);
+            assert_eq!(
+                store.entry(nested_id).unwrap().worktree_paths,
+                project_worktree_paths,
+                "a Windows remote cwd must be compared with the remote project's path style"
+            );
+            assert!(
+                store.entry(sibling_id).unwrap().worktree_paths.is_empty(),
+                "a Windows sibling path with a shared string prefix must not be adopted"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_ssh_routing_arguments_scope_terminal_project_assignment(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = |host: &str, args: &[&str]| {
+            RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                host: host.into(),
+                username: Some("developer".into()),
+                port: Some(22),
+                args: Some(args.iter().map(|arg| (*arg).to_string()).collect()),
+                ..Default::default()
+            })
+        };
+        let project_connection = connection("same-host", &["-F", "work.conf"]);
+        let other_connection = connection("same-host", &["-F", "personal.conf"]);
+        let project_paths = PathList::new(&[Path::new("/repo")]);
+        let project_worktree_paths = WorktreePaths::from_folder_paths(&project_paths);
+
+        let mut matching = metadata("Matching", WorktreePaths::default());
+        matching.working_directory = Some(PathBuf::from("/repo"));
+        matching.remote_connection = Some(project_connection.clone());
+        let matching_id = matching.terminal_id;
+
+        let mut other_destination = metadata("Other destination", WorktreePaths::default());
+        other_destination.working_directory = Some(PathBuf::from("/repo"));
+        other_destination.remote_connection = Some(other_connection.clone());
+        let other_destination_id = other_destination.terminal_id;
+
+        let linked_path = Path::new("/repo-linked");
+        let mut archive_reference = metadata(
+            "Archive reference",
+            WorktreePaths::from_folder_paths(&PathList::new(&[linked_path])),
+        );
+        archive_reference.remote_connection =
+            Some(connection("same-host", &["-o", "ServerAliveInterval=10"]));
+
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(matching, cx);
+                store.save(other_destination, cx);
+                store.save(archive_reference, cx);
+                store.update_worktree_paths_for_project(
+                    &project_worktree_paths,
+                    PathStyle::local(),
+                    Some(&project_connection),
+                    cx,
+                );
+            });
+        });
+
+        cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            let store = store.read(cx);
+            assert_eq!(
+                store.entry(matching_id).unwrap().worktree_paths,
+                project_worktree_paths
+            );
+            assert!(
+                store
+                    .entry(other_destination_id)
+                    .unwrap()
+                    .worktree_paths
+                    .is_empty(),
+                "an SSH destination with different routing arguments must not be assigned to the project"
+            );
+            assert_eq!(
+                store
+                    .entries_for_path(&project_paths, Some(&project_connection))
+                    .map(|entry| entry.terminal_id)
+                    .collect::<Vec<_>>(),
+                vec![matching_id],
+                "grouping and activation lookups must exclude the other SSH destination"
+            );
+            assert!(
+                store.path_is_referenced_by_terminal(
+                    None,
+                    linked_path,
+                    Some(&connection("same-host", &["-o", "ServerAliveInterval=20"])),
+                ),
+                "archive cleanup must keep a worktree in use through different keepalive options"
+            );
+            assert!(
+                !store.path_is_referenced_by_terminal(
+                    None,
+                    linked_path,
+                    Some(&connection("other-host", &["-o", "ServerAliveInterval=10"])),
+                ),
+                "archive cleanup must not treat the same path on another SSH host as a reference"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_terminal_id_lookup_requires_matching_ssh_routing_arguments(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = |configuration: &str| {
+            RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                host: "same-host".into(),
+                username: Some("developer".into()),
+                port: Some(22),
+                args: Some(vec!["-F".into(), configuration.into()]),
+                ..Default::default()
+            })
+        };
+        let saved_connection = connection("work.conf");
+        let current_connection = connection("personal.conf");
+        assert_eq!(saved_connection.identity(), current_connection.identity());
+
+        let mut saved = metadata("Saved remote terminal", WorktreePaths::default());
+        saved.remote_connection = Some(saved_connection.clone());
+        let saved_id = saved.terminal_id;
+        let local = metadata("Local terminal", WorktreePaths::default());
+        let local_id = local.terminal_id;
+        cx.update(|cx| {
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(saved, cx);
+                store.save(local, cx);
+            });
+        });
+        cx.update(|cx| {
+            let store = TerminalThreadMetadataStore::global(cx);
+            let store = store.read(cx);
+            let original = store.entry(saved_id).cloned();
+            assert!(original.is_some());
+            assert_eq!(
+                store.entry_for_remote_connection(saved_id, Some(&saved_connection)),
+                original.as_ref(),
+            );
+            assert!(
+                store
+                    .entry_for_remote_connection(saved_id, Some(&current_connection))
+                    .is_none(),
+                "the same SSH alias with different -F arguments must not restore a saved terminal"
+            );
+            assert!(store.entry_for_remote_connection(saved_id, None).is_none());
+            assert!(store.entry_for_remote_connection(local_id, None).is_some());
+            assert!(
+                store
+                    .entry_for_remote_connection(local_id, Some(&saved_connection))
+                    .is_none()
+            );
+            assert_eq!(store.entry(saved_id), original.as_ref());
+        });
+    }
+
+    #[test]
+    fn test_terminal_remote_identity_normalizes_empty_arguments() {
+        let without = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "example.com".into(), args: None, ..Default::default()
+        });
+        let mut empty = without.clone();
+        if let RemoteConnectionOptions::Ssh(options) = &mut empty { options.args = Some(Vec::new()); }
+        assert!(same_terminal_remote_connection(Some(&without), Some(&empty)));
+        if let RemoteConnectionOptions::Ssh(options) = &mut empty {
+            options.args = Some(vec!["-F".into(), "other.conf".into()]);
+        }
+        assert!(!same_terminal_remote_connection(Some(&without), Some(&empty)));
+    }
+
+    #[test]
+    fn test_terminal_remote_identity_preserves_docker_name() {
+        let connection = |name: &str| {
+            RemoteConnectionOptions::Docker(remote::DockerConnectionOptions {
+                name: name.into(),
+                container_id: "container".into(),
+                remote_user: "user".into(),
+                ..Default::default()
+            })
+        };
+        let saved = connection("development");
+        let other = connection("personal");
+        assert_eq!(saved.identity(), other.identity());
+        assert!(!same_terminal_remote_connection(Some(&saved), Some(&other)));
+    }
+
+    #[gpui::test]
+    async fn test_shpool_reservation_survives_metadata_rewrite_and_reloads(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let metadata = metadata("Reserved", WorktreePaths::default());
+        let logical_id = metadata.terminal_id;
+        let physical_id = TerminalId::new();
+        let replacement_id = TerminalId::new();
+        let context = project::terminals::ShpoolSessionContext::for_test();
+        store
+            .update(cx, |store, cx| {
+                store.reserve_shpool_session(
+                    metadata.clone(),
+                    physical_id,
+                    context.clone(),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let reloaded = cx.update(|cx| cx.new(|cx| TerminalThreadMetadataStore::new(db, cx)));
+        reloaded.read_with(cx, |store, _| store.reload_task()).await;
+        reloaded.read_with(cx, |store, _| {
+            assert_eq!(store.entry(logical_id), Some(&metadata));
+            let pending = store.reservation_for(logical_id).unwrap();
+            assert_eq!(pending.physical_id, physical_id);
+            assert_eq!(pending.context, context);
+            assert!(!pending.ready);
+            assert!(!store.can_forget_unlocated_terminal(logical_id));
+        });
+        drop(store);
+        let mut changed = metadata.clone();
+        changed.title = "Renamed".into();
+        reloaded.update(cx, |store, cx| store.save(changed.clone(), cx));
+        reloaded
+            .update(cx, |store, cx| {
+                store.reserve_shpool_session(
+                    metadata.clone(),
+                    replacement_id,
+                    context,
+                    Some(physical_id),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            reloaded
+                .update(cx, |store, cx| {
+                    store.forget_shpool_session(logical_id, physical_id, cx)
+                })
+                .await
+                .is_err()
+        );
+        reloaded
+            .update(cx, |store, cx| {
+                store.acknowledge_shpool_session(logical_id, replacement_id, cx)
+            })
+            .await
+            .unwrap();
+        let db = reloaded.read_with(cx, |store, _| store.db.clone());
+        let entries = db.list_shpool_reservations().unwrap();
+        assert_eq!(entries.len(), 2);
+        let (id, retired) = &entries[0];
+        assert_eq!(*id, logical_id);
+        assert_eq!(retired.physical_id, physical_id);
+        assert!(!retired.active && !retired.ready);
+        assert_eq!(entries[1].1.physical_id, replacement_id);
+        assert!(entries[1].1.active && entries[1].1.ready);
+        assert_eq!(db.list().unwrap().rows, vec![changed]);
+        reloaded.update(cx, |store, cx| {
+            assert!(store.begin_shpool_operation(logical_id, cx));
+            assert!(!store.begin_shpool_operation(logical_id, cx));
+            assert!(store.begin_intentional_close(logical_id));
+        });
+        let waiter = reloaded.read_with(cx, |store, _| store.wait_for_shpool_operation(logical_id));
+        reloaded.update(cx, |store, cx| store.end_shpool_operation(logical_id, cx));
+        waiter.unwrap().await;
+        assert!(
+            reloaded
+                .update(cx, |store, cx| {
+                    store.forget_shpool_session(logical_id, replacement_id, cx)
+                })
+                .await
+                .is_err()
+        );
     }
 }
