@@ -1361,11 +1361,6 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if let Some(workspace) = self.workspace_for_paths(&paths, host.as_ref(), cx) {
-            self.activate(workspace.clone(), source_workspace, window, cx);
-            return Task::ready(Ok(workspace));
-        }
-
         let Some(connection_options) = host else {
             return self.find_or_create_local_workspace(
                 paths,
@@ -1377,6 +1372,11 @@ impl MultiWorkspace {
                 cx,
             );
         };
+
+        if let Some(workspace) = self.workspace_for_paths(&paths, Some(&connection_options), cx) {
+            self.activate(workspace.clone(), source_workspace, window, cx);
+            return Task::ready(Ok(workspace));
+        }
 
         let app_state = self.workspace().read(cx).app_state().clone();
         let window_handle = window.window_handle().downcast::<MultiWorkspace>();
@@ -1452,7 +1452,8 @@ impl MultiWorkspace {
         })
     }
 
-    fn local_workspace_for_paths(
+    /// Finds an existing local workspace whose root paths exactly match.
+    pub fn local_workspace_for_paths(
         &self,
         path_list: &PathList,
         cx: &App,
