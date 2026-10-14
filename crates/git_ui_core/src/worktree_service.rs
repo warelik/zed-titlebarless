@@ -1191,11 +1191,11 @@ async fn open_worktree_workspace(
         None
     };
 
-    let (workspace_task, modal_workspace) =
+    let (workspace_task, modal_workspace, connection_modal_id) =
         window_handle.update(cx, |multi_workspace, window, cx| {
             let path_list = util::path_list::PathList::new(&all_paths);
-            let active_workspace = multi_workspace.workspace().clone();
-            let modal_workspace = active_workspace.clone();
+            let modal_workspace = multi_workspace.workspace().clone();
+            let mut connection_modal_id = None;
 
             let init: Option<
                 Box<
@@ -1219,13 +1219,15 @@ async fn open_worktree_workspace(
                 path_list,
                 remote_connection_options,
                 None,
-                move |connection_options, window, cx| {
-                    remote_connection::connect_with_modal(
-                        &active_workspace,
+                |connection_options, window, cx| {
+                    let (task, modal_id) = remote_connection::connect_with_modal_scoped(
+                        &modal_workspace,
                         connection_options,
                         window,
                         cx,
-                    )
+                    );
+                    connection_modal_id = modal_id;
+                    task
                 },
                 init,
                 OpenMode::Add,
@@ -1233,11 +1235,13 @@ async fn open_worktree_workspace(
                 window,
                 cx,
             );
-            (task, modal_workspace)
+            (task, modal_workspace, connection_modal_id)
         })?;
 
     let result = workspace_task.await;
-    remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+    if let Some(modal_id) = connection_modal_id {
+        remote_connection::dismiss_owned_connection_modal(&modal_workspace, modal_id, cx);
+    }
     let new_workspace = result?;
 
     let panels_task = new_workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
