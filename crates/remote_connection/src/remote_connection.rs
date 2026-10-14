@@ -10,7 +10,9 @@ use gpui::{
 };
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use release_channel::ReleaseChannel;
-use remote::{ConnectionIdentifier, RemoteClient, RemoteConnectionOptions, RemotePlatform};
+use remote::{
+    ConnectionIdentifier, RemoteClient, RemoteConnection, RemoteConnectionOptions, RemotePlatform,
+};
 use semver::Version;
 use settings::Settings;
 use theme_settings::ThemeSettings;
@@ -631,7 +633,7 @@ impl RemoteClientDelegate {
 /// Shows a [`RemoteConnectionModal`] on the given workspace and establishes
 /// a remote connection. This is a convenience wrapper around
 /// [`RemoteConnectionModal`] and [`connect`] suitable for use as the
-/// `connect_remote` callback in [`MultiWorkspace::find_or_create_workspace`].
+/// `connect_remote` callback in [`workspace::MultiWorkspace::find_or_create_workspace`].
 ///
 /// When the global connection pool already has a live connection for the
 /// given options, the modal is skipped entirely and the connection is
@@ -642,27 +644,56 @@ pub fn connect_with_modal(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<Option<Entity<RemoteClient>>>> {
-    if remote::has_active_connection(&connection_options, cx) {
-        return connect_reusing_pool(connection_options, cx);
+    connect_with_modal_scoped(workspace, connection_options, window, cx).0
+}
+
+/// Returns the connection task and the ID of the dialog, if this call opened one.
+/// A pooled connection does not open a dialog. An existing remote dialog is left alone.
+pub fn connect_with_modal_scoped(
+    workspace: &Entity<Workspace>,
+    connection_options: RemoteConnectionOptions,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Task<Result<Option<Entity<RemoteClient>>>>, Option<EntityId>) {
+    if let Some(connection) = remote::active_connection(&connection_options, cx) {
+        return (connect_reusing_pool(connection, cx), None);
+    }
+    if let Some(connection) = remote::active_connection_for_options(&connection_options, cx) {
+        return (
+            connect_reusing_pool_with_options(connection, Some(connection_options), cx),
+            None,
+        );
     }
 
     workspace.update(cx, |workspace, cx| {
+        if workspace.active_modal::<RemoteConnectionModal>(cx).is_some() {
+            return (
+                Task::ready(Err(anyhow::anyhow!(
+                    "Another remote connection dialog is already open"
+                ))),
+                None,
+            );
+        }
         workspace.toggle_modal(window, cx, |window, cx| {
             RemoteConnectionModal::new(&connection_options, Vec::new(), window, cx)
         });
         let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) else {
-            return Task::ready(Err(anyhow::anyhow!(
-                "Failed to open remote connection dialog"
-            )));
+            return (
+                Task::ready(Err(anyhow::anyhow!(
+                    "Failed to open remote connection dialog"
+                ))),
+                None,
+            );
         };
         let prompt = modal.read(cx).prompt.clone();
-        connect(
+        let task = connect(
             ConnectionIdentifier::setup(),
             connection_options,
             prompt,
             window,
             cx,
-        )
+        );
+        (task, Some(modal.entity_id()))
     })
 }
 
@@ -683,23 +714,45 @@ pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::As
         .ok();
 }
 
-/// Creates a [`RemoteClient`] by reusing an existing connection from the
-/// global pool. No interactive UI is shown. This should only be called
-/// when [`remote::has_active_connection`] returns `true`.
+/// Dismisses the dialog opened by a specific connection attempt, if it is still active.
+pub fn dismiss_owned_connection_modal(
+    workspace: &Entity<Workspace>,
+    modal_id: EntityId,
+    cx: &mut gpui::AsyncWindowContext,
+) {
+    workspace
+        .update_in(cx, |workspace, _window, cx| {
+            if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx)
+                && modal.entity_id() == modal_id
+            {
+                modal.update(cx, |modal, cx| modal.finished(cx));
+            }
+        })
+        .ok();
+}
+
+/// Creates a [`RemoteClient`] with a live pooled transport without showing interactive UI.
 pub fn connect_reusing_pool(
-    connection_options: RemoteConnectionOptions,
+    connection: Arc<dyn RemoteConnection>,
+    cx: &mut App,
+) -> Task<Result<Option<Entity<RemoteClient>>>> {
+    connect_reusing_pool_with_options(connection, None, cx)
+}
+
+pub fn connect_reusing_pool_with_options(
+    connection: Arc<dyn RemoteConnection>,
+    connection_options: Option<RemoteConnectionOptions>,
     cx: &mut App,
 ) -> Task<Result<Option<Entity<RemoteClient>>>> {
     let delegate: Arc<dyn remote::RemoteClientDelegate> = Arc::new(BackgroundRemoteClientDelegate);
 
     cx.spawn(async move |cx| {
-        let connection = remote::connect(connection_options, delegate.clone(), cx).await?;
-
         let (_cancel_guard, cancel_rx) = oneshot::channel::<()>();
         cx.update(|cx| {
-            RemoteClient::new(
+            RemoteClient::new_with_connection_options(
                 ConnectionIdentifier::setup(),
                 connection,
+                connection_options,
                 cancel_rx,
                 delegate,
                 cx,

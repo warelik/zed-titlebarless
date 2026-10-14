@@ -11,8 +11,8 @@ pub use remote_client::OpenWslPath;
 pub use remote_client::{
     CommandTemplate, ConnectionIdentifier, ConnectionState, Interactive,
     NonRetryableReconnectError, RemoteArch, RemoteClient, RemoteClientDelegate, RemoteClientEvent,
-    RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform, connect,
-    has_active_connection,
+    RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform, active_connection,
+    active_connection_for_options, active_connection_matching, active_connections, connect,
 };
 pub use remote_identity::RemoteConnectionIdentity;
 pub use transport::docker::DockerConnectionOptions;
