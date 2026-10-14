@@ -363,6 +363,85 @@ fn parse_window_title_format(template: &str) -> Vec<WindowTitleTemplatePart<'_>>
     parts
 }
 
+struct WindowFocusGuardState {
+    moved: Cell<bool>,
+    _focus_lost_marker: RefCell<Option<Entity<()>>>,
+    _focus_lost_subscription: RefCell<Option<Subscription>>,
+}
+
+// shortcut: gpui moved out of tree with `Window::focus_generation` as `pub(crate)`;
+// detects rendered focus-out/focus-lost round trips and current focus changes, not
+// same-frame `A -> B -> A` / `None -> A -> None` round trips without an intervening draw.
+pub struct WindowFocusGuard {
+    initial_focus: Option<FocusHandle>,
+    state: Rc<WindowFocusGuardState>,
+    _focus_out_subscription: Option<Subscription>,
+}
+
+impl WindowFocusGuard {
+    pub fn capture(window: &mut Window, cx: &mut App) -> Self {
+        let initial_focus = window.focused(cx);
+        let state = Rc::new(WindowFocusGuardState {
+            moved: Cell::new(false),
+            _focus_lost_marker: RefCell::new(None),
+            _focus_lost_subscription: RefCell::new(None),
+        });
+        let focus_out_subscription = if let Some(handle) = initial_focus.as_ref() {
+            let weak_state = Rc::downgrade(&state);
+            Some(window.on_focus_out(handle, cx, move |_, _, _| {
+                if let Some(state) = weak_state.upgrade() {
+                    state.moved.set(true);
+                }
+            }))
+        } else {
+            // `on_request_frame` runs `next_frame_callbacks` before drawing the dirty frame, so hop 1
+            // runs prior to any pending pre-capture `blur()` draw and hop 2 installs `on_focus_lost`
+            // only after that draw has completed. Both hops check `window.focused(cx).is_some()`.
+            let weak_state = Rc::downgrade(&state);
+            window.on_next_frame(move |window, cx| {
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                if window.focused(cx).is_some() {
+                    state.moved.set(true);
+                    return;
+                }
+                let weak_after_draw = Rc::downgrade(&state);
+                window.on_next_frame(move |window, cx| {
+                    let Some(state) = weak_after_draw.upgrade() else {
+                        return;
+                    };
+                    if window.focused(cx).is_some() {
+                        state.moved.set(true);
+                        return;
+                    }
+                    let marker = cx.new(|_| ());
+                    let weak_for_lost = Rc::downgrade(&state);
+                    let subscription = marker.update(cx, |_, cx| {
+                        cx.on_focus_lost(window, move |_, _, _| {
+                            if let Some(state) = weak_for_lost.upgrade() {
+                                state.moved.set(true);
+                            }
+                        })
+                    });
+                    *state._focus_lost_marker.borrow_mut() = Some(marker);
+                    *state._focus_lost_subscription.borrow_mut() = Some(subscription);
+                });
+            });
+            None
+        };
+        Self {
+            initial_focus,
+            state,
+            _focus_out_subscription: focus_out_subscription,
+        }
+    }
+
+    pub fn has_focus_moved(&self, window: &Window, cx: &App) -> bool {
+        self.state.moved.get() || window.focused(cx) != self.initial_focus
+    }
+}
+
 fn render_window_title_format(
     template: &str,
     separator: &str,
@@ -24458,5 +24537,108 @@ mod tests {
         fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, _: &mut Context<Self>) {
             self.zoomed = zoomed;
         }
+    }
+
+    #[gpui::test]
+    async fn test_window_focus_guard_detects_round_trip_and_none_focus_transitions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct TwoFocusView {
+            a: FocusHandle,
+            b: FocusHandle,
+        }
+
+        impl Render for TwoFocusView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().id("focus-a").track_focus(&self.a))
+                    .child(div().id("focus-b").track_focus(&self.b))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_window, cx| TwoFocusView {
+            a: cx.focus_handle(),
+            b: cx.focus_handle(),
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let (a, b) = view.read_with(cx, |v, _| (v.a.clone(), v.b.clone()));
+
+        // 1. Unchanged focus across a frame draw -> has_focus_moved == false.
+        cx.update(|window, cx| a.focus(window, cx));
+        cx.run_until_parked();
+        let guard = cx.update(|window, cx| WindowFocusGuard::capture(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!guard.has_focus_moved(window, cx));
+        });
+        drop(guard);
+
+        // 2. A -> B -> A across rendered frames -> has_focus_moved == true.
+        let guard = cx.update(|window, cx| WindowFocusGuard::capture(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| b.focus(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| a.focus(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(guard.has_focus_moved(window, cx));
+        });
+        drop(guard);
+
+        // 3a. Pre-capture blur() under production callback-before-draw ordering:
+        // hop 1 runs BEFORE the dirty blur draw, then the draw consumes A -> None,
+        // then hop 2 installs on_focus_lost -> no false positive.
+        cx.update(|window, cx| a.focus(window, cx));
+        cx.run_until_parked();
+        let guard = cx.update(|window, cx| {
+            window.blur(cx);
+            let guard = WindowFocusGuard::capture(window, cx);
+            // Production on_request_frame drains next_frame_callbacks before window.draw().
+            assert_eq!(window.simulate_next_frame(cx), 1);
+            guard
+        });
+        // Exiting cx.update flushes the dirty draw (dispatches pre-capture A -> None focus-lost).
+        cx.run_until_parked();
+        // Frame N+1 runs hop 2, installing on_focus_lost after the pre-capture draw.
+        cx.update(|window, cx| {
+            assert_eq!(window.simulate_next_frame(cx), 1);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!guard.has_focus_moved(window, cx));
+        });
+
+        // 3b. None -> A -> None after an idle frame -> has_focus_moved == true.
+        cx.update(|window, cx| a.focus(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(guard.has_focus_moved(window, cx));
+        });
+        drop(guard);
+
+        // 3c. None -> A -> None immediately after capture before first frame -> has_focus_moved == true.
+        let guard = cx.update(|window, cx| WindowFocusGuard::capture(window, cx));
+        cx.update(|window, cx| {
+            a.focus(window, cx);
+            assert_eq!(window.simulate_next_frame(cx), 1);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(guard.has_focus_moved(window, cx));
+        });
+        drop(guard);
+
+        // 4. Dropping guard cleanly detaches subscriptions without panicking on later focus changes.
+        cx.update(|window, cx| a.focus(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| b.focus(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
     }
 }
