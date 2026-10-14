@@ -1024,7 +1024,7 @@ impl MultiWorkspace {
     ) {
         let live_key = workspace.read(cx).project_group_key(cx);
         let provisional_key = if provisional_key.matches_identity_and_engine(&live_key) {
-            self.rekey_project_group(&provisional_key, &live_key, cx);
+            self.rekey_project_group(&provisional_key, &live_key, false, cx);
             live_key
         } else {
             provisional_key
@@ -1443,11 +1443,6 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if let Some(workspace) = self.workspace_for_paths(&paths, host.as_ref(), cx) {
-            self.activate(workspace.clone(), source_workspace, window, cx);
-            return Task::ready(Ok(workspace));
-        }
-
         let Some(connection_options) = host else {
             return self.find_or_create_local_workspace(
                 paths,
@@ -1459,6 +1454,11 @@ impl MultiWorkspace {
                 cx,
             );
         };
+
+        if let Some(workspace) = self.workspace_for_paths(&paths, Some(&connection_options), cx) {
+            self.activate(workspace.clone(), source_workspace, window, cx);
+            return Task::ready(Ok(workspace));
+        }
 
         let app_state = self.workspace().read(cx).app_state().clone();
         let window_handle = window.window_handle().downcast::<MultiWorkspace>();
@@ -1534,7 +1534,8 @@ impl MultiWorkspace {
         })
     }
 
-    fn local_workspace_for_paths(
+    /// Finds an existing local workspace whose root paths exactly match.
+    pub fn local_workspace_for_paths(
         &self,
         path_list: &PathList,
         cx: &App,
@@ -1700,15 +1701,15 @@ impl MultiWorkspace {
         }
 
         let new_key = workspace.read(cx).project_group_key(cx);
-        if (old_active_was_retained || self.multi_workspace_enabled(cx))
-            && old_key.matches_identity_and_engine(&new_key)
-        {
-            self.rekey_project_group(&old_key, &new_key, cx);
-        }
-
+        // Drop the replaced workspace first, so that it cannot keep its own old group alive.
         if let Some(index) = self.held_index(&old_active_workspace) {
             assert_ne!(index, self.displayed_index());
             self.held.remove(index);
+        }
+        if (old_active_was_retained || self.multi_workspace_enabled(cx))
+            && old_key.matches_identity_and_engine(&new_key)
+        {
+            self.rekey_project_group(&old_key, &new_key, false, cx);
         }
         cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(old_active_workspace.entity_id()));
         old_active_workspace.update(cx, |workspace, _cx| workspace.clear_serialization_for_detach());
@@ -2911,5 +2912,54 @@ impl Render for MultiWorkspace {
             window,
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod rekey_tests {
+    use super::*;
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use project::DisableAiSettings;
+    use serde_json::json;
+
+    fn init(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            DisableAiSettings::register(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_rekey_project_group_keeps_old_group_only_for_a_retained_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs, ["/root_a".as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
+        cx.run_until_parked();
+        let origin = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let old_key = origin.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+        let new_key = old_key.clone().with_redacted_route_slot(0);
+        assert_ne!(old_key, new_key);
+        assert!(old_key.matches_identity_and_engine(&new_key));
+
+        multi_workspace.update(cx, |mw, cx| {
+            mw.rekey_project_group(&old_key, &new_key, false, cx);
+            assert!(mw.group_state_by_key(&old_key).is_some());
+            assert!(mw.group_state_by_key(&new_key).is_some());
+            let index = mw.held_index(&origin).unwrap();
+            mw.held.remove(index);
+            let final_key = old_key.clone().with_redacted_route_slot(1);
+            mw.rekey_project_group(&old_key, &final_key, false, cx);
+            assert!(mw.group_state_by_key(&old_key).is_none());
+            assert!(mw.group_state_by_key(&final_key).is_some());
+        });
     }
 }
