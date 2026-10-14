@@ -149,9 +149,47 @@ pub fn restore_project_group_connection_options(
         ssh.ensure_route_available()?;
         // A saved empty argument list identifies a direct route; omitted arguments do not.
         if ssh.args.is_none() && ssh.port_forwards.is_none() {
-            RemoteSettings::try_get(cx)
-                .context("SSH connection settings are unavailable")?
-                .restore_project_group_ssh_options(ssh)?;
+            let settings =
+                RemoteSettings::try_get(cx).context("SSH connection settings are unavailable")?;
+            if let Err(error) = settings.restore_project_group_ssh_options(ssh) {
+                if ssh.nickname.is_some() || settings.first_matching_ssh_profile(ssh).is_some() {
+                    return Err(error);
+                }
+
+                // An endpoint-only record can recover its direct route after
+                // the user opens that endpoint through the remote picker.
+                let mut active = remote::active_connections(cx).filter_map(|(_, connection)| {
+                    match connection.connection_options() {
+                        RemoteConnectionOptions::Ssh(active)
+                            if active.host == ssh.host
+                                && active.username == ssh.username
+                                && active.port == ssh.port =>
+                        {
+                            Some(active)
+                        }
+                        _ => None,
+                    }
+                });
+                let Some(mut candidate) = active.next() else {
+                    return Err(error);
+                };
+                if active.next().is_some()
+                    || candidate.unresolved_custom_route
+                    || !candidate.args.as_deref().unwrap_or_default().is_empty()
+                    || !candidate
+                        .port_forwards
+                        .as_deref()
+                        .unwrap_or_default()
+                        .is_empty()
+                {
+                    return Err(error);
+                }
+                candidate.nickname = None;
+                candidate.password = None;
+                candidate.args = Some(Vec::new());
+                candidate.port_forwards = None;
+                *ssh = candidate;
+            }
         }
     }
     Ok(options)
@@ -743,16 +781,149 @@ mod tests {
     use super::*;
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
-    use gpui::{AppContext, Entity, Focusable, TestAppContext};
+    use gpui::{
+        App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+        Render, SharedString, Task, TestAppContext, WeakEntity, Window,
+    };
+    use gpui::UpdateGlobal as _;
     use http_client::BlockedHttpClient;
     use node_runtime::NodeRuntime;
     use project::Project;
     use remote::RemoteClient;
     use remote_server::{HeadlessAppState, HeadlessProject};
-    use rpc::proto;
+    use rpc::{AnyProtoClient, ErrorExt as _, proto};
     use serde_json::json;
     use util::path;
-    use workspace::find_existing_workspace;
+    use settings::SettingsStore;
+    use workspace::{WorkspaceDb, find_existing_workspace};
+    use std::{
+        collections::{HashMap, HashSet},
+        hash::{DefaultHasher, Hash, Hasher},
+        path::PathBuf,
+        rc::Rc,
+        cell::Cell,
+    };
+    use workspace::item::{Item, ItemEvent, SerializableItem};
+
+    #[derive(Default)]
+    struct ReconnectFallbackDb {
+        rows: HashMap<(workspace::WorkspaceId, workspace::ItemId), (PathBuf, Option<String>)>,
+    }
+
+    impl gpui::Global for ReconnectFallbackDb {}
+
+    struct ReconnectFallbackTestItem {
+        workspace_id: workspace::WorkspaceId,
+        working_directory: PathBuf,
+        custom_title: Option<String>,
+        needs_serialize: bool,
+        focus_handle: FocusHandle,
+    }
+
+    impl EventEmitter<ItemEvent> for ReconnectFallbackTestItem {}
+
+    impl Focusable for ReconnectFallbackTestItem {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for ReconnectFallbackTestItem {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui::div()
+        }
+    }
+
+    impl Item for ReconnectFallbackTestItem {
+        type Event = ItemEvent;
+
+        fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+            self.custom_title.clone().unwrap_or_default().into()
+        }
+
+        fn reconnect_state_fingerprint(&self, _: &App) -> u64 {
+            let mut state = DefaultHasher::new();
+            self.working_directory.hash(&mut state);
+            self.custom_title.hash(&mut state);
+            state.finish()
+        }
+
+        fn mark_for_reconnect_reserialize(&mut self, _: &mut Context<Self>) {
+            self.needs_serialize = true;
+        }
+    }
+
+    impl SerializableItem for ReconnectFallbackTestItem {
+        fn serialized_item_kind() -> &'static str {
+            "ReconnectFallbackTestItem"
+        }
+
+        fn deserialize(
+            _project: Entity<Project>,
+            _workspace: WeakEntity<Workspace>,
+            workspace_id: workspace::WorkspaceId,
+            _item_id: workspace::ItemId,
+            _window: &mut Window,
+            cx: &mut App,
+        ) -> Task<anyhow::Result<Entity<Self>>> {
+            let (working_directory, custom_title) = cx
+                .default_global::<ReconnectFallbackDb>()
+                .rows
+                .get(&(workspace_id, _item_id))
+                .cloned()
+                .unwrap_or_default();
+            let item = cx.new(|cx| Self {
+                workspace_id,
+                working_directory,
+                custom_title,
+                needs_serialize: true,
+                focus_handle: cx.focus_handle(),
+            });
+            Task::ready(Ok(item))
+        }
+
+        fn cleanup(
+            workspace_id: workspace::WorkspaceId,
+            alive_items: Vec<workspace::ItemId>,
+            _window: &mut Window,
+            cx: &mut App,
+        ) -> Task<anyhow::Result<()>> {
+            let alive_items = alive_items.into_iter().collect::<HashSet<_>>();
+            cx.default_global::<ReconnectFallbackDb>()
+                .rows
+                .retain(|(id, item_id), _| {
+                    *id != workspace_id || alive_items.contains(item_id)
+                });
+            Task::ready(Ok(()))
+        }
+
+        fn serialize(
+            &mut self,
+            _workspace: &mut Workspace,
+            item_id: workspace::ItemId,
+            _closing: bool,
+            cx: &mut Context<Self>,
+        ) -> Option<Task<anyhow::Result<()>>> {
+            if !self.needs_serialize {
+                return None;
+            }
+            self.needs_serialize = false;
+            let row = (self.working_directory.clone(), self.custom_title.clone());
+            let workspace_id = self.workspace_id;
+            Some(cx.spawn(async move |_, cx| {
+                cx.update(|cx| {
+                    cx.default_global::<ReconnectFallbackDb>()
+                        .rows
+                        .insert((workspace_id, item_id), row);
+                });
+                Ok(())
+            }))
+        }
+
+        fn should_serialize(&self, _: &Self::Event) -> bool {
+            true
+        }
+    }
 
     #[test]
     fn test_restore_ssh_connection_timeout_from_matching_settings() {
@@ -875,6 +1046,157 @@ mod tests {
         let saved_args = explicit.args.clone();
         settings.fill_connection_options_from_settings(&mut explicit);
         assert_eq!(explicit.args, saved_args);
+    }
+
+    #[gpui::test]
+    async fn test_restore_legacy_direct_ssh_route_uses_unique_live_connection(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (_, _, app_state, window, _origin_server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let legacy = SshConnectionOptions {
+            host: "legacy-direct.example.com".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            let current = RemoteSettings::get_global(cx);
+            RemoteSettings::override_global(
+                RemoteSettings {
+                    ssh_connections: ExtendingVec::default(),
+                    wsl_connections: current.wsl_connections.clone(),
+                    read_ssh_config: current.read_ssh_config,
+                },
+                cx,
+            );
+        });
+
+        let saved = RemoteConnectionOptions::Ssh(legacy.clone());
+        cx.update(|cx| {
+            assert!(restore_project_group_connection_options(saved.clone(), cx).is_err());
+        });
+        let direct_options = SshConnectionOptions {
+            args: Some(Vec::new()),
+            connection_timeout: Some(29),
+            ..legacy.clone()
+        };
+        let live_direct = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            nickname: Some("deleted-profile".into()),
+            password: Some("test-password".into()),
+            ..direct_options.clone()
+        });
+        let direct = RemoteConnectionOptions::Ssh(direct_options);
+        let custom = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            args: Some(vec!["-J".into(), "proxy".into()]),
+            ..legacy.clone()
+        });
+        let unresolved = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            unresolved_custom_route: true,
+            ..legacy.clone()
+        });
+        let missing_profile = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            nickname: Some("missing".into()),
+            ..legacy
+        });
+
+        let root = PathBuf::from(path!("/legacy-direct"));
+        let fs = FakeFs::new(server_cx.executor());
+        fs.insert_tree(&root, json!({ "file.txt": "direct-route fixture" })).await;
+        let mut live = Vec::new();
+        let mut persisted = None;
+        for (reported, expected) in [(live_direct, Some(direct.clone())), (custom, None)] {
+            let (options, server, guard) = RemoteClient::fake_server(cx, server_cx);
+            let _headless = new_reconnect_headless(server, fs.clone(), server_cx);
+            cx.update(|cx| {
+                remote::MockConnection::report_connection_options(&options, reported, cx)
+            });
+            drop(guard);
+            live.push(
+                remote::connect(options, Arc::new(remote::MockDelegate), &mut cx.to_async())
+                    .await
+                    .unwrap(),
+            );
+            let recovered = cx.update(|cx| {
+                let recovered = restore_project_group_connection_options(saved.clone(), cx).ok();
+                assert_eq!(recovered, expected);
+                assert_eq!(
+                    restore_project_group_connection_options(direct.clone(), cx).unwrap(),
+                    direct,
+                );
+                assert!(restore_project_group_connection_options(unresolved.clone(), cx).is_err());
+                assert!(restore_project_group_connection_options(missing_profile.clone(), cx).is_err());
+                assert!(remote::active_connection_for_options(&saved, cx).is_none());
+                recovered
+            });
+            if let Some(recovered) = recovered {
+                let restored = window
+                    .update(cx, |multi_workspace, window, cx| {
+                        let parent = multi_workspace.workspace().clone();
+                        assert!(Arc::ptr_eq(
+                            &remote::active_connection_for_options(&recovered, cx).unwrap(),
+                            &live[0],
+                        ));
+                        multi_workspace.find_or_create_workspace(
+                            workspace::PathList::new(std::slice::from_ref(&root)),
+                            Some(recovered),
+                            None,
+                            move |opts, window, cx| {
+                                remote_connection::connect_with_modal(&parent, opts, window, cx)
+                            },
+                            None,
+                            workspace::OpenMode::Activate,
+                            None,
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let (id, group, flush) = window
+                    .update(cx, |_, window, cx| {
+                        restored.update(cx, |workspace, cx| {
+                            assert_eq!(
+                                workspace.project().read(cx).remote_connection_options(cx),
+                                Some(&direct),
+                            );
+                            let group = workspace::SerializedProjectGroup::from_group(
+                                &workspace.project_group_key(cx), true, true,
+                            );
+                            (
+                                workspace.database_id().unwrap(),
+                                serde_json::to_string(&group).unwrap(),
+                                workspace.flush_serialization(window, cx),
+                            )
+                        })
+                    })
+                    .unwrap();
+                flush.await;
+                persisted = Some((id, group));
+            }
+        }
+        for transport in live {
+            transport.kill().await.unwrap();
+        }
+        let (id, group) = persisted.unwrap();
+        let group: workspace::SerializedProjectGroup = serde_json::from_str(&group).unwrap();
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let recent = db
+            .recent_project_workspaces_ungrouped(app_state.fs.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|workspace| workspace.workspace_id == id)
+            .unwrap();
+        cx.update(|cx| {
+            assert!(remote::active_connection_for_options(&direct, cx).is_none());
+            assert!(restore_project_group_connection_options(saved, cx).is_err());
+            for key in [workspace::ProjectGroupKey::from(group), recent.project_group_key()] {
+                let restored = restore_project_group_connection_options(key.host().unwrap().clone(), cx).unwrap();
+                assert!(matches!(restored, RemoteConnectionOptions::Ssh(ssh)
+                    if ssh.nickname.is_none() && ssh.args == Some(Vec::new())));
+            }
+        });
     }
 
     #[test]
@@ -2230,22 +2552,35 @@ mod tests {
     ) {
         let (opts, paths, app_state, window, _headless) =
             open_connected_remote_project(cx, server_cx).await;
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs
+            .insert_tree(&paths[0], json!({ "src": { "main.rs": "fn main() {}" } }))
+            .await;
+        let (session, connect_guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, remote_fs, server_cx);
         let client = window_remote_client(window, cx);
         client.update(cx, |client, cx| client.force_heartbeat_timeout(0, cx));
         assert_eq!(
             client.read_with(cx, |client, _| client.connection_state()),
-            ConnectionState::Reconnecting
+            ConnectionState::Reconnecting,
         );
 
-        let opened_window = open_remote_project(
-            opts,
-            paths,
-            app_state,
-            workspace::OpenOptions::default(),
-            &mut cx.to_async(),
-        )
-        .await
-        .unwrap();
+        let mut opening = cx.update(|cx| {
+            cx.spawn(async move |cx| {
+                open_remote_project(opts, paths, app_state, OpenOptions::default(), cx).await
+            })
+        });
+        cx.run_until_parked();
+        assert!(
+            (&mut opening).now_or_never().is_none(),
+            "opening must wait for the replacement transport",
+        );
+        assert_eq!(
+            client.read_with(cx, |client, _| client.connection_state()),
+            ConnectionState::Reconnecting,
+        );
+        drop(connect_guard);
+        let opened_window = opening.await.unwrap();
 
         assert_eq!(opened_window, window);
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
@@ -2343,6 +2678,1754 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_reconnect_preserves_dirty_editors_and_active_split_without_hot_exit(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use editor::{MultiBufferOffset, SelectionEffects, ToOffset as _};
+
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.session.get_or_insert_default().restore_unsaved_buffers = Some(false);
+                });
+            });
+            assert!(
+                !project::project_settings::ProjectSettings::get_global(cx)
+                    .session
+                    .restore_unsaved_buffers
+            );
+        });
+
+        let dirty_file = "fn main() {\n    let x = 1;\n}\n";
+        let fold_start = dirty_file.find('{').unwrap();
+        let fold_end = dirty_file.find('}').unwrap() + 1;
+        let expected_folds = [(fold_start, fold_end), (fold_start + 2, fold_end - 2)];
+        let file_path = paths[0].join("src/main.rs");
+        let policy_path = paths[0].join("src/policy.rs");
+        let policy_editor = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let path = workspace.project().read(cx).find_project_path(&policy_path, cx).unwrap();
+                    workspace.open_path(path, None, false, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        cx.update(|cx| {
+            let buffer = policy_editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+            buffer.update(cx, |buffer, cx| buffer.set_capability(language::Capability::Read, cx));
+            assert_eq!(buffer.read(cx).capability(), language::Capability::Read);
+            assert!(!buffer.read(cx).has_user_read_only_override());
+        });
+        open_dirty_reconnect_editor(window, &file_path, dirty_file, cx).await;
+        let (origin, project) = window
+            .read_with(cx, |multi_workspace, cx| {
+                let origin = multi_workspace.workspace().clone();
+                let project = origin.read(cx).project().clone();
+                (origin, project)
+            })
+            .unwrap();
+        let untitled = cx
+            .update(|cx| project.update(cx, |project, cx| project.create_buffer(None, true, cx)))
+            .await
+            .unwrap();
+        let custom_language = Arc::new(language::Language::new(
+            language::LanguageConfig {
+                name: "CustomLang".into(),
+                ..Default::default()
+            },
+            None,
+        ));
+        app_state.languages.add(custom_language.clone());
+        let old_file_buffer = window
+            .update(cx, |_, window, cx| {
+                origin.update(cx, |workspace, cx| {
+                    let first_pane = workspace.panes()[0].clone();
+                    let file = first_pane.read(cx).active_item().unwrap();
+                    let second_pane = workspace.split_pane(
+                        first_pane.clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    );
+                    let first_editor = cx.new(|cx| {
+                        Editor::for_buffer(untitled.clone(), Some(project.clone()), window, cx)
+                    });
+                    workspace.add_item(
+                        first_pane, Box::new(first_editor), None, false, false, window, cx,
+                    );
+                    assert!(workspace.activate_item(file.as_ref(), false, false, window, cx));
+                    let file_editor = file.downcast::<Editor>().unwrap();
+                    let file_buffer = file_editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+                    project.update(cx, |project, cx| {
+                        project.set_language_for_buffer(&file_buffer, custom_language, cx);
+                    });
+                    file_editor.update(cx, |editor, cx| {
+                        editor.change_selections(
+                            SelectionEffects::no_scroll(), window, cx, |selections| {
+                                selections.select_ranges(std::iter::once(
+                                    MultiBufferOffset(5)..MultiBufferOffset(1),
+                                ));
+                            },
+                        );
+                    });
+                    file_editor.update(cx, |editor, cx| {
+                        editor.fold_ranges(
+                            expected_folds
+                                .into_iter()
+                                .map(|(start, end)| MultiBufferOffset(start)..MultiBufferOffset(end))
+                                .collect(),
+                            false,
+                            window,
+                            cx,
+                        );
+                    });
+                    file.toggle_read_only(window, cx);
+                    assert_eq!(file_buffer.read(cx).capability(), language::Capability::Read);
+                    let editor = cx.new(|cx| {
+                        let mut editor = Editor::for_buffer(untitled, Some(project), window, cx);
+                        editor.set_text("untitled scratch draft", window, cx);
+                        editor.set_read_only(true);
+                        editor
+                    });
+                    workspace.add_item(second_pane, Box::new(editor), None, true, true, window, cx);
+                    file_buffer
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(origin.read_with(cx, |workspace, _| workspace.active_pane() == &workspace.panes()[1]));
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        old_file_buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.capability(), language::Capability::ReadOnly);
+            assert!(buffer.has_user_read_only_override());
+            assert!(buffer.has_unsaved_edits());
+        });
+
+        dismiss_disconnect_overlay(window, cx);
+        let (prompt, modal_focus) = window
+            .update(cx, |_, window, cx| {
+                origin.update(cx, |workspace, cx| {
+                    workspace.toggle_modal(window, cx, |window, cx| {
+                        RemoteConnectionModal::new(&opts, paths.clone(), window, cx)
+                    });
+                    let modal = workspace.active_modal::<RemoteConnectionModal>(cx).unwrap();
+                    let modal = modal.read(cx);
+                    (modal.prompt.clone(), modal.focus_handle(cx))
+                })
+            })
+            .unwrap();
+        let (reply, _reply_rx) = oneshot::channel();
+        let (_cancel_prompt, cancel_prompt_rx) = oneshot::channel();
+        let any_window: gpui::AnyWindowHandle = window.into();
+        any_window
+            .update(cx, |_, window, cx| {
+                prompt.update(cx, |prompt, cx| {
+                    prompt.set_prompt("Password:".into(), reply, cancel_prompt_rx, window, cx);
+                });
+                assert_eq!(window.focused(cx), Some(modal_focus.clone()));
+            })
+            .unwrap();
+        let saw_staged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        cx.update(|cx| {
+            let saw_staged = saw_staged.clone();
+            cx.observe_new(move |workspace: &mut Workspace, window, cx| {
+                let Some(window) = window else { return };
+                if workspace.is_active_in_window() && !workspace.has_active_modal(window, cx) {
+                    workspace.focus_handle(cx).focus(window, cx);
+                }
+                if !workspace.is_active_in_window() {
+                    assert_eq!(window.focused(cx), Some(modal_focus.clone()));
+                    saw_staged.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .detach();
+        });
+
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(
+                &paths[0],
+                json!({
+                    "src": {
+                        "main.rs": "fn main() {}",
+                        "policy.rs": "pub fn policy() {}"
+                    }
+                }),
+            )
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let origin_id = origin.entity_id();
+        let (reconnected, _) = reconnect_with_test_transport(
+            opts, paths, app_state, window, origin_id, cx,
+        )
+        .await
+        .unwrap();
+        assert!(saw_staged.load(std::sync::atomic::Ordering::Relaxed));
+        let restored = reconnected.unwrap();
+        assert_ne!(restored.entity_id(), origin_id);
+        let database_id = cx.update(|cx| {
+            let workspace = restored.read(cx);
+            let policy_editor = workspace
+                .items_of_type::<Editor>(cx)
+                .find(|editor| editor.read(cx).text(cx) == "pub fn policy() {}")
+                .expect("the policy-restricted file should reopen");
+            let policy_buffer = policy_editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+            assert_eq!(policy_buffer.read(cx).capability(), language::Capability::ReadWrite);
+            assert!(!policy_buffer.read(cx).has_user_read_only_override());
+            let editor = workspace.panes()[0].read(cx).active_item().unwrap().downcast::<Editor>().unwrap();
+            let map = editor.read(cx).display_map.clone();
+            let id = workspace.database_id().unwrap();
+            let snapshot = map.update(cx, |map, cx| map.snapshot(cx));
+            let buffer = snapshot.buffer_snapshot();
+            let ranges = snapshot
+                .folds_in_range(MultiBufferOffset(0)..buffer.len())
+                .map(|fold| (fold.range.start.to_offset(buffer).0, fold.range.end.to_offset(buffer).0))
+                .collect::<Vec<_>>();
+            assert_eq!(ranges, expected_folds.to_vec());
+            id
+        });
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        assert_eq!(persisted_reconnect_folds(&db, database_id, &file_path), expected_folds.to_vec());
+        let (left_scratch, right_scratch) = window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(workspace.panes().len(), 2);
+                assert_eq!(workspace.active_pane(), &workspace.panes()[1]);
+                for (index, expected) in [dirty_file, "untitled scratch draft"].into_iter().enumerate() {
+                    let editor = workspace.panes()[index]
+                        .read(cx)
+                        .active_item()
+                        .unwrap()
+                        .downcast::<Editor>()
+                        .unwrap();
+                    let editor = editor.read(cx);
+                    let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                    let buffer = buffer.read(cx);
+                    assert_eq!(editor.text(cx), expected);
+                    assert!(buffer.is_dirty());
+                    assert_eq!(buffer.file().is_none(), index == 1);
+                    if index == 0 {
+                        assert_eq!(buffer.capability(), language::Capability::Read);
+                        assert!(buffer.has_user_read_only_override());
+                        assert_eq!(buffer.language().unwrap().name().as_ref(), "CustomLang");
+                        assert!(!buffer.content_language_detection_enabled());
+                        assert!(editor.read_only(cx));
+                        let snapshot = editor.buffer().read(cx).snapshot(cx);
+                        let selection = editor.selections.disjoint_anchors().first().unwrap();
+                        assert!(selection.reversed);
+                        assert_eq!(selection.start.to_offset(&snapshot).0, 1);
+                        assert_eq!(selection.end.to_offset(&snapshot).0, 5);
+                    }
+                }
+                let left_scratch = workspace.panes()[0]
+                    .read(cx)
+                    .items_of_type::<Editor>()
+                    .find(|editor| editor.read(cx).text(cx) == "untitled scratch draft")
+                    .unwrap();
+                let right_scratch = workspace.panes()[1]
+                    .read(cx)
+                    .active_item()
+                    .unwrap()
+                    .downcast::<Editor>()
+                    .unwrap();
+                let left_buf = left_scratch.read(cx).buffer().read(cx).as_singleton().unwrap();
+                let right_buf = right_scratch.read(cx).buffer().read(cx).as_singleton().unwrap();
+                assert!(!left_scratch.read(cx).read_only(cx));
+                assert!(right_scratch.read(cx).read_only(cx));
+                assert_eq!(left_buf.entity_id(), right_buf.entity_id());
+                (left_scratch, right_scratch)
+            })
+            .unwrap();
+        window.update(cx, |_, window, cx| {
+            left_scratch.update(cx, |editor, cx| {
+                editor.set_text("shared edit after reconnect", window, cx);
+            });
+        }).unwrap();
+        assert_eq!(
+            right_scratch.read_with(cx, |editor, cx| editor.text(cx)),
+            "shared edit after reconnect"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_cancel_empty_and_live_selection_keep_origin_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let original = window
+            .read_with(cx, |multi_workspace, cx| {
+                let origin = multi_workspace.workspace();
+                assert_eq!(origin.read(cx).panes()[0].read(cx).items_len(), 0);
+                origin.entity_id()
+            })
+            .unwrap();
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(
+                &paths[0],
+                json!({
+                    "README.md": "# Do not auto-open during reconnect",
+                    "src": { "main.rs": "fn main() {}", "lib.rs": "pub fn lib() {}" },
+                }),
+            )
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _cancelled_server = new_reconnect_headless(session, replacement_fs.clone(), server_cx);
+        drop(guard);
+        let delegate = Arc::new(remote::MockDelegate);
+        let connection = remote::connect(opts.clone(), delegate.clone(), &mut cx.to_async())
+            .await
+            .unwrap();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let cancel_on_stage = cx.update(|cx| {
+            let cancel_tx = std::cell::Cell::new(Some(cancel_tx));
+            cx.observe_new(move |workspace: &mut Workspace, _, _| {
+                if !workspace.is_active_in_window()
+                    && let Some(cancel_tx) = cancel_tx.take()
+                {
+                    cancel_tx.send(()).expect("cancel receiver must survive client setup");
+                }
+            })
+        });
+        let (opened, items) = cx
+            .update(|cx| {
+                workspace::open_remote_project_with_new_connection(
+                    window, connection, cancel_rx, delegate, app_state.clone(), paths.clone(),
+                    Some(original), cx,
+                )
+            })
+            .await
+            .unwrap();
+        drop(cancel_on_stage);
+        assert!(opened.is_none());
+        assert!(items.is_empty());
+        window.read_with(cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.workspace().entity_id(), original);
+            assert_eq!(multi_workspace.workspace().read(cx).panes()[0].read(cx).items_len(), 0);
+        }).unwrap();
+
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _empty_server = new_reconnect_headless(session, replacement_fs.clone(), server_cx);
+        drop(guard);
+        let (opened, _) = reconnect_with_test_transport(
+            opts.clone(), paths.clone(), app_state.clone(), window, original, cx,
+        )
+        .await
+        .unwrap();
+        let origin = opened.expect("the empty workspace should reconnect");
+        assert_ne!(origin.entity_id(), original);
+        window.read_with(cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.workspace(), &origin);
+            let panes = origin.read(cx).panes();
+            assert_eq!(panes.len(), 1);
+            assert_eq!(panes[0].read(cx).items_len(), 0, "README reopened on reconnect");
+        }).unwrap();
+
+        open_dirty_reconnect_editor(window, &paths[0].join("src/main.rs"), "fn main() {} // draft", cx).await;
+        open_dirty_reconnect_editor(window, &paths[0].join("src/lib.rs"), "pub fn lib() {} // draft", cx).await;
+        cx.run_until_parked();
+        let (pane, first_item) = origin.read_with(cx, |workspace, cx| {
+            let pane = workspace.active_pane().clone();
+            let first = pane.read(cx).items().next().unwrap().item_id();
+            assert_ne!(pane.read(cx).active_item().unwrap().item_id(), first);
+            (pane, first)
+        });
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let switch_on_stage = cx.update(|cx| {
+            cx.observe_new(move |workspace: &mut Workspace, window, cx| {
+                if !workspace.is_active_in_window() {
+                    pane.update(cx, |pane, cx| pane.activate_item(0, false, false, window.unwrap(), cx));
+                }
+            })
+        });
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _selection_server = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let rejected = reconnect_with_test_transport(opts, paths, app_state, window, origin.entity_id(), cx)
+            .await
+            .err()
+            .expect("a live tab selection must abort the staged reconnect");
+        drop(switch_on_stage);
+        assert!(format!("{rejected:#}").contains("workspace changed while reconnecting"));
+        window.read_with(cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.workspace(), &origin);
+            assert_eq!(origin.read(cx).active_item(cx).unwrap().item_id(), first_item);
+        }).unwrap();
+    }
+
+    async fn open_reconnect_editor(
+        window: WindowHandle<MultiWorkspace>,
+        path: &Path,
+        cx: &mut TestAppContext,
+    ) -> Entity<Editor> {
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let path = workspace.project().read(cx).find_project_path(path, cx).unwrap();
+                    workspace.open_path(path, None, false, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_preserves_user_read_only_override_across_temporary_policy_restriction(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use language::Capability;
+
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let origin = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        for (path, toggle) in [("main.rs", true), ("policy.rs", false), ("ro.rs", true)] {
+            let editor = open_reconnect_editor(window, &paths[0].join("src").join(path), cx).await;
+            cx.update(|cx| {
+                let buffer = editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+                if toggle {
+                    buffer.update(cx, |buffer, cx| buffer.toggle_read_only(cx));
+                }
+                assert_eq!(buffer.read(cx).has_user_read_only_override(), toggle);
+                assert_eq!(buffer.read(cx).capability(), if toggle { Capability::Read } else { Capability::ReadWrite });
+            });
+        }
+
+        let assert_state = |workspace: &Entity<Workspace>, expected, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                for (path, capability, marker) in expected {
+                    let state = workspace.read(cx).items(cx).find_map(|item| {
+                        let editor = item.downcast::<Editor>()?;
+                        let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+                        let buffer = buffer.read(cx);
+                        let file = buffer.file()?;
+                        (file.path().as_unix_str() == path)
+                            .then(|| (buffer.capability(), buffer.has_user_read_only_override()))
+                    });
+                    assert_eq!(state, Some((capability, marker)), "state for {path}");
+                }
+            });
+        };
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let policy_guard = cx.update(|cx| {
+            cx.observe_new(|buffer: &mut language::Buffer, _, cx| {
+                let Some(file) = buffer.file() else { return };
+                let capability = match file.path().as_unix_str() {
+                    "src/ro.rs" => Capability::ReadOnly,
+                    "src/main.rs" | "src/policy.rs" => Capability::Read,
+                    _ => return,
+                };
+                buffer.set_capability(capability, cx);
+            })
+        });
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(
+                &paths[0],
+                json!({
+                    "src": {
+                        "main.rs": "fn main() {}",
+                        "policy.rs": "pub fn policy() {}",
+                        "ro.rs": "pub fn read_only() {}",
+                        "nested.rs": "fn outer() {\n    if cond {\n        body();\n    }\n}\n"
+                    }
+                }),
+            )
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _server_one = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let (replacement, _) = reconnect_with_test_transport(
+            opts.clone(), paths.clone(), app_state.clone(), window, origin.entity_id(), cx,
+        ).await.unwrap();
+        let replacement = replacement.unwrap();
+        assert_state(&replacement, [
+            ("src/main.rs", Capability::Read, true),
+            ("src/policy.rs", Capability::Read, false),
+            ("src/ro.rs", Capability::ReadOnly, true),
+        ], cx);
+
+        drop(policy_guard);
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(
+                &paths[0],
+                json!({
+                    "src": {
+                        "main.rs": "fn main() {}",
+                        "policy.rs": "pub fn policy() {}",
+                        "ro.rs": "pub fn read_only() {}",
+                        "nested.rs": "fn outer() {\n    if cond {\n        body();\n    }\n}\n"
+                    }
+                }),
+            )
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _server_two = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let (replacement, _) = reconnect_with_test_transport(
+            opts, paths, app_state, window, replacement.entity_id(), cx,
+        ).await.unwrap();
+        assert_state(&replacement.unwrap(), [
+            ("src/main.rs", Capability::Read, true),
+            ("src/policy.rs", Capability::ReadWrite, false),
+            ("src/ro.rs", Capability::Read, true),
+        ], cx);
+    }
+
+    fn persisted_reconnect_folds(
+        db: &WorkspaceDb,
+        workspace_id: workspace::WorkspaceId,
+        path: &Path,
+    ) -> Vec<(usize, usize)> {
+        db.select_bound::<_, (usize, usize)>(
+            "SELECT start, end FROM file_folds WHERE workspace_id = ?1 AND path = ?2 ORDER BY start",
+        )
+        .unwrap()((i64::from(workspace_id), path))
+        .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_validates_clean_file_folds_against_remote_changes(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use multi_buffer::{MultiBufferOffset, MultiBufferRow};
+
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let main_path = paths[0].join("src/main.rs");
+        let policy_path = paths[0].join("src/policy.rs");
+        let nested_path = paths[0].join("src/nested.rs");
+        let main_text = "fn main() {}";
+        let policy_text = "pub fn policy() {}";
+        let nested_text = "fn outer() {\n    if cond {\n        body();\n    }\n}\n";
+        let nested_inner_start = nested_text.find("if cond").unwrap();
+        let nested_inner_end = nested_text.rfind("    }").unwrap() + 5;
+        let main = open_reconnect_editor(window, &main_path, cx).await;
+        let policy = open_reconnect_editor(window, &policy_path, cx).await;
+        let nested = open_reconnect_editor(window, &nested_path, cx).await;
+        let origin = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let workspace_id = origin.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+        let flush = window
+            .update(cx, |_, window, cx| {
+                origin.update(cx, |workspace, cx| workspace.flush_serialization(window, cx))
+            })
+            .unwrap();
+        flush.await;
+        window.update(cx, |_, window, cx| {
+            main.update(cx, |editor, cx| {
+                editor.fold_ranges(
+                    vec![MultiBufferOffset(0)..MultiBufferOffset(main_text.len())],
+                    false,
+                    window,
+                    cx,
+                );
+            });
+            policy.update(cx, |editor, cx| {
+                editor.fold_ranges(
+                    vec![MultiBufferOffset(0)..MultiBufferOffset(policy_text.len())],
+                    false,
+                    window,
+                    cx,
+                );
+            });
+            nested.update(cx, |editor, cx| {
+                editor.fold_ranges(
+                    vec![
+                        MultiBufferOffset(0)..MultiBufferOffset(nested_text.len()),
+                        MultiBufferOffset(nested_inner_start)..MultiBufferOffset(nested_inner_end),
+                    ],
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        }).unwrap();
+        cx.executor().advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        assert_eq!(persisted_reconnect_folds(&db, workspace_id, &main_path), vec![(0, main_text.len())]);
+        assert_eq!(persisted_reconnect_folds(&db, workspace_id, &policy_path), vec![(0, policy_text.len())]);
+        assert_eq!(
+            persisted_reconnect_folds(&db, workspace_id, &nested_path),
+            vec![(0, nested_text.len()), (nested_inner_start, nested_inner_end)]
+        );
+
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(
+                &paths[0],
+                json!({
+                    "src": {
+                        "main.rs": "// inserted\nfn main() {}",
+                        "policy.rs": "pub fn changed() {}",
+                        "ro.rs": "pub fn read_only() {}",
+                        "nested.rs": "// header\nfn outer() {\n    if cond {\n        body();\n    }\n}\n"
+                    }
+                }),
+            )
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let (replacement, _) = reconnect_with_test_transport(
+            opts.clone(), paths.clone(), app_state.clone(), window, origin.entity_id(), cx,
+        ).await.unwrap();
+        let replacement = replacement.unwrap();
+        let find_editor = |rel_path: &str, cx: &mut TestAppContext| {
+            window.read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).items(cx).find_map(|item| {
+                    let editor = item.downcast::<Editor>()?;
+                    let matches = editor.read(cx).buffer().read(cx).as_singleton().is_some_and(|buffer| {
+                        buffer.read(cx).file().is_some_and(|file| {
+                            file.path().as_unix_str() == rel_path
+                        })
+                    });
+                    matches.then_some(editor)
+                })
+            }).unwrap()
+        };
+        let shifted_main = find_editor("src/main.rs", cx).unwrap();
+        let changed_policy = find_editor("src/policy.rs", cx).unwrap();
+        let shifted_nested = find_editor("src/nested.rs", cx).unwrap();
+        let main_folded = window.update(cx, |_, _, cx| {
+            shifted_main.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                (snapshot.is_line_folded(MultiBufferRow(0)), snapshot.is_line_folded(MultiBufferRow(1)))
+            })
+        }).unwrap();
+        let policy_folded = window.update(cx, |_, _, cx| {
+            changed_policy.update(cx, |editor, cx| editor.display_snapshot(cx).is_line_folded(MultiBufferRow(0)))
+        }).unwrap();
+        let nested_folded = window.update(cx, |_, _, cx| {
+            shifted_nested.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                (snapshot.is_line_folded(MultiBufferRow(0)), snapshot.is_line_folded(MultiBufferRow(1)))
+            })
+        }).unwrap();
+        assert_eq!(main_folded, (false, true));
+        assert!(!policy_folded);
+        assert_eq!(nested_folded, (false, true));
+        assert_eq!(persisted_reconnect_folds(&db, workspace_id, &main_path), vec![("// inserted\n".len(), "// inserted\n".len() + main_text.len())]);
+        assert!(persisted_reconnect_folds(&db, workspace_id, &policy_path).is_empty());
+        let shift = "// header\n".len();
+        assert_eq!(
+            persisted_reconnect_folds(&db, workspace_id, &nested_path),
+            vec![
+                (shift, shift + nested_text.len()),
+                (shift + nested_inner_start, shift + nested_inner_end),
+            ]
+        );
+
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(
+                &paths[0],
+                json!({
+                    "src": {
+                        "main.rs": "// inserted\nfn changed() {}",
+                        "policy.rs": "pub fn changed() {}",
+                        "ro.rs": "pub fn read_only() {}",
+                        "nested.rs": "// header\nfn changed_outer() {}\n"
+                    }
+                }),
+            )
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        reconnect_with_test_transport(opts, paths, app_state, window, replacement.entity_id(), cx)
+            .await
+            .unwrap();
+        let final_main = find_editor("src/main.rs", cx).unwrap();
+        let final_folded = window.update(cx, |_, _, cx| {
+            final_main.update(cx, |editor, cx| editor.display_snapshot(cx).is_line_folded(MultiBufferRow(1)))
+        }).unwrap();
+        assert!(!final_folded);
+        assert!(persisted_reconnect_folds(&db, workspace_id, &main_path).is_empty());
+        assert!(persisted_reconnect_folds(&db, workspace_id, &nested_path).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_rejects_live_fold_change_without_rewriting_persisted_folds(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use editor::MultiBufferOffset;
+
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let file_path = paths[0].join("src/main.rs");
+        open_dirty_reconnect_editor(
+            window,
+            &file_path,
+            "fn main() {\n    first();\n    second();\n}\n",
+            cx,
+        ).await;
+        let (origin, id, editor, flush) = window
+            .update(cx, |multi_workspace, window, cx| {
+                let origin = multi_workspace.workspace().clone();
+                let (id, editor, flush) = origin.update(cx, |workspace, cx| {
+                    let editor = workspace.active_item(cx).unwrap().downcast::<Editor>().unwrap();
+                    let id = workspace.database_id().unwrap();
+                    (id, editor, workspace.flush_serialization(window, cx))
+                });
+                (origin, id, editor, flush)
+            })
+            .unwrap();
+        flush.await;
+        window.update(cx, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.fold_ranges(vec![MultiBufferOffset(10)..MultiBufferOffset(38)], false, window, cx);
+            });
+        }).unwrap();
+        cx.executor().advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let persisted = persisted_reconnect_folds(&db, id, &file_path);
+        assert_eq!(persisted, vec![(10, 38)]);
+        window.update(cx, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.fold_ranges(vec![MultiBufferOffset(12)..MultiBufferOffset(24)], false, window, cx);
+            });
+        }).unwrap();
+
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let fold_on_stage = cx.update(|cx| {
+            cx.observe_new(move |workspace: &mut Workspace, window, cx| {
+                if !workspace.is_active_in_window() {
+                    editor.update(cx, |editor, cx| {
+                        editor.fold_ranges(
+                            vec![MultiBufferOffset(25)..MultiBufferOffset(36)],
+                            false, window.unwrap(), cx,
+                        );
+                    });
+                }
+            })
+        });
+        let fs = FakeFs::new(server_cx.executor());
+        fs.insert_tree(&paths[0], json!({ "src": { "main.rs": "fn main() {}" } })).await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, fs, server_cx);
+        drop(guard);
+        let error = reconnect_with_test_transport(opts, paths, app_state, window, origin.entity_id(), cx)
+            .await
+            .err()
+            .expect("a live fold change must abort the staged reconnect");
+        drop(fold_on_stage);
+        assert!(format!("{error:#}").contains("workspace changed while reconnecting"));
+        window.read_with(cx, |multi_workspace, _| {
+            assert_eq!(multi_workspace.workspace(), &origin);
+        }).unwrap();
+        assert_eq!(persisted_reconnect_folds(&db, id, &file_path), persisted);
+    }
+
+    #[gpui::test]
+    async fn test_find_or_create_remote_workspace_propagates_metadata_errors_without_fallback(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (_, _, _, window, _origin_server) = open_connected_remote_project(cx, server_cx).await;
+        let origin = window.read_with(cx, |multi_workspace, _| {
+            multi_workspace.workspace().entity_id()
+        }).unwrap();
+        let (opts, session, guard) = RemoteClient::fake_server(cx, server_cx);
+        let fs = FakeFs::new(server_cx.executor());
+        let root = PathBuf::from(path!("/root"));
+        let missing = PathBuf::from(path!("/root/missing-linked-worktree"));
+        fs.insert_tree(&root, json!({ "README.md": "# Valid fallback project" })).await;
+        let _replacement = new_reconnect_headless(session, fs, server_cx);
+        let expected_path = missing.to_string_lossy().into_owned();
+        cx.update(|cx| {
+            remote::MockConnection::intercept_messages(&opts, cx, |_| {}, move |envelope| {
+                if matches!(
+                    &envelope.payload,
+                    Some(proto::envelope::Payload::GetPathMetadataResponse(metadata))
+                        if metadata.path == expected_path
+                ) {
+                    envelope.payload = Some(proto::envelope::Payload::Error(
+                        anyhow::anyhow!("mock remote metadata denied").to_proto(),
+                    ));
+                }
+            });
+        });
+        drop(guard);
+        let client = RemoteClient::connect_mock(opts.clone(), cx).await;
+        let group = workspace::ProjectGroupKey::new(
+            Some(opts.clone()), workspace::PathList::new(&[root]),
+        );
+        let result = window.update(cx, |multi_workspace, window, cx| {
+            multi_workspace.find_or_create_workspace(
+                workspace::PathList::new(&[missing]),
+                Some(opts),
+                Some(group),
+                move |_, _, _| gpui::Task::ready(Ok(Some(client))),
+                None,
+                workspace::OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        }).unwrap().await;
+        let error = result.err().expect("metadata errors must not select the fallback root");
+        assert!(format!("{error:#}").contains("mock remote metadata denied"));
+        window.read_with(cx, |multi_workspace, _| {
+            assert_eq!(multi_workspace.workspace().entity_id(), origin);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_rejects_clean_file_rename_during_staged_reconnect(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let editor = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let path = workspace
+                        .project()
+                        .read(cx)
+                        .find_project_path(Path::new(path!("/project/src/main.rs")), cx)
+                        .unwrap();
+                    workspace.open_path(path, None, false, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        let buffer = editor.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().unwrap()
+        });
+        let original_file = buffer.read_with(cx, |buffer, _| buffer.file().cloned().unwrap());
+        let original_file = (original_file.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<project::File>()
+            .expect("remote project files use project::File");
+        let renamed_file: Arc<dyn language::File> = Arc::new(project::File {
+            worktree: original_file.worktree.clone(),
+            path: util::rel_path::RelPath::from_unix_str("src/renamed.rs")
+                .unwrap()
+                .into_arc(),
+            disk_state: original_file.disk_state,
+            entry_id: original_file.entry_id,
+            is_local: original_file.is_local,
+            is_private: original_file.is_private,
+        });
+        let origin = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().entity_id())
+            .unwrap();
+        assert!(!buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(
+                &paths[0],
+                json!({
+                    "src": {
+                        "main.rs": "fn main() {}",
+                        "renamed.rs": "fn main() {}",
+                        "policy.rs": "pub fn policy() {}",
+                        "ro.rs": "pub fn read_only() {}"
+                    }
+                }),
+            )
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, replacement_fs.clone(), server_cx);
+        drop(guard);
+        let changed = Rc::new(Cell::new(false));
+        let buffer_for_observer = buffer.clone();
+        let renamed_for_observer = renamed_file.clone();
+        let observer = cx.update(|cx| {
+            let changed = changed.clone();
+            cx.observe_new(move |workspace: &mut Workspace, _, cx| {
+                if !workspace.is_active_in_window() && !changed.replace(true) {
+                    buffer_for_observer.update(cx, |buffer, cx| {
+                        buffer.file_updated(renamed_for_observer.clone(), cx)
+                    });
+                }
+            })
+        });
+        let error = reconnect_with_test_transport(
+            opts.clone(),
+            paths.clone(),
+            app_state.clone(),
+            window,
+            origin,
+            cx,
+        )
+        .await
+        .err()
+        .expect("a clean file rename during staging must abort reconnect");
+        drop(observer);
+        assert!(format!("{error:#}").contains("workspace changed while reconnecting"));
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(multi_workspace.workspace().entity_id(), origin);
+                let editor = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_item(cx)
+                    .unwrap()
+                    .downcast::<Editor>()
+                    .unwrap();
+                let buffer = editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+                let buffer = buffer.read(cx);
+                assert!(!buffer.is_dirty());
+                assert_eq!(
+                    buffer.file().unwrap().path().as_unix_str(),
+                    "src/renamed.rs"
+                );
+            })
+            .unwrap();
+
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let (replacement, _) = reconnect_with_test_transport(
+            opts,
+            paths,
+            app_state,
+            window,
+            origin,
+            cx,
+        )
+        .await
+        .expect("reconnect after the rename has settled");
+        let replacement = replacement.expect("the renamed file workspace should reconnect");
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(multi_workspace.workspace(), &replacement);
+                let editor = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_item(cx)
+                    .unwrap()
+                    .downcast::<Editor>()
+                    .unwrap();
+                let buffer = editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+                assert_eq!(
+                    buffer.read(cx).file().unwrap().path().as_unix_str(),
+                    "src/renamed.rs"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_rejects_mutable_fallback_item_change_and_restores_origin_db(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let origin = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let workspace_id = origin.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+        cx.update(|cx| workspace::register_serializable_item::<ReconnectFallbackTestItem>(cx));
+        let origin_item = cx.new(|cx| ReconnectFallbackTestItem {
+            workspace_id,
+            working_directory: PathBuf::from("/project/src"),
+            custom_title: Some("captured-at-reconnect".into()),
+            needs_serialize: true,
+            focus_handle: cx.focus_handle(),
+        });
+        window
+            .update(cx, |_, window, cx| {
+                origin.update(cx, |workspace, cx| {
+                    workspace.add_item_to_active_pane(
+                        Box::new(origin_item.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        let changed = Rc::new(Cell::new(false));
+        let origin_item_for_observer = origin_item.clone();
+        let observer = cx.update(|cx| {
+            let changed = changed.clone();
+            cx.observe_new(move |item: &mut ReconnectFallbackTestItem, _, cx| {
+                if changed.replace(true) {
+                    return;
+                }
+                origin_item_for_observer.update(cx, |origin_item, _| {
+                    origin_item.working_directory = PathBuf::from("/project/after");
+                    origin_item.custom_title = Some("mutated-during-stage".into());
+                    origin_item.needs_serialize = false;
+                });
+                item.needs_serialize = false;
+            })
+        });
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(&paths[0], json!({ "src": { "main.rs": "fn main() {}", "policy.rs": "pub fn policy() {}", "ro.rs": "pub fn read_only() {}" } }))
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let error = reconnect_with_test_transport(
+            opts.clone(), paths.clone(), app_state.clone(), window, origin.entity_id(), cx,
+        ).await.err().expect("fallback mutation must abort reconnect");
+        assert!(format!("{error:#}").contains("workspace changed while reconnecting"));
+        window.read_with(cx, |multi_workspace, _| {
+            assert_eq!(multi_workspace.workspace(), &origin);
+        }).unwrap();
+        let persisted = cx.update(|cx| {
+            cx.default_global::<ReconnectFallbackDb>()
+                .rows
+                .get(&(workspace_id, origin_item.entity_id().as_u64()))
+                .cloned()
+        });
+        assert_eq!(
+            persisted,
+            Some((PathBuf::from("/project/after"), Some("mutated-during-stage".into())))
+        );
+        drop(observer);
+
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs
+            .insert_tree(&paths[0], json!({ "src": { "main.rs": "fn main() {}", "policy.rs": "pub fn policy() {}", "ro.rs": "pub fn read_only() {}" } }))
+            .await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let (replacement, _) = reconnect_with_test_transport(
+            opts, paths, app_state, window, origin.entity_id(), cx,
+        ).await.unwrap();
+        let replacement = replacement.unwrap();
+        let restored = replacement.read_with(cx, |workspace, cx| {
+            workspace.items(cx).find_map(|item| item.downcast::<ReconnectFallbackTestItem>())
+        }).expect("fallback item should restore");
+        assert_ne!(restored.entity_id().as_u64(), origin_item.entity_id().as_u64());
+        restored.read_with(cx, |item, _| {
+            assert_eq!(item.working_directory, PathBuf::from("/project/after"));
+            assert_eq!(item.custom_title.as_deref(), Some("mutated-during-stage"));
+        });
+        let persisted = cx.update(|cx| {
+            cx.default_global::<ReconnectFallbackDb>().rows.clone()
+        });
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(
+            persisted.get(&(workspace_id, restored.entity_id().as_u64())),
+            Some(&(PathBuf::from("/project/after"), Some("mutated-during-stage".into())))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_partial_root_failure_keeps_origin_and_sibling_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        server_cx.update(|cx| {
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+            HeadlessProject::init(cx);
+        });
+        let root_a = PathBuf::from(path!("/code/a"));
+        // A missing file's leaf is allowed when its parent exists; omit this root's parent.
+        let root_b = PathBuf::from(path!("/other-code/b"));
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs.insert_tree(&root_a, json!({ "a.txt": "alpha" })).await;
+        remote_fs.insert_tree(&root_b, json!({ "b.txt": "beta" })).await;
+        let route = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "multi-root.example.com".into(),
+            args: Some(Vec::new()),
+            ..Default::default()
+        });
+        let (sibling_opts, session, guard) = RemoteClient::fake_server(cx, server_cx);
+        cx.update(|cx| remote::MockConnection::report_connection_options(&sibling_opts, route.clone(), cx));
+        let _sibling_server = new_reconnect_headless(session, remote_fs.clone(), server_cx);
+        drop(guard);
+        let sibling = open_remote_project(
+            sibling_opts,
+            vec![root_a.clone()],
+            app_state.clone(),
+            OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        let (sibling_db_id, flush) = sibling
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    (workspace.database_id().unwrap(), workspace.flush_serialization(window, cx))
+                })
+            })
+            .unwrap();
+        flush.await;
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let sibling_exists = || {
+            db.select_row_bound::<i64, i64>("SELECT workspace_id FROM workspaces WHERE workspace_id = ?")
+                .unwrap()(i64::from(sibling_db_id))
+                .unwrap()
+                .is_some()
+        };
+        assert!(sibling_exists());
+
+        let (opts, session, guard) = RemoteClient::fake_server(cx, server_cx);
+        cx.update(|cx| remote::MockConnection::report_connection_options(&opts, route.clone(), cx));
+        let _origin_server = new_reconnect_headless(session, remote_fs, server_cx);
+        drop(guard);
+        let paths = vec![root_a.clone(), root_b];
+        let window = open_remote_project(
+            opts.clone(),
+            paths.clone(),
+            app_state.clone(),
+            OpenOptions { workspace_matching: workspace::WorkspaceMatching::None, ..Default::default() },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(window, sibling);
+        open_dirty_reconnect_editor(window, &root_a.join("a.txt"), "alpha dirty", cx).await;
+        let origin = window
+            .read_with(cx, |multi_workspace, cx| {
+                let origin = multi_workspace.workspace();
+                assert_eq!(origin.read(cx).root_paths(cx).len(), 2);
+                origin.entity_id()
+            })
+            .unwrap();
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+
+        let replacement_fs = FakeFs::new(server_cx.executor());
+        replacement_fs.insert_tree(&root_a, json!({ "a.txt": "alpha" })).await;
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        cx.update(|cx| remote::MockConnection::report_connection_options(&opts, route, cx));
+        let _replacement = new_reconnect_headless(session, replacement_fs, server_cx);
+        drop(guard);
+        let result = reconnect_with_test_transport(opts, paths, app_state, window, origin, cx).await;
+        let error = result.err().expect("a missing root must abort reconnect");
+        assert_eq!(error.error_code(), proto::ErrorCode::DevServerProjectPathDoesNotExist);
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(multi_workspace.workspace().entity_id(), origin);
+                assert_eq!(multi_workspace.workspace().read(cx).root_paths(cx).len(), 2);
+                assert_active_reconnect_editor_text(
+                    multi_workspace,
+                    "alpha dirty",
+                    ReconnectEditorState::Disconnected,
+                    cx,
+                );
+            })
+            .unwrap();
+        assert!(sibling_exists(), "failed reconnect must not delete the single-root workspace");
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_db_write_failure_keeps_origin_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, paths, app_state, window, _server) =
+            open_connected_remote_project(cx, server_cx).await;
+        let dirty_text = "fn main() { /* unsaved */ }";
+        let main_path = paths[0].join("src/main.rs");
+        open_dirty_reconnect_editor(window, &main_path, dirty_text, cx).await;
+        let policy_path = paths[0].join("src/policy.rs");
+        let origin_project = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).project().clone()
+            })
+            .unwrap();
+        // The replacement server will not have this file, and it has no editor to restore.
+        let policy_buffer = origin_project
+            .update(cx, |project, cx| {
+                let path = project.find_project_path(&policy_path, cx).unwrap();
+                project.open_buffer(path, cx)
+            })
+            .await
+            .unwrap();
+        let (origin, origin_db_id, flush) = window
+            .update(cx, |multi_workspace, window, cx| {
+                let origin = multi_workspace.workspace().clone();
+                let buffer = origin
+                    .read(cx)
+                    .active_item(cx)
+                    .unwrap()
+                    .downcast::<Editor>()
+                    .unwrap()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .unwrap();
+                origin.read(cx).project().clone().update(cx, |project, cx| {
+                    project.breakpoint_store().update(cx, |breakpoint_store, cx| {
+                        for (buffer, column) in [(buffer.clone(), 0), (buffer, 1), (policy_buffer, 0)] {
+                            let position = buffer.read(cx).anchor_before(language::Point::new(0, column));
+                            breakpoint_store.toggle_breakpoint(
+                                buffer,
+                                project::debugger::breakpoint_store::BreakpointWithPosition {
+                                    position,
+                                    bp: project::debugger::breakpoint_store::Breakpoint::new_standard(),
+                                },
+                                project::debugger::breakpoint_store::BreakpointEditAction::Toggle,
+                                cx,
+                            );
+                        }
+                    });
+                    project.add_toolchain(
+                        language::Toolchain {
+                            name: "test-toolchain".into(),
+                            path: "/bin/sh".into(),
+                            language_name: language::LanguageName::new_static("Rust"),
+                            as_json: json!({}),
+                        },
+                        language::ToolchainScope::Project,
+                        cx,
+                    );
+                });
+                let origin_db_id = origin.read(cx).database_id().unwrap();
+                let flush = origin.update(cx, |workspace, cx| workspace.flush_serialization(window, cx));
+                (origin.entity_id(), origin_db_id, flush)
+            })
+            .unwrap();
+        flush.await;
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs
+            .insert_tree(&paths[0], json!({ "src": { "main.rs": "fn main() {}" } }))
+            .await;
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let expected_breakpoints = vec![(main_path.clone(), 0), (main_path.clone(), 0), (policy_path, 0)];
+        let expected_toolchains = vec![("test-toolchain".to_string(), "/bin/sh".to_string())];
+        assert_eq!(db.test_breakpoint_rows(origin_db_id), expected_breakpoints);
+        assert_eq!(db.test_user_toolchain_rows(origin_db_id), expected_toolchains);
+
+        // A fresh remote breakpoint store does not restore rows from the client database.
+        db.set_test_table_write_failure("breakpoints", true).await.unwrap();
+        let result = db.test_resave_workspace_fallible(origin_db_id).await;
+        db.set_test_table_write_failure("breakpoints", false).await.unwrap();
+        let error = result.expect_err("a failed breakpoint insert must roll back workspace save");
+        assert!(format!("{error:#}").contains("injected breakpoints write failure"));
+        assert_eq!(db.test_breakpoint_rows(origin_db_id), expected_breakpoints);
+        assert_eq!(db.test_user_toolchain_rows(origin_db_id), expected_toolchains);
+
+        for table in ["editors", "panes", "breakpoints", "user_toolchains"] {
+            db.set_test_table_write_failure(table, true).await.unwrap();
+            let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+            let _replacement = new_reconnect_headless(session, remote_fs.clone(), server_cx);
+            drop(guard);
+            let result = reconnect_with_test_transport(
+                opts.clone(), paths.clone(), app_state.clone(), window, origin, cx,
+            )
+            .await;
+            db.set_test_table_write_failure(table, false).await.unwrap();
+            let error = result.err().expect("a failed write must prevent workspace replacement");
+            assert!(format!("{error:#}").contains(&format!("injected {table} write failure")));
+            assert_eq!(db.test_breakpoint_rows(origin_db_id), expected_breakpoints);
+            assert_eq!(db.test_user_toolchain_rows(origin_db_id), expected_toolchains);
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    assert_eq!(multi_workspace.workspace().entity_id(), origin);
+                    assert_active_reconnect_editor_text(
+                        multi_workspace,
+                        dirty_text,
+                        ReconnectEditorState::Disconnected,
+                        cx,
+                    );
+                })
+                .unwrap();
+        }
+
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _replacement = new_reconnect_headless(session, remote_fs.clone(), server_cx);
+        drop(guard);
+        dismiss_disconnect_overlay(window, cx);
+        let reconnected = reconnect_remote_project(
+            opts.clone(), paths.clone(), app_state.clone(), window, origin, &mut cx.to_async(),
+        )
+            .await
+            .unwrap();
+        assert_eq!(reconnected, window);
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_ne!(multi_workspace.workspace().entity_id(), origin);
+                assert_active_reconnect_editor_text(
+                    multi_workspace,
+                    dirty_text,
+                    ReconnectEditorState::Connected,
+                    cx,
+                );
+            })
+            .unwrap();
+        let reconnected_db_id = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).database_id().unwrap()
+            })
+            .unwrap();
+        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), expected_breakpoints);
+        assert_eq!(db.test_user_toolchain_rows(reconnected_db_id), expected_toolchains);
+
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.flush_serialization(window, cx)
+                })
+            })
+            .unwrap()
+            .await;
+        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), expected_breakpoints);
+
+        let reconnected_workspace = window
+            .update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                let editor = workspace.read(cx).active_item(cx).unwrap().downcast::<Editor>().unwrap();
+                let buffer = editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+                let position = buffer.read(cx).anchor_before(language::Point::new(0, 0));
+                let store = workspace.read(cx).project().read(cx).breakpoint_store();
+                store.update(cx, |store, cx| {
+                    store.toggle_breakpoint(
+                        buffer,
+                        project::debugger::breakpoint_store::BreakpointWithPosition {
+                            position,
+                            bp: project::debugger::breakpoint_store::Breakpoint::new_standard(),
+                        },
+                        project::debugger::breakpoint_store::BreakpointEditAction::EditCondition(
+                            "x > 0".into(),
+                        ),
+                        cx,
+                    );
+                });
+                workspace.entity_id()
+            })
+            .unwrap();
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.flush_serialization(window, cx)
+                })
+            })
+            .unwrap()
+            .await;
+        let mut with_condition = expected_breakpoints.clone();
+        with_condition.insert(0, (main_path.clone(), 0));
+        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), with_condition);
+
+        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _first_reopened_server = new_reconnect_headless(session, remote_fs.clone(), server_cx);
+        drop(guard);
+        let first_reopen = open_remote_project(
+            opts.clone(),
+            paths.clone(),
+            app_state.clone(),
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        first_reopen
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace();
+                assert_eq!(workspace.read(cx).database_id(), Some(reconnected_db_id));
+                assert_active_reconnect_editor_text(
+                    multi_workspace,
+                    dirty_text,
+                    ReconnectEditorState::Connected,
+                    cx,
+                );
+                workspace.update(cx, |workspace, cx| workspace.flush_serialization(window, cx))
+            })
+            .unwrap()
+            .await;
+        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), with_condition);
+
+        window_remote_client(first_reopen, cx)
+            .update(cx, |client, cx| client.force_server_not_running(cx));
+        cx.run_until_parked();
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _reopened_server = new_reconnect_headless(session, remote_fs.clone(), server_cx);
+        drop(guard);
+        let reopened = open_remote_project(
+            opts.clone(), paths.clone(), app_state.clone(), workspace::OpenOptions::default(), &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(reopened, first_reopen);
+        reopened
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace();
+                assert_ne!(workspace.entity_id(), reconnected_workspace);
+                assert_eq!(workspace.read(cx).database_id(), Some(reconnected_db_id));
+                assert_active_reconnect_editor_text(
+                    multi_workspace,
+                    dirty_text,
+                    ReconnectEditorState::Connected,
+                    cx,
+                );
+                workspace.update(cx, |workspace, cx| workspace.flush_serialization(window, cx))
+            })
+            .unwrap()
+            .await;
+        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), with_condition);
+        first_reopen
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace();
+                assert!(workspace.read(cx).serialization_revoked());
+                assert_eq!(workspace.read(cx).database_id(), None);
+                assert_eq!(workspace.read(cx).session_id(), None);
+                assert_active_reconnect_editor_text(
+                    multi_workspace,
+                    dirty_text,
+                    ReconnectEditorState::Disconnected,
+                    cx,
+                );
+                workspace.update(cx, |workspace, cx| workspace.flush_serialization(window, cx))
+            })
+            .unwrap()
+            .await;
+        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), with_condition);
+
+        let reopened_project = reopened
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).project().clone()
+            })
+            .unwrap();
+        let reopened_buffer = reopened_project
+            .update(cx, |project, cx| {
+                let path = project.find_project_path(&main_path, cx).unwrap();
+                project.open_buffer(path, cx)
+            })
+            .await
+            .unwrap();
+        let store = reopened_project.read_with(cx, |project, _cx| project.breakpoint_store());
+        for (column, expected) in [(0, &with_condition), (2, &with_condition), (0, &expected_breakpoints)] {
+            store.update(cx, |store, cx| {
+                let position = reopened_buffer.read(cx).anchor_before(language::Point::new(0, column));
+                store.toggle_breakpoint(
+                    reopened_buffer.clone(),
+                    project::debugger::breakpoint_store::BreakpointWithPosition {
+                        position,
+                        bp: project::debugger::breakpoint_store::Breakpoint::new_standard(),
+                    },
+                    project::debugger::breakpoint_store::BreakpointEditAction::Toggle,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            reopened
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        workspace.flush_serialization(window, cx)
+                    })
+                })
+                .unwrap()
+                .await;
+            assert_eq!(&db.test_breakpoint_rows(reconnected_db_id), expected);
+        }
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace();
+                assert_eq!(workspace.entity_id(), reconnected_workspace);
+                assert_active_reconnect_editor_text(
+                    multi_workspace,
+                    dirty_text,
+                    ReconnectEditorState::Disconnected,
+                    cx,
+                );
+                workspace.update(cx, |workspace, cx| workspace.flush_serialization(window, cx))
+            })
+            .unwrap()
+            .await;
+        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), expected_breakpoints);
+
+        let mut live = store.read_with(cx, |store, _| {
+            store.all_breakpoints().remove(main_path.as_path()).unwrap()
+        });
+        assert_eq!(live.len(), 1);
+        let breakpoint = live.pop().unwrap();
+        assert_eq!(breakpoint.bp, project::debugger::breakpoint_store::Breakpoint::new_standard());
+        reopened_buffer.update(cx, |buffer, cx| {
+            assert_eq!(breakpoint.position, buffer.anchor_before(language::Point::new(0, 2)));
+            buffer.edit([(0_usize..0, "// header\n")], None, cx);
+            assert!(buffer.is_dirty());
+            assert!(buffer.has_unsaved_edits());
+        });
+        reopened_project
+            .update(cx, |project, cx| project.save_buffer(reopened_buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        reopened_buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.text(), format!("// header\n{dirty_text}"));
+            assert!(!buffer.is_dirty());
+            assert!(!buffer.has_unsaved_edits());
+        });
+        assert_eq!(
+            reopened_buffer.read_with(cx, |buffer, _| buffer
+                .text_snapshot()
+                .summary_for_anchor::<language::Point>(&breakpoint.position)),
+            language::Point::new(1, 2),
+        );
+        let flush_reopened = |cx: &mut TestAppContext| {
+            reopened
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        workspace.flush_serialization(window, cx)
+                    })
+                })
+                .unwrap()
+        };
+        flush_reopened(cx).await;
+        let mut rows = db.test_breakpoint_rows(reconnected_db_id);
+        rows.sort_unstable();
+        let mut expected = vec![
+            (main_path.clone(), 0),
+            (main_path.clone(), 1),
+            expected_breakpoints[2].clone(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(rows, expected);
+
+        store.update(cx, |store, cx| {
+            store.toggle_breakpoint(
+                reopened_buffer.clone(),
+                breakpoint.clone(),
+                project::debugger::breakpoint_store::BreakpointEditAction::Toggle,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        flush_reopened(cx).await;
+        let mut rows = db.test_breakpoint_rows(reconnected_db_id);
+        rows.sort_unstable();
+        let mut expected = vec![(main_path.clone(), 0), expected_breakpoints[2].clone()];
+        expected.sort_unstable();
+        assert_eq!(rows, expected);
+        assert!(store.read_with(cx, |store, _| {
+            store.all_breakpoints().get(main_path.as_path()).is_none_or(Vec::is_empty)
+        }));
+
+        store.update(cx, |store, cx| {
+            store.toggle_breakpoint(
+                reopened_buffer.clone(),
+                breakpoint.clone(),
+                project::debugger::breakpoint_store::BreakpointEditAction::Toggle,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| {
+                store.all_breakpoints().get(main_path.as_path()).cloned().unwrap_or_default()
+            }),
+            vec![breakpoint],
+        );
+        flush_reopened(cx).await;
+        let mut rows = db.test_breakpoint_rows(reconnected_db_id);
+        rows.sort_unstable();
+        let mut expected = vec![
+            (main_path.clone(), 0),
+            (main_path.clone(), 1),
+            expected_breakpoints[2].clone(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(rows, expected);
+
+        reopened
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).project().read(cx).breakpoint_store()
+            })
+            .unwrap()
+            .update(cx, |store, cx| store.clear_breakpoints(cx));
+        reopened
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.flush_serialization(window, cx)
+                })
+            })
+            .unwrap()
+            .await;
+        assert!(db.test_breakpoint_rows(reconnected_db_id).is_empty());
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.flush_serialization(window, cx)
+                })
+            })
+            .unwrap()
+            .await;
+        assert!(db.test_breakpoint_rows(reconnected_db_id).is_empty());
+
+        let reopened_client = window_remote_client(reopened, cx);
+        assert!(reopened_client.read_with(cx, |client, _| client.remote_connection().is_some()));
+        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+        let _superseded_server = new_reconnect_headless(session, remote_fs, server_cx);
+        drop(guard);
+        let error = reconnect_with_test_transport(
+            opts, paths, app_state, window, reconnected_workspace, cx,
+        )
+        .await
+        .err()
+        .expect("reconnect must not replace the reopened workspace's persisted state");
+        assert!(format!("{error:#}").contains("workspace was reopened in another window"));
+        assert!(reopened_client.read_with(cx, |client, _| client.remote_connection().is_some()));
+        assert!(db.test_breakpoint_rows(reconnected_db_id).is_empty());
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(multi_workspace.workspace().entity_id(), reconnected_workspace);
+                assert_active_reconnect_editor_text(
+                    multi_workspace,
+                    dirty_text,
+                    ReconnectEditorState::Disconnected,
+                    cx,
+                );
+            })
+            .unwrap();
+    }
+
+    fn new_reconnect_headless(
+        session: AnyProtoClient,
+        fs: Arc<FakeFs>,
+        server_cx: &mut TestAppContext,
+    ) -> Entity<HeadlessProject> {
+        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+        server_cx.new(|cx| {
+            HeadlessProject::new(
+                HeadlessAppState {
+                    session,
+                    fs,
+                    http_client: Arc::new(BlockedHttpClient),
+                    node_runtime: NodeRuntime::unavailable(),
+                    languages,
+                    extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
+                    startup_time: std::time::Instant::now(),
+                },
+                false,
+                cx,
+            )
+        })
+    }
+
+    async fn reconnect_with_test_transport(
+        opts: RemoteConnectionOptions,
+        paths: Vec<PathBuf>,
+        app_state: Arc<AppState>,
+        window: WindowHandle<MultiWorkspace>,
+        origin: EntityId,
+        cx: &mut TestAppContext,
+    ) -> Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn workspace::ItemHandle>>>)> {
+        let delegate = Arc::new(remote::MockDelegate);
+        let connection = remote::connect(opts, delegate.clone(), &mut cx.to_async()).await?;
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        cx.update(|cx| {
+            workspace::open_remote_project_with_new_connection(
+                window, connection, cancel_rx, delegate, app_state, paths, Some(origin), cx,
+            )
+        })
+        .await
+    }
+
+    async fn open_dirty_reconnect_editor(
+        window: WindowHandle<MultiWorkspace>,
+        path: &Path,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) {
+        let editor = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let path = workspace.project().read(cx).find_project_path(path, cx).unwrap();
+                    workspace.open_path(path, None, false, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+            })
+            .unwrap();
+    }
+
+    enum ReconnectEditorState {
+        Connected,
+        Disconnected,
+    }
+
+    fn assert_active_reconnect_editor_text(
+        multi_workspace: &MultiWorkspace,
+        text: &str,
+        state: ReconnectEditorState,
+        cx: &App,
+    ) {
+        let editor = multi_workspace
+            .workspace()
+            .read(cx)
+            .active_item(cx)
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        let editor = editor.read(cx);
+        assert_eq!(editor.text(cx), text);
+        let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+        let buffer = buffer.read(cx);
+        match state {
+            ReconnectEditorState::Connected => assert!(buffer.is_dirty()),
+            ReconnectEditorState::Disconnected => {
+                assert_eq!(buffer.capability(), language::Capability::ReadOnly);
+                assert!(buffer.has_unsaved_edits());
+            }
+        }
+    }
+
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
             let state = AppState::test(cx);
@@ -2371,7 +4454,14 @@ mod tests {
         remote_fs
             .insert_tree(
                 path!("/project"),
-                json!({ "src": { "main.rs": "fn main() {}" } }),
+                json!({
+                    "src": {
+                        "main.rs": "fn main() {}",
+                        "policy.rs": "pub fn policy() {}",
+                        "ro.rs": "pub fn read_only() {}",
+                        "nested.rs": "fn outer() {\n    if cond {\n        body();\n    }\n}\n"
+                    }
+                }),
             )
             .await;
         server_cx.update(HeadlessProject::init);
