@@ -1602,15 +1602,18 @@ impl RemoteServerProjects {
                 return;
             }
         };
+        let modal_id = cx.entity_id();
         let ssh_prompt = cx.new(|cx| {
-            RemoteConnectionPrompt::new(
+            let mut prompt = RemoteConnectionPrompt::new(
                 connection_options.connection_string(),
                 connection_options.nickname.clone(),
                 false,
                 false,
                 window,
                 cx,
-            )
+            );
+            prompt.set_host_modal(modal_id);
+            prompt
         });
 
         let connection = connect(
@@ -1678,15 +1681,18 @@ impl RemoteServerProjects {
             user: None,
         };
 
+        let modal_id = cx.entity_id();
         let prompt = cx.new(|cx| {
-            RemoteConnectionPrompt::new(
+            let mut prompt = RemoteConnectionPrompt::new(
                 connection_options.distro_name.clone(),
                 None,
                 true,
                 false,
                 window,
                 cx,
-            )
+            );
+            prompt.set_host_modal(modal_id);
+            prompt
         });
         let connection = connect(
             ConnectionIdentifier::setup(),

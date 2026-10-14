@@ -34,6 +34,7 @@ use std::{
 use tempfile::TempDir;
 use util::command::{Child, Command, Stdio};
 use util::{
+    ResultExt as _,
     paths::{PathStyle, RemotePathBuf},
     rel_path::RelPath,
     shell::ShellKind,
@@ -41,6 +42,143 @@ use util::{
 
 /// How long to wait for SSH to connect when no askpass prompt has opened.
 const SSH_CONNECTION_PROMPT_TIMEOUT: Duration = Duration::from_secs(17);
+
+pub(crate) fn parse_ssh_connect_error(output: &[u8]) -> Result<()> {
+    let error_message = String::from_utf8_lossy(output).trim().to_string();
+    let login_unavailable = error_message.contains("pam_nologin")
+        || error_message.contains("System is booting up")
+        || error_message.contains("This account is currently not available");
+    let authentication_denied = error_message.lines().any(|line| {
+        let Some((prefix, suffix)) = line.trim().rsplit_once("Permission denied (") else {
+            return false;
+        };
+        if !prefix.is_empty() && !prefix.ends_with(": ") {
+            return false;
+        }
+        let Some(methods) = suffix
+            .strip_suffix(").")
+            .or_else(|| suffix.strip_suffix(')'))
+        else {
+            return false;
+        };
+        !methods.is_empty()
+            && methods.split(',').all(|method| {
+                matches!(
+                    method,
+                    "publickey"
+                        | "password"
+                        | "keyboard-interactive"
+                        | "hostbased"
+                        | "gssapi-with-mic"
+                        | "gssapi-keyex"
+                        | "none"
+                )
+            })
+    });
+    if !login_unavailable
+        && (authentication_denied || error_message.contains("Too many authentication failures"))
+    {
+        anyhow::bail!(crate::NonRetryableReconnectError::AuthenticationFailed(
+            error_message
+        ));
+    }
+
+    anyhow::bail!("failed to connect: {error_message}");
+}
+
+fn askpass_result_error(result: askpass::AskPassResult) -> anyhow::Error {
+    match result {
+        askpass::AskPassResult::PromptUnavailable => {
+            anyhow::Error::new(crate::NonRetryableReconnectError::PromptUnavailable)
+        }
+        askpass::AskPassResult::CancelledByUser => {
+            anyhow::Error::new(crate::NonRetryableReconnectError::CanceledByUser)
+        }
+        askpass::AskPassResult::Timedout => anyhow!("connecting to host timed out"),
+    }
+}
+
+enum MasterStartupOutcome {
+    AskPassFailed(anyhow::Error),
+    WaitFinished(Result<()>),
+}
+
+async fn finish_failed_ssh_master(
+    process: &mut Child,
+    fallback_error: Option<anyhow::Error>,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<()> {
+    let mut output = Vec::new();
+    let mut stderr = process.stderr.take();
+    let timed_out = {
+        let collect = async {
+            if let Some(mut stderr) = stderr.take() {
+                stderr.read_to_end(&mut output).await?;
+            }
+            let _ = process.status().await?;
+            anyhow::Ok(())
+        }
+        .fuse();
+        let timeout = executor.timer(SSH_CONNECTION_PROMPT_TIMEOUT).fuse();
+        futures::pin_mut!(collect, timeout);
+        select_biased! {
+            result = collect => {
+                result?;
+                false
+            }
+            _ = timeout => true,
+        }
+    };
+    if timed_out {
+        process.kill().log_err();
+    }
+    if !output.is_empty() || fallback_error.is_none() {
+        parse_ssh_connect_error(&output)?;
+    }
+    Err(fallback_error.unwrap_or_else(|| anyhow!("failed to connect")))
+}
+
+pub(crate) async fn verify_ssh_master_connected(
+    process: &mut Child,
+    control_socket: Option<&Path>,
+    wait_result: Result<()>,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<()> {
+    if let Err(error) = wait_result {
+        return finish_failed_ssh_master(process, Some(error), executor).await;
+    }
+    if process.try_status()?.is_some() {
+        return finish_failed_ssh_master(process, None, executor).await;
+    }
+    let Some(socket_path) = control_socket else {
+        return Ok(());
+    };
+    let deadline = executor.timer(SSH_CONNECTION_PROMPT_TIMEOUT).fuse();
+    futures::pin_mut!(deadline);
+    loop {
+        if process.try_status()?.is_some() {
+            return finish_failed_ssh_master(process, None, executor).await;
+        }
+        if socket_path.exists() {
+            if process.try_status()?.is_some() {
+                return finish_failed_ssh_master(process, None, executor).await;
+            }
+            return Ok(());
+        }
+        select_biased! {
+            _ = &mut deadline => {
+                process.kill().log_err();
+                return finish_failed_ssh_master(
+                    process,
+                    Some(anyhow!("ssh master closed stdout without creating control socket")),
+                    executor,
+                )
+                .await;
+            }
+            _ = executor.timer(Duration::from_millis(10)).fuse() => {}
+        }
+    }
+}
 
 pub(crate) struct SshRemoteConnection {
     socket: SshSocket,
@@ -153,6 +291,14 @@ pub struct SshConnectionOptions {
 
     pub nickname: Option<String>,
     pub upload_binary_over_ssh: bool,
+
+    /// A persisted route had custom SSH arguments or forwards that are not recoverable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unresolved_custom_route: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl From<settings_content::SshConnection> for SshConnectionOptions {
@@ -167,6 +313,7 @@ impl From<settings_content::SshConnection> for SshConnectionOptions {
             upload_binary_over_ssh: val.upload_binary_over_ssh.unwrap_or_default(),
             port_forwards: val.port_forwards,
             connection_timeout: val.connection_timeout,
+            unresolved_custom_route: false,
         }
     }
 }
@@ -807,6 +954,8 @@ impl SshRemoteConnection {
         delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        connection_options.ensure_route_available()?;
+
         use askpass::AskPassResult;
 
         let temp_dir = tempfile::Builder::new()
@@ -825,7 +974,7 @@ impl SshRemoteConnection {
             let socket = SshSocket::new(connection_options, reused_path).await?;
             (socket, None)
         } else {
-            let askpass_delegate = askpass::AskPassDelegate::new_with_cancellation(cx, {
+            let askpass_delegate = askpass::AskPassDelegate::new_with_reason(cx, {
                 let delegate = delegate.clone();
                 move |prompt, tx, cancellation, cx| {
                     delegate.ask_password(prompt, tx, cancellation, cx)
@@ -849,38 +998,33 @@ impl SshRemoteConnection {
                 connection_options.ssh_destination_args(),
             )?;
 
-            let result = select_biased! {
+            let outcome = select_biased! {
                 result = askpass.run(Some(SSH_CONNECTION_PROMPT_TIMEOUT)).fuse() => {
-                    match result {
-                        AskPassResult::CancelledByUser => {
-                            master_process.as_mut().kill().ok();
-                            anyhow::bail!("SSH connection canceled")
-                        }
-                        AskPassResult::Timedout => {
-                            anyhow::bail!("connecting to host timed out")
-                        }
+                    if matches!(
+                        &result,
+                        AskPassResult::PromptUnavailable | AskPassResult::CancelledByUser
+                    ) {
+                        master_process.as_mut().kill().log_err();
                     }
+                    MasterStartupOutcome::AskPassFailed(askpass_result_error(result))
                 }
-                _ = master_process.wait_connected().fuse() => {
-                    anyhow::Ok(())
+                wait_result = master_process.wait_connected().fuse() => {
+                    MasterStartupOutcome::WaitFinished(wait_result)
                 }
             };
-
-            if let Err(e) = result {
-                return Err(e.context("Failed to connect to host"));
-            }
-
-            if master_process.as_mut().try_status()?.is_some() {
-                let mut output = Vec::new();
-                let mut stderr = master_process.as_mut().stderr.take().unwrap();
-                stderr.read_to_end(&mut output).await?;
-
-                let error_message = format!(
-                    "failed to connect: {}",
-                    String::from_utf8_lossy(&output).trim()
-                );
-                anyhow::bail!(error_message);
-            }
+            let wait_result = match outcome {
+                MasterStartupOutcome::AskPassFailed(error) => {
+                    return Err(error.context("Failed to connect to host"));
+                }
+                MasterStartupOutcome::WaitFinished(wait_result) => wait_result,
+            };
+            verify_ssh_master_connected(
+                master_process.as_mut(),
+                Some(&socket_path),
+                wait_result,
+                &cx.background_executor(),
+            )
+            .await?;
 
             let socket = SshSocket::new(connection_options, socket_path).await?;
             drop(askpass);
@@ -889,7 +1033,7 @@ impl SshRemoteConnection {
 
         #[cfg(windows)]
         let (socket, master_process_option) = {
-            let askpass_delegate = askpass::AskPassDelegate::new_with_cancellation(cx, {
+            let askpass_delegate = askpass::AskPassDelegate::new_with_reason(cx, {
                 let delegate = delegate.clone();
                 move |prompt, tx, cancellation, cx| {
                     delegate.ask_password(prompt, tx, cancellation, cx)
@@ -909,38 +1053,33 @@ impl SshRemoteConnection {
                 connection_options.ssh_destination_args(),
             )?;
 
-            let result = select_biased! {
+            let outcome = select_biased! {
                 result = askpass.run(Some(SSH_CONNECTION_PROMPT_TIMEOUT)).fuse() => {
-                    match result {
-                        AskPassResult::CancelledByUser => {
-                            master_process.as_mut().kill().ok();
-                            anyhow::bail!("SSH connection canceled")
-                        }
-                        AskPassResult::Timedout => {
-                            anyhow::bail!("connecting to host timed out")
-                        }
+                    if matches!(
+                        &result,
+                        AskPassResult::PromptUnavailable | AskPassResult::CancelledByUser
+                    ) {
+                        master_process.as_mut().kill().log_err();
                     }
+                    MasterStartupOutcome::AskPassFailed(askpass_result_error(result))
                 }
-                _ = master_process.wait_connected().fuse() => {
-                    anyhow::Ok(())
+                wait_result = master_process.wait_connected().fuse() => {
+                    MasterStartupOutcome::WaitFinished(wait_result)
                 }
             };
-
-            if let Err(e) = result {
-                return Err(e.context("Failed to connect to host"));
-            }
-
-            if master_process.as_mut().try_status()?.is_some() {
-                let mut output = Vec::new();
-                let mut stderr = master_process.as_mut().stderr.take().unwrap();
-                stderr.read_to_end(&mut output).await?;
-
-                let error_message = format!(
-                    "failed to connect: {}",
-                    String::from_utf8_lossy(&output).trim()
-                );
-                anyhow::bail!(error_message);
-            }
+            let wait_result = match outcome {
+                MasterStartupOutcome::AskPassFailed(error) => {
+                    return Err(error.context("Failed to connect to host"));
+                }
+                MasterStartupOutcome::WaitFinished(wait_result) => wait_result,
+            };
+            verify_ssh_master_connected(
+                master_process.as_mut(),
+                None,
+                wait_result,
+                &cx.background_executor(),
+            )
+            .await?;
 
             let socket = SshSocket::new(
                 connection_options,
@@ -1889,6 +2028,14 @@ fn parse_port_forward_spec(spec: &str) -> Result<SshPortForwardOption> {
 }
 
 impl SshConnectionOptions {
+    pub fn ensure_route_available(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.unresolved_custom_route,
+            "The saved SSH connection uses custom arguments or port forwards that cannot be restored. Select or add the connection in the remote project picker."
+        );
+        Ok(())
+    }
+
     pub fn parse_command_line(input: &str) -> Result<Self> {
         let mut hostname: Option<String> = None;
         let mut username: Option<String> = None;
@@ -2008,6 +2155,7 @@ impl SshConnectionOptions {
             nickname: None,
             upload_binary_over_ssh: false,
             connection_timeout: None,
+            unresolved_custom_route: false,
         })
     }
 
@@ -3397,5 +3545,126 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         Ok(command)
+    }
+
+    #[test]
+    fn test_ssh_authentication_failures_are_non_retryable() {
+        for output in [
+            b"user@host: Permission denied (publickey).\n".as_slice(),
+            b"Permission denied (password).\n",
+            b"user@host: Permission denied (keyboard-interactive,publickey).\n",
+            b"Permission denied (gssapi-keyex,gssapi-with-mic).\n",
+            b"Received disconnect from host port 22: Too many authentication failures\n",
+        ] {
+            let error =
+                parse_ssh_connect_error(output).expect_err("SSH failure should be an error");
+            assert!(
+                error
+                    .root_cause()
+                    .downcast_ref::<crate::NonRetryableReconnectError>()
+                    .is_some(),
+                "expected a non-retryable authentication error for {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ssh_non_authentication_errors_remain_retryable() {
+        for output in [
+            b"connect to host proxy port 22: Permission denied\n".as_slice(),
+            b"ProxyCommand: exec /usr/local/bin/proxy: Permission denied\n",
+            b"bash: /home/user/.zed/zed-remote-server: Permission denied\n",
+            b"ProxyCommand: exec /opt/proxy: Permission denied (os error 13)\n",
+            b"bash: /opt/tool: Permission denied (credential helper)\n",
+            b"Permission denied ()\n",
+            b"Permission denied (unknown-method)\n",
+            b"Permission denied (publickey\n",
+            b"Permission denied (publickey,password). trailing\n",
+            b"pam_nologin: System is booting up. Unprivileged users are not permitted to log in yet.\n",
+            b"pam_nologin: System is booting up. Permission denied (publickey,password).\n",
+            b"Authentication failed\n",
+        ] {
+            let error = parse_ssh_connect_error(output).expect_err("SSH failure should be an error");
+            assert!(
+                error
+                    .root_cause()
+                    .downcast_ref::<crate::NonRetryableReconnectError>()
+                    .is_none(),
+                "expected a retryable error for {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_askpass_result_maps_to_reconnect_error() {
+        let prompt_unavailable = askpass_result_error(askpass::AskPassResult::PromptUnavailable);
+        assert_eq!(
+            prompt_unavailable.downcast_ref::<crate::NonRetryableReconnectError>(),
+            Some(&crate::NonRetryableReconnectError::PromptUnavailable)
+        );
+
+        let cancelled_by_user = askpass_result_error(askpass::AskPassResult::CancelledByUser);
+        assert_eq!(
+            cancelled_by_user.downcast_ref::<crate::NonRetryableReconnectError>(),
+            Some(&crate::NonRetryableReconnectError::CanceledByUser)
+        );
+
+        let timed_out = askpass_result_error(askpass::AskPassResult::Timedout);
+        assert!(
+            timed_out
+                .downcast_ref::<crate::NonRetryableReconnectError>()
+                .is_none()
+        );
+        assert_eq!(timed_out.to_string(), "connecting to host timed out");
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_ssh_master_delayed_exit_after_stdout_close_is_non_retryable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let absent_socket = temp_dir.path().join("ssh.sock");
+        for (control_socket, wait_error) in [
+            (Some(absent_socket.as_path()), false),
+            (None, true),
+        ] {
+            let mut command = util::command::new_command("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    "exec >/dev/null; /bin/sleep 0.05; printf 'user@host: Permission denied (publickey).\\n' >&2; exit 255",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = command.spawn().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).await.unwrap();
+            drop(stdout);
+            let wait_result = if wait_error {
+                Err(anyhow!("ssh process exited before connection established"))
+            } else {
+                Ok(())
+            };
+            let error = verify_ssh_master_connected(
+                &mut child,
+                control_socket,
+                wait_result,
+                &cx.executor(),
+            )
+            .await
+            .expect_err("delayed SSH auth failure must be surfaced");
+            assert!(
+                error
+                    .root_cause()
+                    .downcast_ref::<crate::NonRetryableReconnectError>()
+                    .is_some(),
+                "expected NonRetryableReconnectError, got {error:#}"
+            );
+        }
     }
 }
