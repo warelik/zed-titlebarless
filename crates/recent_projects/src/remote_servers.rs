@@ -1583,6 +1583,29 @@ impl RemoteServerProjects {
         this
     }
 
+    fn new_embedded_prompt(
+        &self,
+        connection_string: String,
+        nickname: Option<String>,
+        is_wsl: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<RemoteConnectionPrompt> {
+        let modal_id = cx.entity_id();
+        cx.new(|cx| {
+            let mut prompt = RemoteConnectionPrompt::new(
+                connection_string,
+                nickname,
+                is_wsl,
+                false,
+                window,
+                cx,
+            );
+            prompt.set_host_modal(modal_id);
+            prompt
+        })
+    }
+
     fn create_ssh_server(
         &mut self,
         editor: Entity<Editor>,
@@ -1606,19 +1629,13 @@ impl RemoteServerProjects {
                 return;
             }
         };
-        let modal_id = cx.entity_id();
-        let ssh_prompt = cx.new(|cx| {
-            let mut prompt = RemoteConnectionPrompt::new(
-                connection_options.connection_string(),
-                connection_options.nickname.clone(),
-                false,
-                false,
-                window,
-                cx,
-            );
-            prompt.set_host_modal(modal_id);
-            prompt
-        });
+        let ssh_prompt = self.new_embedded_prompt(
+            connection_options.connection_string(),
+            connection_options.nickname.clone(),
+            false,
+            window,
+            cx,
+        );
 
         let connection = connect(
             ConnectionIdentifier::setup(),
@@ -1685,19 +1702,13 @@ impl RemoteServerProjects {
             user: None,
         };
 
-        let modal_id = cx.entity_id();
-        let prompt = cx.new(|cx| {
-            let mut prompt = RemoteConnectionPrompt::new(
-                connection_options.distro_name.clone(),
-                None,
-                true,
-                false,
-                window,
-                cx,
-            );
-            prompt.set_host_modal(modal_id);
-            prompt
-        });
+        let prompt = self.new_embedded_prompt(
+            connection_options.distro_name.clone(),
+            None,
+            true,
+            window,
+            cx,
+        );
         let connection = connect(
             ConnectionIdentifier::setup(),
             connection_options.clone().into(),
@@ -3161,6 +3172,71 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use util::path;
+
+    #[gpui::test]
+    async fn test_embedded_add_ssh_server_prompt_focuses_only_active_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let project_a = Project::test(fs.clone(), [], cx).await;
+        let project_b = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(project_a, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace_a = multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.retain_active_workspace(cx);
+            multi_workspace.workspace().clone()
+        });
+        let modal = workspace_a.update_in(cx, |workspace, window, cx| {
+            let weak = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs, window, weak, cx)
+            });
+            workspace.active_modal::<RemoteServerProjects>(cx).unwrap()
+        });
+        cx.run_until_parked();
+
+        let (reply, _reply_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let (prompt, prompt_focus) = modal.update_in(cx, |modal, window, cx| {
+            let mut add_server = CreateRemoteServer::new(window, cx);
+            let address_focus = add_server.address_editor.read(cx).focus_handle(cx);
+            assert_eq!(window.focused(cx), Some(address_focus.clone()));
+            add_server.address_editor.update(cx, |editor, _| editor.set_read_only(true));
+            let prompt =
+                modal.new_embedded_prompt("host.example.com".into(), None, false, window, cx);
+            add_server.ssh_prompt = Some(prompt.clone());
+            modal.mode = Mode::CreateRemoteServer(add_server);
+            prompt.update(cx, |prompt, cx| {
+                prompt.set_prompt("Password:".into(), reply, cancel_rx, window, cx);
+            });
+            let prompt_focus = window.focused(cx).expect("prompt must be focused");
+            assert_ne!(prompt_focus, address_focus);
+            cx.notify();
+            (prompt, prompt_focus)
+        });
+
+        let workspace_b = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.test_add_workspace(project_b, window, cx)
+        });
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |multi_workspace, _| {
+            assert_eq!(multi_workspace.workspace(), &workspace_b);
+            assert!(multi_workspace.workspaces().any(|workspace| workspace == &workspace_a));
+        });
+        let selected_focus = cx.update(|window, cx| window.focused(cx));
+        assert!(selected_focus.is_some());
+        assert_ne!(selected_focus, Some(prompt_focus));
+
+        let (reply, _reply_rx) = oneshot::channel();
+        let (_cancel_again_tx, cancel_again_rx) = oneshot::channel();
+        prompt.update_in(cx, |prompt, window, cx| {
+            prompt.set_prompt("Password again:".into(), reply, cancel_again_rx, window, cx);
+            assert_eq!(window.focused(cx), selected_focus);
+        });
+    }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
