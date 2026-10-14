@@ -508,7 +508,7 @@ pub struct ThreadMetadataStore {
     reload_task: Option<Shared<Task<()>>>,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     pending_thread_ops_tx: async_channel::Sender<DbOperation>,
-    in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
+    in_flight_archives: HashMap<ThreadId, (Shared<Task<()>>, async_channel::Sender<()>)>,
     _db_operations_task: Task<()>,
 }
 
@@ -865,8 +865,9 @@ impl ThreadMetadataStore {
     ) {
         self.update_archived(thread_id, true, cx);
 
-        if let Some(job) = archive_job {
-            self.in_flight_archives.insert(thread_id, job);
+        if let Some((task, cancel)) = archive_job {
+            self.in_flight_archives
+                .insert(thread_id, (task.shared(), cancel));
         }
 
         cx.emit(ThreadMetadataStoreEvent::ThreadArchived(thread_id));
@@ -880,6 +881,12 @@ impl ThreadMetadataStore {
 
     pub fn cleanup_completed_archive(&mut self, thread_id: ThreadId) {
         self.in_flight_archives.remove(&thread_id);
+    }
+
+    pub fn cancel_pending_archive(&self, thread_id: ThreadId) -> Option<Shared<Task<()>>> {
+        let (task, cancel) = self.in_flight_archives.get(&thread_id)?;
+        cancel.close();
+        Some(task.clone())
     }
 
     /// Returns `true` if any unarchived thread other than `thread_id`
@@ -1113,6 +1120,22 @@ impl ThreadMetadataStore {
         let db = self.db.clone();
         cx.background_spawn(async move {
             db.is_archived_worktree_referenced(archived_worktree_id)
+                .await
+        })
+    }
+
+    /// Releases this thread's link only when another thread still owns the
+    /// archived worktree. A false result leaves the sole link in place so
+    /// ref cleanup can safely be retried after a transient failure.
+    pub fn release_archived_worktree_link_if_shared(
+        &self,
+        thread_id: ThreadId,
+        archived_worktree_id: i64,
+        cx: &App,
+    ) -> Task<anyhow::Result<bool>> {
+        let db = self.db.clone();
+        cx.background_spawn(async move {
+            db.release_archived_worktree_link_if_shared(thread_id, archived_worktree_id)
                 .await
         })
     }
@@ -1675,6 +1698,27 @@ impl ThreadMetadataDb {
             "SELECT COUNT(*) FROM thread_archived_worktrees WHERE archived_worktree_id = ?1",
         )?(archived_worktree_id)
         .map(|count| count.unwrap_or(0) > 0)
+    }
+
+    pub async fn release_archived_worktree_link_if_shared(
+        &self,
+        thread_id: ThreadId,
+        archived_worktree_id: i64,
+    ) -> anyhow::Result<bool> {
+        self.write(move |conn| {
+            let mut stmt = Statement::prepare(
+                conn,
+                "DELETE FROM thread_archived_worktrees \
+                 WHERE thread_id = ?1 AND archived_worktree_id = ?2 \
+                   AND EXISTS (SELECT 1 FROM thread_archived_worktrees \
+                               WHERE archived_worktree_id = ?2 AND thread_id != ?1) \
+                 RETURNING archived_worktree_id",
+            )?;
+            let i = stmt.bind(&thread_id, 1)?;
+            stmt.bind(&archived_worktree_id, i)?;
+            Ok(stmt.maybe_row::<i64>()?.is_some())
+        })
+        .await
     }
 
     pub fn get_all_archived_branch_names(
