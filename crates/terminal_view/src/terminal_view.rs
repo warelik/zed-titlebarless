@@ -89,6 +89,13 @@ pub struct SendText(String);
 #[action(namespace = terminal)]
 pub struct SendKeystroke(String);
 
+impl SendKeystroke {
+    pub fn keystroke(&self) -> &str {
+        &self.0
+    }
+}
+
+
 actions!(
     terminal,
     [
@@ -1327,6 +1334,7 @@ fn subscribe_for_terminal_events(
                     ),
                 },
                 Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
+                Event::ProcessExited => {}
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                 Event::SelectionsChanged => {
                     window.invalidate_character_coordinates();
@@ -2022,7 +2030,7 @@ impl SerializableItem for TerminalView {
 
     fn serialize(
         &mut self,
-        _workspace: &mut Workspace,
+        workspace: &mut Workspace,
         item_id: workspace::ItemId,
         _closing: bool,
         cx: &mut Context<Self>,
@@ -2036,7 +2044,7 @@ impl SerializableItem for TerminalView {
             return None;
         }
 
-        let workspace_id = self.workspace_id?;
+        let workspace_id = workspace.database_id()?;
         let cwd = terminal.working_directory();
         let custom_title = self.custom_title.clone();
         self.needs_serialize = false;
@@ -3552,6 +3560,9 @@ mod tests {
             .next_id()
             .await
             .unwrap();
+        workspace.update(cx, |workspace, _| {
+            workspace.database_id_handle().set(Some(workspace_id));
+        });
         let terminal = project
             .update(cx, |project, cx| project.create_terminal_shell(None, cx))
             .await
