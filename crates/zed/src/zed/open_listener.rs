@@ -949,11 +949,18 @@ async fn open_workspaces(
             }
             SerializedWorkspaceLocation::Remote(mut connection) => {
                 let app_state = app_state.clone();
-                if let RemoteConnectionOptions::Ssh(options) = &mut connection {
-                    cx.update(|cx| {
-                        RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(options)
-                    });
+                if let RemoteConnectionOptions::Ssh(options) = &mut connection
+                    && let Err(error) = cx.update(|cx| {
+                        RemoteSettings::get_global(cx).fill_persisted_workspace_ssh_options(options)
+                    })
+                {
+                    responses
+                        .send(CliResponse::Stderr {
+                            message: error.to_string(),
+                        })
+                        .log_err();
+                    errored = true;
+                    continue;
                 }
                 cx.spawn(async move |cx| {
                     open_remote_project(
@@ -1222,6 +1229,7 @@ mod tests {
                 host: host.into(),
                 username: username.map(str::to_string),
                 port,
+                args: Some(Vec::new()),
                 ..Default::default()
             })
         );
@@ -1452,6 +1460,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_parse_ssh_url_uses_first_matching_profile(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+        let first = settings::SshConnection {
+            host: "host".into(),
+            username: Some("me".into()),
+            port: Some(2222),
+            nickname: Some("work".into()),
+            args: vec![
+                "-J".into(),
+                "jump-host".into(),
+                "-i".into(),
+                "work-key".into(),
+            ],
+            ..Default::default()
+        };
+        let request = cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.remote.ssh_connections = Some(vec![
+                        settings::SshConnection {
+                            port: Some(22),
+                            ..first.clone()
+                        },
+                        first.clone(),
+                        settings::SshConnection {
+                            nickname: Some("personal".into()),
+                            args: vec!["-i".into(), "personal-key".into()],
+                            ..first.clone()
+                        },
+                    ]);
+                });
+            });
+            OpenRequest::parse(
+                RawOpenRequest {
+                    urls: vec!["ssh://me@host:2222/project".into()],
+                    ..Default::default()
+                },
+                cx,
+            )
+            .unwrap()
+        });
+
+        assert_eq!(
+            request.remote_connection,
+            Some(RemoteConnectionOptions::Ssh(first.into()))
+        );
+    }
+
+    #[gpui::test]
     fn test_reject_ssh_urls(cx: &mut TestAppContext) {
         let _app_state = init_test(cx);
 
@@ -1496,6 +1553,7 @@ mod tests {
             RemoteConnectionOptions::Ssh(SshConnectionOptions {
                 host: "host".into(),
                 username: Some("me".into()),
+                args: Some(Vec::new()),
                 ..Default::default()
             })
         );
