@@ -149,9 +149,44 @@ pub fn restore_project_group_connection_options(
         ssh.ensure_route_available()?;
         // A saved empty argument list identifies a direct route; omitted arguments do not.
         if ssh.args.is_none() && ssh.port_forwards.is_none() {
-            RemoteSettings::try_get(cx)
-                .context("SSH connection settings are unavailable")?
-                .restore_project_group_ssh_options(ssh)?;
+            let settings =
+                RemoteSettings::try_get(cx).context("SSH connection settings are unavailable")?;
+            if let Err(error) = settings.restore_project_group_ssh_options(ssh) {
+                if ssh.nickname.is_some() || settings.first_matching_ssh_profile(ssh).is_some() {
+                    return Err(error);
+                }
+
+                // An endpoint-only record can recover its direct route after
+                // the user opens that endpoint through the remote picker.
+                let mut active = remote::active_connections(cx).filter_map(|(_, connection)| {
+                    match connection.connection_options() {
+                        RemoteConnectionOptions::Ssh(active)
+                            if active.host == ssh.host
+                                && active.username == ssh.username
+                                && active.port == ssh.port =>
+                        {
+                            Some(active)
+                        }
+                        _ => None,
+                    }
+                });
+                let Some(mut candidate) = active.next() else {
+                    return Err(error);
+                };
+                if active.next().is_some()
+                    || candidate.unresolved_custom_route
+                    || !candidate.args.as_deref().unwrap_or_default().is_empty()
+                    || !candidate
+                        .port_forwards
+                        .as_deref()
+                        .unwrap_or_default()
+                        .is_empty()
+                {
+                    return Err(error);
+                }
+                candidate.args.get_or_insert_with(Vec::new);
+                *ssh = candidate;
+            }
         }
     }
     Ok(options)
@@ -834,6 +869,79 @@ mod tests {
         let saved_args = explicit.args.clone();
         settings.fill_connection_options_from_settings(&mut explicit);
         assert_eq!(explicit.args, saved_args);
+    }
+
+    #[gpui::test]
+    async fn test_restore_legacy_direct_ssh_route_uses_unique_live_connection(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let legacy = SshConnectionOptions {
+            host: "legacy-direct.example.com".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            let current = RemoteSettings::get_global(cx);
+            RemoteSettings::override_global(
+                RemoteSettings {
+                    ssh_connections: ExtendingVec::default(),
+                    wsl_connections: current.wsl_connections.clone(),
+                    read_ssh_config: current.read_ssh_config,
+                },
+                cx,
+            );
+        });
+
+        let saved = RemoteConnectionOptions::Ssh(legacy.clone());
+        cx.update(|cx| {
+            assert!(restore_project_group_connection_options(saved.clone(), cx).is_err());
+        });
+        let direct = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            args: Some(Vec::new()),
+            connection_timeout: Some(29),
+            ..legacy.clone()
+        });
+        let custom = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            args: Some(vec!["-J".into(), "proxy".into()]),
+            ..legacy.clone()
+        });
+        let unresolved = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            unresolved_custom_route: true,
+            ..legacy.clone()
+        });
+        let missing_profile = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            nickname: Some("missing".into()),
+            ..legacy
+        });
+
+        let mut live = Vec::new();
+        for (reported, expected) in [(direct.clone(), Some(direct.clone())), (custom, None)] {
+            let (options, _server, guard) = RemoteClient::fake_server(cx, server_cx);
+            cx.update(|cx| {
+                remote::MockConnection::report_connection_options(&options, reported, cx)
+            });
+            drop(guard);
+            live.push(
+                remote::connect(options, Arc::new(remote::MockDelegate), &mut cx.to_async())
+                    .await
+                    .unwrap(),
+            );
+            cx.update(|cx| {
+                assert_eq!(
+                    restore_project_group_connection_options(saved.clone(), cx).ok(),
+                    expected,
+                );
+                assert_eq!(
+                    restore_project_group_connection_options(direct.clone(), cx).unwrap(),
+                    direct,
+                );
+                assert!(restore_project_group_connection_options(unresolved.clone(), cx).is_err());
+                assert!(
+                    restore_project_group_connection_options(missing_profile.clone(), cx).is_err()
+                );
+            });
+        }
     }
 
     #[test]

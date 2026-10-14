@@ -413,18 +413,30 @@ pub async fn connect(
     .map_err(|e| e.cloned())
 }
 
-/// Returns `true` if the global [`ConnectionPool`] already has a live
-/// connection for the given options. Callers can use this to decide
-/// whether to show interactive UI (e.g., a password modal) before
-/// connecting.
-pub fn has_active_connection(opts: &RemoteConnectionOptions, cx: &App) -> bool {
-    cx.try_global::<ConnectionPool>().is_some_and(|pool| {
-        matches!(
-            pool.connections.get(opts),
-            Some(ConnectionPoolEntry::Connected(remote))
-                if remote.upgrade().is_some_and(|r| !r.has_been_killed())
-        )
-    })
+/// Gets the live pooled connection for the exact options, if one exists.
+pub fn active_connection(opts: &RemoteConnectionOptions, cx: &App) -> Option<Arc<dyn RemoteConnection>> {
+    cx.try_global::<ConnectionPool>()?
+        .connections
+        .get(opts)?
+        .active_connection()
+}
+
+/// Finds a live pooled connection whose options match the caller's route.
+pub fn active_connection_matching(
+    matches: impl Fn(&RemoteConnectionOptions) -> bool,
+    cx: &App,
+) -> Option<Arc<dyn RemoteConnection>> {
+    active_connections(cx).find_map(|(opts, connection)| matches(opts).then_some(connection))
+}
+
+/// Lists live pooled connections and the options used to open them.
+pub fn active_connections(
+    cx: &App,
+) -> impl Iterator<Item = (&RemoteConnectionOptions, Arc<dyn RemoteConnection>)> {
+    cx.try_global::<ConnectionPool>()
+        .into_iter()
+        .flat_map(|pool| &pool.connections)
+        .filter_map(|(opts, entry)| Some((opts, entry.active_connection()?)))
 }
 
 impl RemoteClient {
@@ -1145,6 +1157,16 @@ impl RemoteClient {
             .unwrap_or(ConnectionState::Disconnected)
     }
 
+    pub fn has_live_transport(&self) -> bool {
+        matches!(
+            self.state.as_ref(),
+            Some(
+                State::Connected { remote_connection, .. }
+                    | State::HeartbeatMissed { remote_connection, .. }
+            ) if !remote_connection.has_been_killed()
+        )
+    }
+
     pub fn is_disconnected(&self) -> bool {
         self.connection_state() == ConnectionState::Disconnected
     }
@@ -1347,6 +1369,15 @@ impl RemoteClient {
 enum ConnectionPoolEntry {
     Connecting(WeakShared<Task<Result<Arc<dyn RemoteConnection>, Arc<anyhow::Error>>>>),
     Connected(Weak<dyn RemoteConnection>),
+}
+
+impl ConnectionPoolEntry {
+    fn active_connection(&self) -> Option<Arc<dyn RemoteConnection>> {
+        match self {
+            Self::Connected(remote) => remote.upgrade().filter(|remote| !remote.has_been_killed()),
+            Self::Connecting(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1553,15 +1584,30 @@ impl RemoteConnectionOptions {
 mod downstream_tests {
     use super::*;
     use gpui::TestAppContext;
+    use std::sync::atomic::AtomicBool;
 
-    struct TestDummyConnection(pub Option<RemoteConnectionOptions>);
+    struct TestDummyConnection {
+        options: RemoteConnectionOptions,
+        killed: AtomicBool,
+    }
+
+    impl TestDummyConnection {
+        fn new(options: RemoteConnectionOptions) -> Self {
+            Self {
+                options,
+                killed: AtomicBool::new(false),
+            }
+        }
+    }
+
     #[async_trait::async_trait(?Send)]
     impl RemoteConnection for TestDummyConnection {
         async fn kill(&self) -> Result<()> {
+            self.killed.store(true, SeqCst);
             Ok(())
         }
         fn has_been_killed(&self) -> bool {
-            false
+            self.killed.load(SeqCst)
         }
         fn build_command(
             &self,
@@ -1630,9 +1676,7 @@ mod downstream_tests {
             false
         }
         fn connection_options(&self) -> RemoteConnectionOptions {
-            self.0
-                .clone()
-                .unwrap_or_else(|| RemoteConnectionOptions::Ssh(SshConnectionOptions::default()))
+            self.options.clone()
         }
     }
 
@@ -1657,8 +1701,7 @@ mod downstream_tests {
             id: 999_999,
         });
 
-        let mock_conn: Arc<dyn RemoteConnection> =
-            Arc::new(TestDummyConnection(Some(opts.clone())));
+        let mock_conn: Arc<dyn RemoteConnection> = Arc::new(TestDummyConnection::new(opts.clone()));
         let mock_delegate: Arc<dyn RemoteClientDelegate> =
             Arc::new(crate::transport::mock::MockDelegate);
 
@@ -1779,7 +1822,7 @@ mod downstream_tests {
                 id: connection_id,
             });
         let remote_connection: Arc<dyn RemoteConnection> =
-            Arc::new(TestDummyConnection(Some(options.clone())));
+            Arc::new(TestDummyConnection::new(options.clone()));
         let connect_error = error.context("Failed to connect to host");
         let connect_task: Shared<Task<Result<Arc<dyn RemoteConnection>, Arc<anyhow::Error>>>> =
             Task::ready(Err(Arc::new(connect_error))).shared();
@@ -1911,7 +1954,7 @@ mod downstream_tests {
                 id: 888_101,
             });
         let remote_connection: Arc<dyn RemoteConnection> =
-            Arc::new(TestDummyConnection(Some(options.clone())));
+            Arc::new(TestDummyConnection::new(options.clone()));
         let delegate: Arc<dyn RemoteClientDelegate> =
             Arc::new(crate::transport::mock::MockDelegate);
         let remote_client = cx.new(|_| RemoteClient {
@@ -1926,7 +1969,7 @@ mod downstream_tests {
             os_version: None,
             state: Some(State::HeartbeatMissed {
                 missed_heartbeats: MAX_MISSED_HEARTBEATS,
-                remote_connection,
+                remote_connection: remote_connection.clone(),
                 delegate,
                 multiplex_task: Task::ready(Ok(())),
                 heartbeat_task: Task::ready(Ok(())),
@@ -1934,9 +1977,18 @@ mod downstream_tests {
             reconnect_task: None,
         });
 
-        assert!(
-            !remote_client.read_with(cx, |remote_client, _| { remote_client.is_disconnected() })
-        );
+        remote_client.read_with(cx, |remote_client, _| {
+            assert!(!remote_client.is_disconnected());
+            assert!(remote_client.has_live_transport());
+        });
+        remote_connection.kill().await.unwrap();
+        remote_client.read_with(cx, |remote_client, _| {
+            assert_eq!(
+                remote_client.connection_state(),
+                ConnectionState::HeartbeatMissed
+            );
+            assert!(!remote_client.has_live_transport());
+        });
         remote_client.update(cx, |remote_client, cx| {
             remote_client.set_state(State::Reconnecting, cx);
         });
