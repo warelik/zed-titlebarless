@@ -1238,6 +1238,9 @@ impl TerminalThreadMetadataStore {
             cx.spawn(async move |this, cx| {
                 let rows = cx
                     .background_spawn(async move {
+                        db.migrate_legacy_shpool_reservations()
+                            .await
+                            .context("Failed to migrate legacy shpool reservations")?;
                         let metadata = db
                             .list()
                             .context("Failed to fetch terminal thread metadata")?;
@@ -1577,6 +1580,59 @@ impl TerminalThreadMetadataDb {
         .await
     }
 
+    fn decode_shpool_reservation_route(
+        remote_connection: Option<&str>,
+    ) -> anyhow::Result<(project::terminals::ShpoolRouteFingerprint, bool)> {
+        if let Ok(fingerprint) =
+            project::terminals::ShpoolRouteFingerprint::decode_db(remote_connection)
+        {
+            return Ok((fingerprint, false));
+        }
+        let raw = remote_connection.context("missing shpool reservation route")?;
+        let legacy: RemoteConnectionOptions = serde_json::from_str(raw)?;
+        Ok((
+            project::terminals::ShpoolRouteFingerprint::from_options(Some(&legacy)),
+            true,
+        ))
+    }
+
+    async fn migrate_legacy_shpool_reservations(&self) -> anyhow::Result<()> {
+        self.write(|conn| {
+            conn.with_savepoint("migrate_shpool_reservations", || {
+                let rows: Vec<(String, String, String, String)> = Statement::prepare(
+                    conn,
+                    "SELECT terminal_id, physical_id, context, remote_connection \
+                     FROM sidebar_terminal_shpool_reservations \
+                     WHERE remote_connection IS NOT NULL",
+                )?
+                .map(|row| row.column())?;
+                let mut update = conn.exec_bound(
+                    "UPDATE sidebar_terminal_shpool_reservations SET remote_connection = ? \
+                     WHERE terminal_id = ? AND physical_id = ? AND remote_connection = ?",
+                )?;
+                for (terminal_id, physical_id, context, raw) in rows {
+                    let Ok((fingerprint, true)) = Self::decode_shpool_reservation_route(Some(&raw))
+                    else {
+                        continue;
+                    };
+                    let valid_context = serde_json::from_str::<project::terminals::ShpoolSessionContext>(&context)
+                        .ok()
+                        .and_then(|context| context.validate().ok())
+                        .is_some();
+                    if TerminalId::from_key_string(&terminal_id).is_err()
+                        || TerminalId::from_key_string(&physical_id).is_err()
+                        || !valid_context
+                    {
+                        continue;
+                    }
+                    update((fingerprint.encode_db(), terminal_id, physical_id, raw))?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
     fn list_shpool_reservations(
         &self,
     ) -> anyhow::Result<LoadedTerminalRows<(TerminalId, ShpoolSessionReservation)>> {
@@ -1602,8 +1658,7 @@ impl TerminalThreadMetadataDb {
             row.column::<(String, String, String, Option<String>, bool, bool)>()?;
         let context: project::terminals::ShpoolSessionContext = serde_json::from_str(&context)?;
         context.validate()?;
-        let route_fingerprint =
-            project::terminals::ShpoolRouteFingerprint::decode_db(remote_connection.as_deref())?;
+        let route_fingerprint = Self::decode_shpool_reservation_route(remote_connection.as_deref())?.0;
         Ok((
             TerminalId::from_key_string(&logical_id)?,
             ShpoolSessionReservation {
@@ -3543,5 +3598,113 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(db.list_shpool_reservations().unwrap().failed_rows, 1);
+    }
+
+    #[gpui::test]
+    async fn test_legacy_shpool_reservation_routes_migrate_before_reload(cx: &mut TestAppContext) {
+        use project::terminals::ShpoolRouteFingerprint;
+
+        init_test(cx);
+        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let context = serde_json::to_string(&project::terminals::ShpoolSessionContext::for_test())
+            .unwrap();
+        let ssh = remote::SshConnectionOptions {
+            host: "legacy.example.com".into(),
+            username: Some("alice".into()),
+            port: Some(2222),
+            password: Some("legacy-secret".into()),
+            args: Some(vec!["-o".into(), "ProxyCommand=legacy-helper".into()]),
+            ..Default::default()
+        };
+        let routes = [
+            Some(RemoteConnectionOptions::Ssh(ssh.clone())),
+            Some(RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                unresolved_custom_route: true,
+                ..ssh
+            })),
+            Some(RemoteConnectionOptions::Wsl(remote::WslConnectionOptions {
+                distro_name: "Debian".into(),
+                user: Some("alice".into()),
+            })),
+            None,
+        ];
+        let mut reservations = Vec::new();
+        for route in routes {
+            let mut row = metadata("Legacy reservation", WorktreePaths::default());
+            row.remote_connection = route.clone();
+            let logical_id = row.terminal_id;
+            let physical_id = TerminalId::new();
+            db.save(row).await.unwrap();
+            let legacy_json = route.as_ref().map(|options| serde_json::to_string(options).unwrap());
+            let context = context.clone();
+            db.write(move |conn| {
+                conn.exec_bound(
+                    "INSERT INTO sidebar_terminal_shpool_reservations \
+                     (terminal_id, physical_id, context, remote_connection, ready, active) \
+                     VALUES (?, ?, ?, ?, 0, 1)",
+                )?((logical_id.to_key_string(), physical_id.to_key_string(), context, legacy_json))
+            })
+            .await
+            .unwrap();
+            reservations.push((logical_id, physical_id, route));
+        }
+
+        let reloaded = cx.update(|cx| cx.new(|cx| TerminalThreadMetadataStore::new(db.clone(), cx)));
+        reloaded.read_with(cx, |store, _| store.reload_task()).await;
+        assert!(reloaded.read_with(cx, |store, _| store.load_error().is_none()));
+        let mut read_raw = db
+            .select_row_bound::<String, Option<String>>(
+                "SELECT remote_connection FROM sidebar_terminal_shpool_reservations \
+                 WHERE physical_id = ?",
+            )
+            .unwrap();
+        for (logical_id, physical_id, route) in &reservations {
+            let expected = ShpoolRouteFingerprint::from_options(route.as_ref());
+            let raw = read_raw(physical_id.to_key_string()).unwrap().unwrap();
+            assert_eq!(raw, expected.encode_db());
+            reloaded.read_with(cx, |store, _| {
+                store.ensure_terminal_metadata_available(*logical_id).unwrap();
+                let reservation = store.reservation_for(*logical_id).unwrap();
+                assert_eq!(reservation.route_fingerprint, expected);
+                assert_eq!(reservation.route_fingerprint.matches(route.as_ref()),
+                    expected != ShpoolRouteFingerprint::UnresolvedSsh);
+            });
+        }
+
+        let logical_id = reservations[0].0;
+        let physical_id = reservations[0].1;
+        reloaded
+            .update(cx, |store, cx| store.acknowledge_shpool_session(logical_id, physical_id, cx))
+            .await
+            .unwrap();
+        reloaded.update(cx, |store, _| assert!(store.begin_intentional_close(logical_id)));
+        reloaded
+            .update(cx, |store, cx| store.forget_shpool_session(logical_id, physical_id, cx))
+            .await
+            .unwrap();
+        assert_eq!(read_raw(physical_id.to_key_string()).unwrap(), None);
+
+        let (damaged_id, damaged_physical_id, route) = &reservations[1];
+        let legacy_json = serde_json::to_string(route.as_ref().unwrap()).unwrap();
+        let raw = legacy_json.clone();
+        let physical_key = damaged_physical_id.to_key_string();
+        db.write(move |conn| {
+            conn.exec_bound(
+                "UPDATE sidebar_terminal_shpool_reservations \
+                 SET context = 'damaged', remote_connection = ? WHERE physical_id = ?",
+            )?((raw, physical_key))
+        })
+        .await
+        .unwrap();
+        reloaded.update(cx, |store, cx| store.reload(cx));
+        reloaded.read_with(cx, |store, _| store.reload_task()).await;
+        assert_eq!(read_raw(damaged_physical_id.to_key_string()).unwrap(), Some(Some(legacy_json)));
+        reloaded.read_with(cx, |store, _| {
+            assert!(store.load_error().is_some());
+            assert!(store.ensure_terminal_metadata_available(*damaged_id).is_err());
+            assert!(store.ensure_terminal_metadata_available(reservations[2].0).is_ok());
+        });
     }
 }
