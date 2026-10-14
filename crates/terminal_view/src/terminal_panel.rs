@@ -358,6 +358,9 @@ impl TerminalPanel {
 
         // Since panels/docks are loaded outside from the workspace, we cleanup here, instead of through the workspace.
         let cleanup = workspace.update_in(cx, |workspace, window, cx| {
+            if workspace.serialization_revoked() {
+                return None;
+            }
             let alive_item_ids = terminal_panel.upgrade().map(|terminal_panel| {
                 terminal_panel
                     .read(cx)
