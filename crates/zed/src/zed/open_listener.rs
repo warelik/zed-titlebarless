@@ -1222,6 +1222,7 @@ mod tests {
                 host: host.into(),
                 username: username.map(str::to_string),
                 port,
+                args: Some(Vec::new()),
                 ..Default::default()
             })
         );
@@ -1496,6 +1497,7 @@ mod tests {
             RemoteConnectionOptions::Ssh(SshConnectionOptions {
                 host: "host".into(),
                 username: Some("me".into()),
+                args: Some(Vec::new()),
                 ..Default::default()
             })
         );

@@ -2099,7 +2099,7 @@ impl RecentProjectsDelegate {
                     };
                     if let RemoteConnectionOptions::Ssh(connection) = &mut connection {
                         RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(connection);
+                            .resolve_connection_options_for_open(connection);
                     };
                     let paths = candidate_workspace_paths.paths().to_vec();
                     cx.spawn_in(window, async move |_, cx| {
