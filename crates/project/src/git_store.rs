@@ -711,6 +711,33 @@ pub struct Repository {
     auto_fetch: AutoFetchState,
 }
 
+#[derive(Debug)]
+pub struct WorktreeRemovalVetoed;
+
+impl std::fmt::Display for WorktreeRemovalVetoed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("worktree removal was vetoed")
+    }
+}
+
+impl std::error::Error for WorktreeRemovalVetoed {}
+
+#[derive(Debug)]
+pub struct WorktreeRemovalUncertain;
+
+impl std::fmt::Display for WorktreeRemovalUncertain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("worktree removal may have changed files")
+    }
+}
+
+impl std::error::Error for WorktreeRemovalUncertain {}
+
+struct WorktreeRemovalCheck {
+    created_at: SystemTime,
+    can_remove: Box<dyn FnOnce(&App) -> bool>,
+}
+
 struct AutoFetchState {
     enabled: bool,
     interval_secs: u64,
@@ -9643,6 +9670,31 @@ impl Repository {
     }
 
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
+        self.remove_worktree_with_check(path, force, None)
+    }
+
+    pub fn remove_worktree_guarded(
+        &mut self,
+        path: PathBuf,
+        created_at: SystemTime,
+        can_remove: impl FnOnce(&App) -> bool + 'static,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.remove_worktree_with_check(
+            path,
+            true,
+            Some(WorktreeRemovalCheck {
+                created_at,
+                can_remove: Box::new(can_remove),
+            }),
+        )
+    }
+
+    fn remove_worktree_with_check(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        check: Option<WorktreeRemovalCheck>,
+    ) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();
         self.send_job(
@@ -9651,6 +9703,15 @@ impl Repository {
             move |repo, cx| async move {
                 match repo {
                     RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
+                        let guarded = check.is_some();
+                        if let Some(check) = check {
+                            let created_at = backend.worktree_created_at(path.clone()).await?;
+                            if created_at.is_some_and(|created_at| created_at != check.created_at)
+                                || !cx.update(|cx| (check.can_remove)(cx))
+                            {
+                                return Err(WorktreeRemovalVetoed.into());
+                            }
+                        }
                         // When forcing, delete the worktree directory ourselves before
                         // invoking git. `git worktree remove` can remove the admin
                         // metadata in `.git/worktrees/<name>` but fail to delete the
@@ -9670,21 +9731,28 @@ impl Repository {
                         // Non-force removals are left untouched before git runs:
                         // `git worktree remove` must see the dirty working tree to
                         // refuse the operation.
-                        if force {
-                            fs.remove_dir(
-                                &path,
-                                RemoveOptions {
-                                    recursive: true,
-                                    ignore_if_not_exists: true,
-                                },
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("failed to delete worktree directory '{}'", path.display())
-                            })?;
+                        let removal = async {
+                            if force {
+                                fs.remove_dir(
+                                    &path,
+                                    RemoveOptions {
+                                        recursive: true,
+                                        ignore_if_not_exists: true,
+                                    },
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!("failed to delete worktree directory '{}'", path.display())
+                                })?;
+                            }
+                            backend.remove_worktree(path.clone(), force).await
                         }
-
-                        backend.remove_worktree(path.clone(), force).await?;
+                        .await;
+                        if guarded {
+                            removal.context(WorktreeRemovalUncertain)?;
+                        } else {
+                            removal?;
+                        }
 
                         let managed_worktree_base = cx.update(|cx| {
                             let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
@@ -9708,6 +9776,9 @@ impl Repository {
                         Ok(())
                     }
                     RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                        if check.is_some() {
+                            return Err(WorktreeRemovalVetoed.into());
+                        }
                         client
                             .request(proto::GitRemoveWorktree {
                                 project_id: project_id.0,
