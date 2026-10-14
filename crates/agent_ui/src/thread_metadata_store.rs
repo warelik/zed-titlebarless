@@ -508,7 +508,7 @@ pub struct ThreadMetadataStore {
     reload_task: Option<Shared<Task<()>>>,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     pending_thread_ops_tx: async_channel::Sender<DbOperation>,
-    in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
+    in_flight_archives: HashMap<ThreadId, (Shared<Task<()>>, async_channel::Sender<()>)>,
     _db_operations_task: Task<()>,
 }
 
@@ -865,8 +865,9 @@ impl ThreadMetadataStore {
     ) {
         self.update_archived(thread_id, true, cx);
 
-        if let Some(job) = archive_job {
-            self.in_flight_archives.insert(thread_id, job);
+        if let Some((task, cancel)) = archive_job {
+            self.in_flight_archives
+                .insert(thread_id, (task.shared(), cancel));
         }
 
         cx.emit(ThreadMetadataStoreEvent::ThreadArchived(thread_id));
@@ -880,6 +881,12 @@ impl ThreadMetadataStore {
 
     pub fn cleanup_completed_archive(&mut self, thread_id: ThreadId) {
         self.in_flight_archives.remove(&thread_id);
+    }
+
+    pub fn cancel_pending_archive(&self, thread_id: ThreadId) -> Option<Shared<Task<()>>> {
+        let (task, cancel) = self.in_flight_archives.get(&thread_id)?;
+        cancel.close();
+        Some(task.clone())
     }
 
     /// Returns `true` if any unarchived thread other than `thread_id`
