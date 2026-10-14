@@ -1,4 +1,5 @@
 mod thread_switcher;
+mod thread_tabs;
 
 use acp_thread::ThreadStatus;
 use action_log::DiffStats;
@@ -29,10 +30,10 @@ use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::{
-    Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
-    FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
-    TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
-    linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, AnyView, App, ClickEvent, Context, Decorations, DismissEvent, Entity,
+    EntityId, FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render,
+    SharedString, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle,
+    linear_color_stop, linear_gradient, list, prelude::*, px,
 };
 use itertools::Itertools;
 use language_model::LanguageModelRegistry;
@@ -85,6 +86,7 @@ use crate::thread_switcher::{
     ThreadSwitcher, ThreadSwitcherEntry, ThreadSwitcherEvent, ThreadSwitcherSelection,
     ThreadSwitcherTerminalEntry, ThreadSwitcherThreadEntry,
 };
+use crate::thread_tabs::{TabsRowKind, ThreadTabsRow};
 
 #[cfg(test)]
 mod sidebar_tests;
@@ -638,24 +640,57 @@ fn linked_worktree_path_lists_for_workspaces(
     linked_worktree_paths
 }
 
-fn workspace_has_terminal_metadata_except(
+fn workspace_has_terminal_except(
     workspace: &Entity<Workspace>,
     except_terminal_id: Option<TerminalId>,
     cx: &App,
 ) -> bool {
-    let Some(store) = TerminalThreadMetadataStore::try_global(cx) else {
-        return false;
-    };
+    if workspace_has_live_terminal_except(workspace, except_terminal_id, cx) {
+        return true;
+    }
     let path_list = workspace_path_list(workspace, cx);
     let remote_connection = workspace
         .read(cx)
         .project()
         .read(cx)
         .remote_connection_options(cx);
-    store
-        .read(cx)
-        .entries_for_path(&path_list, remote_connection)
-        .any(|terminal| except_terminal_id != Some(terminal.terminal_id))
+    TerminalThreadMetadataStore::try_global(cx).is_some_and(|store| {
+        store
+            .read(cx)
+            .entries_for_path(&path_list, remote_connection)
+            .any(|terminal| except_terminal_id != Some(terminal.terminal_id))
+    })
+}
+
+fn workspace_has_live_terminal_except(
+    workspace: &Entity<Workspace>,
+    except_terminal_id: Option<TerminalId>,
+    cx: &App,
+) -> bool {
+    workspace.read(cx).panel::<AgentPanel>(cx).is_some_and(|panel| {
+        panel.read(cx).has_live_nonpersistent_terminal(except_terminal_id, cx)
+    })
+}
+
+fn path_is_referenced_by_terminal_for_archive(
+    path: &Path,
+    remote_connection: Option<&RemoteConnectionOptions>,
+    except_terminal_id: Option<TerminalId>,
+    workspaces: &[Entity<Workspace>],
+    cx: &App,
+) -> bool {
+    TerminalThreadMetadataStore::try_global(cx).is_some_and(|store| {
+        store.read(cx).path_is_referenced_by_terminal(except_terminal_id, path, remote_connection)
+    }) || workspaces
+        .iter()
+        .filter(|workspace| {
+            workspace.read(cx).project().read(cx).remote_connection_identity(cx)
+                == remote_connection.map(|options| options.identity())
+        })
+        .filter_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+        .any(|panel| {
+            panel.read(cx).has_live_terminal_for_worktree(path, except_terminal_id, cx)
+        })
 }
 
 fn begin_terminal_close(terminal_id: TerminalId, cx: &mut App) -> bool {
@@ -789,15 +824,14 @@ fn apply_worktree_label_mode(
     worktrees
 }
 
-/// Restores routing arguments omitted from saved SSH project groups.
-fn restore_remote_options(mut options: RemoteConnectionOptions, cx: &App) -> RemoteConnectionOptions {
-    if let RemoteConnectionOptions::Ssh(ssh) = &mut options
-        && ssh.args.is_none()
-    {
-        recent_projects::RemoteSettings::get_global(cx)
-            .fill_connection_options_from_settings(ssh);
-    }
-    options
+fn restore_project_group_host(
+    key: &ProjectGroupKey,
+    cx: &App,
+) -> anyhow::Result<Option<RemoteConnectionOptions>> {
+    key.host()
+        .cloned()
+        .map(|options| recent_projects::restore_project_group_connection_options(options, cx))
+        .transpose()
 }
 
 /// Opens a remote connection with the workspace's authentication UI.
@@ -907,6 +941,9 @@ pub struct Sidebar {
     /// Display names of other release channels that have threads available to
     /// import.
     cross_channel_import_channels: Vec<SharedString>,
+    /// The projects and threads rows the agent panel shows while
+    /// `agent.threads_sidebar.in_agent_panel` is on; created on first use.
+    agent_panel_tab_rows: Option<[Entity<ThreadTabsRow>; 3]>,
 }
 
 impl Sidebar {
@@ -923,12 +960,19 @@ impl Sidebar {
 
         let mut previous_default_width =
             AgentSettings::get_global(cx).threads_sidebar.default_width;
+        let mut previous_in_agent_panel = Self::in_agent_panel(cx);
         cx.observe_global::<SettingsStore>(move |this, cx| {
             let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
             if previous_default_width != width {
                 previous_default_width = width;
                 this.set_width(None, cx);
                 this.serialize(cx);
+            }
+            // Collapsed groups and the filter query only apply to the sidebar's own list.
+            let in_agent_panel = Self::in_agent_panel(cx);
+            if previous_in_agent_panel != in_agent_panel {
+                previous_in_agent_panel = in_agent_panel;
+                this.schedule_update_entries(false, cx);
             }
         })
         .detach();
@@ -1055,6 +1099,7 @@ impl Sidebar {
             update_task: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
+            agent_panel_tab_rows: None,
         }
     }
 
@@ -1062,7 +1107,15 @@ impl Sidebar {
         cx.emit(workspace::SidebarEvent::SerializeNeeded);
     }
 
+    fn in_agent_panel(cx: &App) -> bool {
+        workspace::threads_sidebar_in_agent_panel(cx)
+    }
+
     fn is_group_collapsed(&self, key: &ProjectGroupKey, cx: &App) -> bool {
+        // The agent panel shows every thread of the active project.
+        if Self::in_agent_panel(cx) {
+            return false;
+        }
         self.multi_workspace
             .upgrade()
             .and_then(|mw| {
@@ -1157,6 +1210,9 @@ impl Sidebar {
 
         if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
             self.subscribe_to_agent_panel(workspace, &agent_panel, window, cx);
+            if Self::in_agent_panel(cx) {
+                self.sync_active_entry_from_panel(&agent_panel, cx);
+            }
         }
     }
 
@@ -1395,6 +1451,7 @@ impl Sidebar {
     fn open_workspace_for_group(
         &mut self,
         project_group_key: &ProjectGroupKey,
+        open_agent_panel: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1402,7 +1459,9 @@ impl Sidebar {
             return;
         };
         let path_list = project_group_key.path_list().clone();
-        let host = project_group_key.host().cloned().map(|options| restore_remote_options(options, cx));
+        let Some(host) = restore_project_group_host(project_group_key, cx).log_err() else {
+            return;
+        };
         let provisional_key = Some(project_group_key.clone());
         let active_workspace = multi_workspace.read(cx).workspace().clone();
         let modal_workspace = active_workspace.clone();
@@ -1424,7 +1483,12 @@ impl Sidebar {
         cx.spawn_in(window, async move |_this, cx| {
             let result = task.await;
             remote_connection::dismiss_connection_modal(&modal_workspace, cx);
-            result?;
+            let workspace = result?;
+            if open_agent_panel {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.open_panel::<AgentPanel>(window, cx);
+                })?;
+            }
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
@@ -1442,7 +1506,9 @@ impl Sidebar {
         };
 
         let path_list = project_group_key.path_list().clone();
-        let host = project_group_key.host().cloned().map(|options| restore_remote_options(options, cx));
+        let Some(host) = restore_project_group_host(project_group_key, cx).log_err() else {
+            return;
+        };
         let provisional_key = Some(project_group_key.clone());
         let active_workspace = multi_workspace.read(cx).workspace().clone();
 
@@ -1498,7 +1564,11 @@ impl Sidebar {
             .first()
             .map(|ws| ws.read(cx).project().read(cx).agent_server_store().clone());
 
-        let query = self.filter_editor.read(cx).text(cx);
+        let query = if Self::in_agent_panel(cx) {
+            String::new()
+        } else {
+            self.filter_editor.read(cx).text(cx)
+        };
 
         let previous = mem::take(&mut self.contents);
 
@@ -1517,6 +1587,16 @@ impl Sidebar {
         let mut seen_terminal_ids: HashSet<TerminalId> = HashSet::new();
 
         let groups = mw.project_groups(cx);
+        let terminal_group_hosts = groups
+            .iter()
+            .map(|group| {
+                if group.workspaces.is_empty() {
+                    restore_project_group_host(&group.key, cx)
+                } else {
+                    Ok(group.key.host().cloned())
+                }
+            })
+            .collect::<Vec<_>>();
         // Saved groups must remain reachable even without a live workspace.
         let has_open_projects = groups.iter().any(|group| !group.key.is_empty())
             || workspaces.iter().any(|ws| !ws.read(cx).project_group_key(cx).is_empty());
@@ -1583,7 +1663,7 @@ impl Sidebar {
             }
         }
 
-        for group in &groups {
+        for (group, terminal_group_host) in groups.iter().zip(&terminal_group_hosts) {
             let group_key = &group.key;
             let group_workspaces = &group.workspaces;
 
@@ -1619,10 +1699,6 @@ impl Sidebar {
 
             let mut terminals = Vec::new();
             let terminal_store = TerminalThreadMetadataStore::global(cx);
-            let terminal_group_host = group_key
-                .host()
-                .cloned()
-                .map(|options| restore_remote_options(options, cx));
             let mut push_terminal_metadata =
                 |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
                     if !seen_terminal_ids.insert(metadata.terminal_id) {
@@ -1630,48 +1706,65 @@ impl Sidebar {
                     }
                     terminals.push(make_terminal_entry(metadata, workspace));
                 };
-            for row in terminal_store
-                .read(cx)
-                .entries_for_main_worktree_path(group_key.path_list(), terminal_group_host.as_ref())
-                .cloned()
-            {
-                let workspace = resolve_workspace(row.folder_paths());
-                push_terminal_metadata(row, workspace);
-            }
-            for row in terminal_store
-                .read(cx)
-                .entries_for_path(group_key.path_list(), terminal_group_host.as_ref())
-                .cloned()
-            {
-                let workspace = resolve_workspace(row.folder_paths());
-                push_terminal_metadata(row, workspace);
-            }
-            for ws in group_workspaces {
-                let ws_paths = workspace_path_list(ws, cx);
-                if ws_paths.paths().is_empty() {
-                    continue;
-                }
+            if let Ok(host) = terminal_group_host {
+                let terminal_store = terminal_store.read(cx);
                 for row in terminal_store
-                    .read(cx)
-                    .entries_for_path(&ws_paths, terminal_group_host.as_ref())
+                    .entries_for_main_worktree_path(group_key.path_list(), host.as_ref())
+                    .chain(terminal_store.entries_for_path(group_key.path_list(), host.as_ref()))
                     .cloned()
                 {
-                    push_terminal_metadata(row, ThreadEntryWorkspace::Open(ws.clone()));
+                    let workspace = resolve_workspace(row.folder_paths());
+                    push_terminal_metadata(row, workspace);
                 }
-            }
-            for worktree_path_list in &linked_worktree_path_lists {
-                for row in terminal_store
-                    .read(cx)
-                    .entries_for_path(worktree_path_list, terminal_group_host.as_ref())
-                    .cloned()
-                {
-                    push_terminal_metadata(
-                        row,
-                        ThreadEntryWorkspace::Closed {
-                            folder_paths: worktree_path_list.clone(),
+                for ws in group_workspaces {
+                    let ws_paths = workspace_path_list(ws, cx);
+                    if ws_paths.paths().is_empty() {
+                        continue;
+                    }
+                    for row in terminal_store.entries_for_path(&ws_paths, host.as_ref()).cloned() {
+                        push_terminal_metadata(row, ThreadEntryWorkspace::Open(ws.clone()));
+                    }
+                }
+                for linked_paths in &linked_worktree_path_lists {
+                    for row in terminal_store.entries_for_path(linked_paths, host.as_ref()).cloned() {
+                        let workspace = ThreadEntryWorkspace::Closed {
+                            folder_paths: linked_paths.clone(),
                             project_group_key: group_key.clone(),
-                        },
-                    );
+                        };
+                        push_terminal_metadata(row, workspace);
+                    }
+                }
+            }
+            if let Some(RemoteConnectionOptions::Ssh(group_host)) = group_key.host()
+                && group_workspaces.is_empty()
+                && group_host.args.is_none()
+                && group_host.port_forwards.is_none()
+            {
+                // A sanitized heading can still display a terminal whose saved route
+                // differs from current settings. Never connect using the heading's route.
+                for row in terminal_store.read(cx).entries() {
+                    let matches_heading = |key: &ProjectGroupKey| {
+                        key.host().map(|host| host.identity())
+                            == row.remote_connection.as_ref().map(|host| host.identity())
+                            && (key.path_list() == row.main_worktree_paths()
+                                || key.path_list() == row.folder_paths())
+                    };
+                    if !matches_heading(group_key)
+                        || !matches!(&row.remote_connection, Some(RemoteConnectionOptions::Ssh(ssh))
+                            if ssh.args.is_some() || ssh.port_forwards.is_some())
+                        || groups.iter().zip(&terminal_group_hosts).any(|(group, host)| {
+                            matches_heading(&group.key) && host.as_ref().is_ok_and(|host| {
+                                same_terminal_remote_connection(host.as_ref(), row.remote_connection.as_ref())
+                            })
+                        })
+                        || groups.iter().filter(|group| matches_heading(&group.key)).count() != 1
+                    {
+                        continue;
+                    }
+                    push_terminal_metadata(row.clone(), ThreadEntryWorkspace::Closed {
+                        folder_paths: row.folder_paths().clone(),
+                        project_group_key: group_key.clone(),
+                    });
                 }
             }
             for workspace in group_workspaces {
@@ -1845,6 +1938,7 @@ impl Sidebar {
 
                 // Keep empty drafts only while their thread is active; preserve
                 // drafts with content because they hold user-typed state.
+                let in_agent_panel = Self::in_agent_panel(cx);
                 let pending_activation = self.pending_thread_activation;
                 let active_panel_thread_id = active_workspace
                     .as_ref()
@@ -1854,10 +1948,18 @@ impl Sidebar {
                     if thread.draft != Some(DraftKind::Empty) {
                         return true;
                     }
-                    if pending_activation.is_some() {
-                        return false;
+                    if in_agent_panel {
+                        if let Some(pending_id) = pending_activation {
+                            pending_id == thread.metadata.thread_id
+                        } else {
+                            Some(thread.metadata.thread_id) == active_panel_thread_id
+                        }
+                    } else {
+                        if pending_activation.is_some() {
+                            return false;
+                        }
+                        Some(thread.metadata.thread_id) == active_panel_thread_id
                     }
-                    Some(thread.metadata.thread_id) == active_panel_thread_id
                 });
 
                 // Build a lookup from live_infos and compute running/waiting
@@ -2160,6 +2262,19 @@ impl Sidebar {
         let had_notifications = self.has_notifications(cx);
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
+
+        if Self::in_agent_panel(cx) {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                if multi_workspace.active_workspace_has_project(cx)
+                {
+                    multi_workspace.retain_active_workspace(cx);
+                }
+            });
+        }
+
+        if Self::in_agent_panel(cx) && self.active_entry.is_none() {
+            self.sync_active_entry_from_active_workspace(cx);
+        }
 
         self.rebuild_contents(cx);
         self.refresh_refilled_draft_times(cx);
@@ -2601,6 +2716,7 @@ impl Sidebar {
                                 is_active,
                                 has_threads,
                                 &group_name,
+                                false,
                                 cx,
                             ))
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -2966,6 +3082,7 @@ impl Sidebar {
         is_active: bool,
         has_threads: bool,
         group_name: &SharedString,
+        in_tab: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let multi_workspace = self.multi_workspace.clone();
@@ -2999,6 +3116,13 @@ impl Sidebar {
                     })
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                     .icon_size(IconSize::Small)
+                    // Sized like the tab's close button it stands in for.
+                    .when(in_tab, |button| {
+                        button
+                            .shape(ui::IconButtonShape::Square)
+                            .size(ButtonSize::None)
+                            .icon_color(Color::Muted)
+                    })
                     .when(!is_menu_open, |el| el.visible_on_hover(group_name)),
             )
             .on_open(Rc::new({
@@ -3667,7 +3791,18 @@ impl Sidebar {
         if self.rename_target.take().is_none() {
             return false;
         }
-        self.focus_handle.focus(window, cx);
+        if Self::in_agent_panel(cx) {
+            // A blur ends the rename too; focus then already went where the user wanted.
+            if self.rename_editor.focus_handle(cx).is_focused(window)
+                && let Some(workspace) = self.active_workspace(cx)
+            {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                });
+            }
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
         self.update_entries(cx);
         true
     }
@@ -4226,13 +4361,15 @@ impl Sidebar {
             return;
         };
 
+        let Some(host) = restore_project_group_host(project_group_key, cx).log_err() else {
+            return;
+        };
         let pending_thread_id = metadata.thread_id;
         // Mark the pending thread activation so rebuild_contents
         // preserves the Thread active_entry during loading and
         // reconciliation cannot synthesize an empty fallback draft.
         self.pending_thread_activation = Some(pending_thread_id);
 
-        let host = project_group_key.host().cloned().map(|options| restore_remote_options(options, cx));
         let provisional_key = Some(project_group_key.clone());
         let active_workspace = multi_workspace.read(cx).workspace().clone();
         let modal_workspace = active_workspace.clone();
@@ -4680,16 +4817,80 @@ impl Sidebar {
                 metadata,
                 workspace,
             } => {
-                self.activate_terminal_entry(
-                    metadata.clone(),
-                    workspace.clone(),
-                    false,
-                    window,
-                    cx,
-                );
+                let Some((metadata, workspace)) =
+                    self.resolve_terminal_neighbor(metadata, workspace, false, cx)
+                else {
+                    return false;
+                };
+                self.activate_terminal_entry(metadata, workspace, false, window, cx);
                 true
             }
         }
+    }
+
+    fn resolve_terminal_neighbor(
+        &self,
+        metadata: &TerminalThreadMetadata,
+        captured_workspace: &ThreadEntryWorkspace,
+        require_live_owner: bool,
+        cx: &App,
+    ) -> Option<(TerminalThreadMetadata, ThreadEntryWorkspace)> {
+        let terminal_id = metadata.terminal_id;
+        let store = TerminalThreadMetadataStore::global(cx).read(cx);
+        if store.is_restore_blocked(terminal_id) {
+            return None;
+        }
+
+        let owns_terminal = |workspace: &Entity<Workspace>, cx: &App| {
+            let workspace = workspace.read(cx);
+            same_terminal_remote_connection(
+                workspace.project().read(cx).remote_connection_options(cx),
+                metadata.remote_connection.as_ref(),
+            ) && workspace.panel::<AgentPanel>(cx).is_some_and(|panel| {
+                if require_live_owner {
+                    panel.read(cx).has_live_or_pending_terminal(terminal_id, cx)
+                } else {
+                    panel.read(cx).has_terminal(terminal_id)
+                        || panel.read(cx).is_terminal_spawn_pending(terminal_id)
+                }
+            })
+        };
+        if let Some(workspace) = self.find_workspace_in_current_window(cx, owns_terminal) {
+            return Some((
+                store.entry(terminal_id).unwrap_or(metadata).clone(),
+                ThreadEntryWorkspace::Open(workspace),
+            ));
+        }
+        if require_live_owner || self.find_workspace_across_windows(cx, owns_terminal).is_some() {
+            return None;
+        }
+
+        let saved = store.entry(terminal_id)?;
+        match captured_workspace {
+            // Metadata alone does not make a workspace still belong to this window.
+            ThreadEntryWorkspace::Open(workspace) => {
+                self.find_workspace_in_current_window(cx, |current, cx| {
+                    current == workspace
+                        && &workspace_path_list(current, cx) == saved.folder_paths()
+                        && same_terminal_remote_connection(
+                            current.read(cx).project().read(cx).remote_connection_options(cx),
+                            saved.remote_connection.as_ref(),
+                        )
+                })?;
+            }
+            ThreadEntryWorkspace::Closed {
+                folder_paths,
+                project_group_key,
+            } => {
+                let multi_workspace = self.multi_workspace.upgrade()?;
+                if folder_paths != saved.folder_paths()
+                    || !multi_workspace.read(cx).project_group_keys().contains(project_group_key)
+                {
+                    return None;
+                }
+            }
+        }
+        Some((saved.clone(), captured_workspace.clone()))
     }
 
     fn activate_terminal_entry(
@@ -4830,7 +5031,7 @@ impl Sidebar {
             return;
         };
 
-        let host = project_group_key.host().cloned().map(|options| restore_remote_options(options, cx));
+        let host = metadata.remote_connection.clone();
         let provisional_key = Some(project_group_key.clone());
         let active_workspace = multi_workspace.read(cx).workspace().clone();
         let modal_workspace = active_workspace.clone();
@@ -4890,15 +5091,14 @@ impl Sidebar {
             return false;
         }
 
-        TerminalThreadMetadataStore::try_global(cx).is_none_or(|terminal_store| {
-            let terminal_store = terminal_store.read(cx);
-            !folder_paths.ordered_paths().any(|path| {
-                terminal_store.path_is_referenced_by_terminal(
-                    except_terminal_id,
-                    path,
-                    remote_connection,
-                )
-            })
+        !folder_paths.ordered_paths().any(|path| {
+            path_is_referenced_by_terminal_for_archive(
+                path,
+                remote_connection,
+                except_terminal_id,
+                &archive_workspaces,
+                cx,
+            )
         })
     }
 
@@ -4966,13 +5166,13 @@ impl Sidebar {
                 )
             })
             .filter(|root| {
-                TerminalThreadMetadataStore::try_global(cx).is_none_or(|terminal_store| {
-                    !terminal_store.read(cx).path_is_referenced_by_terminal(
-                        except_terminal_id,
-                        root.root_path.as_path(),
-                        remote_connection,
-                    )
-                })
+                !path_is_referenced_by_terminal_for_archive(
+                    root.root_path.as_path(),
+                    remote_connection,
+                    except_terminal_id,
+                    &workspaces,
+                    cx,
+                )
             })
             .collect()
     }
@@ -4997,7 +5197,6 @@ impl Sidebar {
             }
         }
         let thread_store = ThreadMetadataStore::global(cx);
-        let terminal_store = TerminalThreadMetadataStore::try_global(cx);
         let path_is_unreferenced = |path: &Path| {
             !Self::path_is_referenced_by_unarchived_threads_for_archive(
                 thread_store.read(cx),
@@ -5006,13 +5205,13 @@ impl Sidebar {
                 remote,
                 &workspaces,
                 cx,
-            ) && terminal_store.as_ref().is_none_or(|store| {
-                !store.read(cx).path_is_referenced_by_terminal(
-                    Some(metadata.terminal_id),
-                    path,
-                    remote,
-                )
-            })
+            ) && !path_is_referenced_by_terminal_for_archive(
+                path,
+                remote,
+                Some(metadata.terminal_id),
+                &workspaces,
+                cx,
+            )
         };
         if detach_terminal_workspace
             && !paths.ordered_paths().all(|path| path_is_unreferenced(path))
@@ -5064,7 +5263,7 @@ impl Sidebar {
                 .read(cx)
                 .workspace_for_paths(folder_paths, remote_connection, cx)?;
 
-        if workspace_has_terminal_metadata_except(&workspace, except_terminal_id, cx) {
+        if workspace_has_terminal_except(&workspace, except_terminal_id, cx) {
             return None;
         }
 
@@ -5190,6 +5389,7 @@ impl Sidebar {
         &mut self,
         folder_paths: PathList,
         project_group_key: ProjectGroupKey,
+        host: Option<RemoteConnectionOptions>,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Entity<Workspace>, &mut Window, &mut Context<Self>) + 'static,
@@ -5198,7 +5398,6 @@ impl Sidebar {
             return;
         };
 
-        let host = project_group_key.host().cloned().map(|options| restore_remote_options(options, cx));
         let active_workspace = multi_workspace.read(cx).workspace().clone();
         let modal_workspace = active_workspace.clone();
 
@@ -5252,6 +5451,7 @@ impl Sidebar {
             self.open_workspace_for_archive(
                 folder_paths.clone(),
                 project_group_key.clone(),
+                metadata.remote_connection.clone(),
                 window,
                 cx,
                 move |this, workspace, window, cx| {
@@ -5637,18 +5837,21 @@ impl Sidebar {
         let workspace = workspace.clone();
         let sidebar = cx.weak_entity();
         let detached_workspaces = workspaces_to_remove.clone();
+        let planned_workspaces = workspaces_to_remove.clone();
         let check_metadata = metadata.clone();
         let check_roots = roots_to_archive.clone();
         let detach_terminal_workspace = terminal_workspace_removed
             || (roots_to_archive.is_empty() && !workspaces_to_remove.is_empty());
         let check_archive_targets = move |this: &Self, detached: &[Entity<Workspace>], cx: &App| {
-            this.terminal_archive_targets_unchanged(
-                &check_metadata,
-                &check_roots,
-                detach_terminal_workspace,
-                detached,
-                cx,
-            )
+            !planned_workspaces.iter().any(|workspace| {
+                workspace_has_live_terminal_except(workspace, Some(terminal_id), cx)
+            }) && this.terminal_archive_targets_unchanged(
+                    &check_metadata,
+                    &check_roots,
+                    detach_terminal_workspace,
+                    detached,
+                    cx,
+                )
         };
         let check_before_detach = check_archive_targets.clone();
         let close_after_detach = terminal_workspace_removed;
@@ -5955,27 +6158,11 @@ impl Sidebar {
                 .entry(metadata.thread_id)
                 .filter(|thread| !thread.archived)
                 .map(|_| entry.clone()),
-            ActivatableEntry::Terminal { metadata, .. } => {
-                let store = TerminalThreadMetadataStore::global(cx).read(cx);
-                let id = metadata.terminal_id;
-                if store.is_restore_blocked(id) {
-                    return None;
-                }
-                if let Some(workspace) =
-                    self.find_workspace_in_current_window(cx, |workspace, cx| {
-                        workspace
-                            .read(cx)
-                            .panel::<AgentPanel>(cx)
-                            .is_some_and(|panel| panel.read(cx).has_terminal(id))
-                    })
-                {
-                    return Some(ActivatableEntry::Terminal {
-                        metadata: metadata.clone(),
-                        workspace: ThreadEntryWorkspace::Open(workspace),
-                    });
-                }
-                store.entry(id).map(|_| entry.clone())
-            }
+            ActivatableEntry::Terminal { metadata, workspace } => self
+                // After detaching, MultiWorkspace handles a closed neighbor
+                // itself and checks that its replacement is still selected.
+                .resolve_terminal_neighbor(metadata, workspace, !activate_panel_draft, cx)
+                .map(|(metadata, workspace)| ActivatableEntry::Terminal { metadata, workspace }),
         });
         let defer_draft_activation = activate_panel_draft && is_active && neighbor.is_some();
 
@@ -6099,7 +6286,9 @@ impl Sidebar {
                     continue;
                 }
 
-                if visible_worktrees.len() == archived_worktree_ids.len() {
+                if visible_worktrees.len() == archived_worktree_ids.len()
+                    && !workspace_has_live_terminal_except(&workspace, None, cx)
+                {
                     workspaces_to_remove.push(workspace);
                 } else {
                     mixed_workspaces.push((workspace, archived_worktree_ids));
@@ -6297,6 +6486,7 @@ impl Sidebar {
             self.open_workspace_for_archive(
                 folder_paths.clone(),
                 project_group_key.clone(),
+                metadata.remote_connection.clone(),
                 window,
                 cx,
                 move |this, _workspace, window, cx| {
@@ -7382,7 +7572,6 @@ impl Sidebar {
                 )
             })
             .on_click({
-                let thread_workspace = thread_workspace.clone();
                 cx.listener(move |this, _, window, cx| {
                     this.selection = None;
                     match &thread_workspace {
@@ -7405,15 +7594,28 @@ impl Sidebar {
                 })
             });
 
-        if is_draft || thread.metadata.session_id.is_none() {
-            return thread_item.into_any_element();
-        }
-
-        let Some(session_id) = thread.metadata.session_id.clone() else {
+        let Some(menu) = self.thread_context_menu(ix, thread, cx) else {
             return thread_item.into_any_element();
         };
+        right_click_menu(SharedString::from(format!("thread-context-menu-{}", ix)))
+            .trigger(move |_, _, _| thread_item)
+            .menu(menu)
+            .into_any_element()
+    }
 
-        let context_menu_id = SharedString::from(format!("thread-context-menu-{}", ix));
+    /// The right-click menu of a thread row or tab; drafts have none.
+    fn thread_context_menu(
+        &self,
+        ix: usize,
+        thread: &ThreadEntry,
+        cx: &mut Context<Self>,
+    ) -> Option<impl Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static> {
+        if thread.draft.is_some() {
+            return None;
+        }
+        let session_id = thread.metadata.session_id.clone()?;
+        let title = thread.metadata.display_title();
+        let thread_workspace = thread.workspace.clone();
         let sidebar = cx.weak_entity();
 
         let active_workspace = self.active_workspace(cx);
@@ -7426,113 +7628,108 @@ impl Sidebar {
         let can_open_as_markdown = thread.is_live || is_zed_thread;
         let folder_paths = thread.metadata.folder_paths().clone();
 
-        right_click_menu(context_menu_id)
-            .trigger(move |_, _, _| thread_item)
-            .menu({
-                let thread_id = thread.metadata.thread_id;
-                let markdown_title = Some(thread.metadata.display_title());
-                let rename_title = title;
-                move |_window, cx| {
-                    let session_id = session_id.clone();
-                    let sidebar = sidebar.clone();
-                    let active_workspace = active_workspace.clone();
-                    let thread_workspace = thread_workspace.clone();
-                    let markdown_title = markdown_title.clone();
-                    let rename_title = rename_title.clone();
-                    let folder_paths = folder_paths.clone();
-                    ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
-                        menu = menu.entry("Rename Title", None, {
+        Some({
+            let thread_id = thread.metadata.thread_id;
+            let markdown_title = Some(thread.metadata.display_title());
+            let rename_title = title;
+            move |_window: &mut Window, cx: &mut App| {
+                let session_id = session_id.clone();
+                let sidebar = sidebar.clone();
+                let active_workspace = active_workspace.clone();
+                let thread_workspace = thread_workspace.clone();
+                let markdown_title = markdown_title.clone();
+                let rename_title = rename_title.clone();
+                let folder_paths = folder_paths.clone();
+                ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
+                    menu = menu.entry("Rename Title", None, {
+                        let sidebar = sidebar.clone();
+                        let rename_title = rename_title.clone();
+                        move |window, cx| {
+                            sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.start_renaming_entry(
+                                        ix,
+                                        RenameTarget::Thread(thread_id),
+                                        rename_title.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }
+                    });
+
+                    if is_zed_thread {
+                        menu = menu.entry("Regenerate Thread Title", None, {
+                            let session_id = session_id.clone();
                             let sidebar = sidebar.clone();
-                            let rename_title = rename_title.clone();
-                            move |window, cx| {
+                            let thread_workspace = thread_workspace.clone();
+                            let folder_paths = folder_paths.clone();
+                            move |_window, cx| {
                                 sidebar
                                     .update(cx, |sidebar, cx| {
-                                        sidebar.start_renaming_entry(
-                                            ix,
-                                            RenameTarget::Thread(thread_id),
-                                            rename_title.clone(),
-                                            window,
+                                        sidebar.regenerate_thread_title(
+                                            &session_id,
+                                            thread_id,
+                                            folder_paths.clone(),
+                                            thread_workspace.clone(),
                                             cx,
                                         );
                                     })
                                     .ok();
                             }
                         });
+                    }
 
-                        if is_zed_thread {
-                            menu = menu.entry("Regenerate Thread Title", None, {
-                                let session_id = session_id.clone();
-                                let sidebar = sidebar.clone();
-                                let thread_workspace = thread_workspace.clone();
-                                let folder_paths = folder_paths.clone();
-                                move |_window, cx| {
-                                    sidebar
-                                        .update(cx, |sidebar, cx| {
-                                            sidebar.regenerate_thread_title(
-                                                &session_id,
-                                                thread_id,
-                                                folder_paths.clone(),
-                                                thread_workspace.clone(),
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                }
-                            });
-                        }
-
-                        if can_open_as_markdown {
-                            menu = menu.entry("Open Thread as Markdown", None, {
-                                let session_id = session_id.clone();
-                                let markdown_title = markdown_title.clone();
-                                let thread_workspace = thread_workspace.clone();
-                                move |window, cx| {
-                                    if let Some(thread_workspace) = thread_workspace.as_ref()
-                                        && let Some(panel) =
-                                            thread_workspace.read(cx).panel::<AgentPanel>(cx)
-                                    {
-                                        let opened = panel.update(cx, |panel, cx| {
-                                            panel.open_thread_as_markdown(
-                                                thread_id,
-                                                thread_workspace.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                        if opened {
-                                            return;
-                                        }
-                                    }
-
-                                    if is_zed_thread
-                                        && let Some(active_workspace) = &active_workspace
-                                    {
-                                        Self::open_closed_native_thread_as_markdown(
-                                            &session_id,
-                                            markdown_title.clone(),
-                                            active_workspace,
+                    if can_open_as_markdown {
+                        menu = menu.entry("Open Thread as Markdown", None, {
+                            let session_id = session_id.clone();
+                            let markdown_title = markdown_title.clone();
+                            let thread_workspace = thread_workspace.clone();
+                            move |window, cx| {
+                                if let Some(thread_workspace) = thread_workspace.as_ref()
+                                    && let Some(panel) =
+                                        thread_workspace.read(cx).panel::<AgentPanel>(cx)
+                                {
+                                    let opened = panel.update(cx, |panel, cx| {
+                                        panel.open_thread_as_markdown(
+                                            thread_id,
+                                            thread_workspace.clone(),
                                             window,
                                             cx,
-                                        );
+                                        )
+                                    });
+                                    if opened {
+                                        return;
                                     }
                                 }
-                            });
-                        }
 
-                        menu.separator().entry("Archive Thread", None, {
-                            let session_id = session_id.clone();
-                            move |window, cx| {
-                                sidebar
-                                    .update(cx, |sidebar, cx| {
-                                        sidebar.archive_thread(&session_id, window, cx);
-                                    })
-                                    .ok();
+                                if is_zed_thread && let Some(active_workspace) = &active_workspace {
+                                    Self::open_closed_native_thread_as_markdown(
+                                        &session_id,
+                                        markdown_title.clone(),
+                                        active_workspace,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
-                        })
+                        });
+                    }
+
+                    menu.separator().entry("Archive Thread", None, {
+                        let session_id = session_id.clone();
+                        move |window, cx| {
+                            sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.archive_thread(&session_id, window, cx);
+                                })
+                                .ok();
+                        }
                     })
-                }
-            })
-            .into_any_element()
+                })
+            }
+        })
     }
 
     fn render_terminal(
@@ -7631,33 +7828,114 @@ impl Sidebar {
                 }
             }));
 
-        let context_menu_id = SharedString::from(format!("terminal-context-menu-{ix}"));
+        right_click_menu(SharedString::from(format!("terminal-context-menu-{ix}")))
+            .trigger(move |_, _, _| terminal_item)
+            .menu(Self::terminal_context_menu(ix, terminal, cx))
+            .into_any_element()
+    }
+
+    /// The right-click menu of a terminal row or tab.
+    fn terminal_context_menu(
+        ix: usize,
+        terminal: &TerminalEntry,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static {
         let terminal_id = terminal.metadata.terminal_id;
         let rename_title = terminal.metadata.editable_title();
         let sidebar = cx.weak_entity();
 
-        right_click_menu(context_menu_id)
-            .trigger(move |_, _, _| terminal_item)
-            .menu(move |window, cx| {
-                let sidebar = sidebar.clone();
-                let rename_title = rename_title.clone();
-                ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                    menu.entry("Rename Title", None, move |window, cx| {
-                        sidebar
-                            .update(cx, |sidebar, cx| {
-                                sidebar.start_renaming_entry(
-                                    ix,
-                                    RenameTarget::Terminal(terminal_id),
-                                    rename_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
+        move |window: &mut Window, cx: &mut App| {
+            let forget = TerminalThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(terminal_id)
+                .filter(|metadata| metadata.shpool_context.is_none())
+                .cloned();
+            let sidebar = sidebar.clone();
+            let rename_title = rename_title.clone();
+            ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                let rename_sidebar = sidebar.clone();
+                let menu = menu.entry("Rename Title", None, move |window, cx| {
+                    rename_sidebar
+                        .update(cx, |sidebar, cx| {
+                            sidebar.start_renaming_entry(
+                                ix,
+                                RenameTarget::Terminal(terminal_id),
+                                rename_title.clone(),
+                                window,
+                                cx,
+                            );
+                        })
+                        .ok();
+                });
+                if let Some(metadata) = forget {
+                    menu.entry("Forget Terminal Record…", None, move |window, cx| {
+                        sidebar.update(cx, |sidebar, cx| {
+                            sidebar.forget_terminal_record(metadata.clone(), window, cx);
+                        }).ok();
                     })
-                })
+                } else {
+                    menu
+                }
             })
-            .into_any_element()
+        }
+    }
+
+    fn forget_terminal_record(
+        &self,
+        metadata: TerminalThreadMetadata,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let terminal_id = metadata.terminal_id;
+        let stores = self.workspace_stores(cx);
+        let current_panels = move |cx: &App| {
+            Self::registered_workspaces(&stores, cx)
+                .into_iter()
+                .filter_map(|(window, workspace)| {
+                    Some((window, workspace.read(cx).panel::<AgentPanel>(cx)?))
+                })
+                .collect::<Vec<_>>()
+        };
+        let terminal_is_live = move |panels: &[(gpui::AnyWindowHandle, Entity<AgentPanel>)], cx: &App| {
+            panels.iter().any(|(_, panel)| panel.read(cx).has_live_or_pending_terminal(terminal_id, cx))
+        };
+        if terminal_is_live(&current_panels(cx), cx) {
+            return;
+        }
+        let confirm = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Forget Terminal Record?",
+            Some("This removes the saved record. Any external terminal session will keep running."),
+            &["Cancel", "Forget"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if !matches!(confirm.await, Ok(1)) {
+                return anyhow::Ok(());
+            }
+            this.update_in(cx, |this, window, cx| {
+                let store = TerminalThreadMetadataStore::global(cx);
+                let panels = current_panels(cx);
+                if store.read(cx).entry(terminal_id) != Some(&metadata)
+                    || terminal_is_live(&panels, cx)
+                    || !store.update(cx, |store, cx| store.forget_unlocated_terminal(terminal_id, cx))
+                {
+                    return;
+                }
+                for (owner_window, panel) in panels {
+                    let discard = |window: &mut Window, cx: &mut App| {
+                        panel.update(cx, |panel, cx| panel.discard_forgotten_terminal(terminal_id, window, cx));
+                    };
+                    if owner_window.window_id() == window.window_handle().window_id() {
+                        discard(window, cx);
+                    } else {
+                        owner_window.update(cx, |_, window, cx| discard(window, cx)).log_err();
+                    }
+                }
+                this.update_entries(cx);
+            })?;
+            anyhow::Ok(())
+        }).detach_and_log_err(cx);
     }
 
     fn render_filter_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7672,7 +7950,11 @@ impl Sidebar {
             .child(self.filter_editor.clone())
     }
 
-    fn render_recent_projects_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_recent_projects_button(
+        &self,
+        in_agent_panel: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let multi_workspace = self.multi_workspace.upgrade();
 
         let workspace = multi_workspace
@@ -7711,11 +7993,18 @@ impl Sidebar {
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
                 |_window, cx| Tooltip::for_action("Add Project", &OpenRecent::default(), cx),
             )
-            .offset(gpui::Point {
-                x: px(-2.0),
-                y: px(-2.0),
+            .map(|menu| {
+                if in_agent_panel {
+                    // Beside the agent panel's new-thread button, opening downwards like its menu.
+                    menu.anchor(gpui::Anchor::TopRight)
+                } else {
+                    menu.offset(gpui::Point {
+                        x: px(-2.0),
+                        y: px(-2.0),
+                    })
+                    .anchor(gpui::Anchor::BottomRight)
+                }
             })
-            .anchor(gpui::Anchor::BottomRight)
     }
 
     fn new_thread_in_group(
@@ -7793,6 +8082,7 @@ impl Sidebar {
             self.open_workspace_for_archive(
                 folder_paths.clone(),
                 project_group_key.clone(),
+                metadata.as_ref().and_then(|metadata| metadata.remote_connection.clone()),
                 window,
                 cx,
                 move |this, workspace, window, cx| {
@@ -8083,18 +8373,45 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.activate_or_open_workspace_for_group_internal(key, false, window, cx);
+    }
+
+    pub(crate) fn activate_or_open_workspace_for_group_and_open_agent_panel(
+        &mut self,
+        key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_or_open_workspace_for_group_internal(key, true, window, cx);
+    }
+
+    fn activate_or_open_workspace_for_group_internal(
+        &mut self,
+        key: &ProjectGroupKey,
+        open_agent_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let workspace = self
             .multi_workspace
             .upgrade()
             .and_then(|mw| mw.read(cx).last_active_workspace_for_group(key, cx))
             .or_else(|| self.workspace_for_group(key, cx));
         if let Some(workspace) = workspace {
-            if self.is_active_workspace(&workspace, cx) {
+            let already_active = self.is_active_workspace(&workspace, cx);
+            if !already_active {
+                self.activate_workspace(&workspace, window, cx);
+            }
+            if open_agent_panel {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_panel::<AgentPanel>(window, cx);
+                });
+            }
+            if already_active {
                 return;
             }
-            self.activate_workspace(&workspace, window, cx);
         } else {
-            self.open_workspace_for_group(key, window, cx);
+            self.open_workspace_for_group(key, open_agent_panel, window, cx);
         }
         self.selection = None;
         self.active_entry = None;
@@ -8161,7 +8478,7 @@ impl Sidebar {
                 multi_workspace.retain_active_workspace(cx);
             });
         } else {
-            self.open_workspace_for_group(&key, window, cx);
+            self.open_workspace_for_group(&key, false, window, cx);
         }
     }
 
@@ -8505,7 +8822,7 @@ impl Sidebar {
                     })),
             )
             .child(div().flex_1())
-            .child(self.render_recent_projects_button(cx))
+            .child(self.render_recent_projects_button(false, cx))
     }
 
     fn active_workspace(&self, cx: &App) -> Option<Entity<Workspace>> {
@@ -8739,8 +9056,11 @@ impl Sidebar {
     fn show_thread_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = SidebarView::ThreadList;
         self._subscriptions.clear();
-        let handle = self.filter_editor.read(cx).focus_handle(cx);
-        handle.focus(window, cx);
+        // The filter is not shown while the list lives in the agent panel.
+        if !Self::in_agent_panel(cx) {
+            let handle = self.filter_editor.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
         self.serialize(cx);
         cx.notify();
     }
@@ -8857,6 +9177,45 @@ impl WorkspaceSidebar for Sidebar {
 
     fn cycle_thread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_thread_impl(forward, window, cx);
+    }
+
+    fn agent_panel_tab_rows(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<workspace::AgentPanelTabRows> {
+        if !Self::in_agent_panel(cx) {
+            return None;
+        }
+        let [projects, threads, add_project] = self
+            .agent_panel_tab_rows
+            .get_or_insert_with(|| {
+                let sidebar = cx.entity();
+                [
+                    TabsRowKind::Projects,
+                    TabsRowKind::Threads,
+                    TabsRowKind::AddProject,
+                ]
+                .map(|kind| cx.new(|cx| ThreadTabsRow::new(&sidebar, kind, cx)))
+            })
+            .clone();
+        Some(workspace::AgentPanelTabRows {
+            projects: projects.into(),
+            threads: threads.into(),
+            add_project: add_project.into(),
+        })
+    }
+
+    fn agent_panel_history(&self, cx: &App) -> Option<AnyView> {
+        match &self.view {
+            SidebarView::Archive(archive_view) if Self::in_agent_panel(cx) => {
+                Some(archive_view.clone().into())
+            }
+            _ => None,
+        }
+    }
+
+    fn toggle_thread_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_archive(&ToggleThreadHistory, window, cx);
     }
 
     fn serialized_state(&self, _cx: &App) -> Option<String> {
