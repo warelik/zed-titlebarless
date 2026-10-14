@@ -68,7 +68,7 @@ prompt_store.workspace = true
 recent_projects = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 fs = { workspace = true, features = ["test-support"] }
-git.workspace = true
+git = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
@@ -80,6 +80,7 @@ remote = { workspace = true, features = ["test-support"] }
 remote_connection = { workspace = true, features = ["test-support"] }
 remote_server = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 terminal.workspace = true
 terminal_view.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
