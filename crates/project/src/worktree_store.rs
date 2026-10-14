@@ -428,6 +428,12 @@ impl WorktreeStore {
             .filter_map(move |worktree| worktree.upgrade())
     }
 
+    pub(crate) fn is_loading_worktree_at_or_below(&self, root: &Path, style: PathStyle) -> bool {
+        self.loading_worktrees
+            .keys()
+            .any(|path| style.starts_with(path.as_path(), root))
+    }
+
     /// Iterates through all user-visible worktrees, the ones that appear in the project panel.
     pub fn visible_worktrees<'a>(
         &'a self,
