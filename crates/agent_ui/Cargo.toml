@@ -89,6 +89,7 @@ project.workspace = true
 prompt_store.workspace = true
 proto.workspace = true
 rand.workspace = true
+recent_projects.workspace = true
 release_channel.workspace = true
 remote.workspace = true
 remote_connection.workspace = true

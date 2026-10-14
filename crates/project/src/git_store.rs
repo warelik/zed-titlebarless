@@ -38,11 +38,12 @@ use git::{
     blame::Blame,
     parse_git_remote_url,
     repository::{
-        Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
-        CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
-        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        ArchiveCheckpoint, Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus,
+        CommitOptions, CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions,
+        FileHistoryChangedFileSets, GitCommitTemplate, GitRepository, InitialGraphCommitData,
+        LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode,
+        SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag,
+        is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -750,6 +751,7 @@ impl std::error::Error for WorktreeRemovalUncertain {
 
 struct WorktreeRemovalCheck {
     created_at: SystemTime,
+    checkpoint: ArchiveCheckpoint,
     can_remove: Box<dyn FnOnce(&App) -> bool>,
 }
 
@@ -9608,6 +9610,21 @@ impl Repository {
         self.edit_ref(ref_name, None)
     }
 
+    pub fn delete_local_ref_if_matches(
+        &mut self,
+        ref_name: String,
+        expected_commit: String,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.send_job("delete_ref_if_matches", None, move |repo, _| async move {
+            let RepositoryState::Local(LocalRepositoryState { backend, .. }) = repo else {
+                anyhow::bail!("deleting an archive ref by commit requires a local repository");
+            };
+            backend
+                .delete_ref_if_matches(ref_name, expected_commit)
+                .await
+        })
+    }
+
     pub fn repair_worktrees(&mut self) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         self.send_job("repair_worktrees", None, move |repo, _cx| async move {
@@ -9652,6 +9669,25 @@ impl Repository {
         )
     }
 
+    pub fn create_local_archive_checkpoint(
+        &mut self,
+    ) -> oneshot::Receiver<Result<ArchiveCheckpoint>> {
+        self.send_job(
+            "create_archive_checkpoint",
+            None,
+            move |repo, _cx| async move {
+                match repo {
+                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                        backend.capture_archive_checkpoint().await
+                    }
+                    RepositoryState::Remote(_) => {
+                        anyhow::bail!("a local archive checkpoint requires a local worktree")
+                    }
+                }
+            },
+        )
+    }
+
     pub fn restore_archive_checkpoint(
         &mut self,
         staged_sha: String,
@@ -9684,6 +9720,25 @@ impl Repository {
         )
     }
 
+    pub fn finish_local_archive_restore(
+        &mut self,
+        checkpoint: ArchiveCheckpoint,
+        branch_name: Option<String>,
+    ) -> oneshot::Receiver<Result<Option<String>>> {
+        self.send_job(
+            "finish_local_archive_restore",
+            None,
+            move |repo, _| async move {
+                let RepositoryState::Local(LocalRepositoryState { backend, .. }) = repo else {
+                    anyhow::bail!("a local archive restore requires a local worktree");
+                };
+                backend
+                    .finish_local_archive_restore(checkpoint, branch_name)
+                    .await
+            },
+        )
+    }
+
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
         self.remove_worktree_with_check(path, force, None)
     }
@@ -9692,6 +9747,7 @@ impl Repository {
         &mut self,
         path: PathBuf,
         created_at: SystemTime,
+        checkpoint: ArchiveCheckpoint,
         can_remove: impl FnOnce(&App) -> bool + 'static,
     ) -> oneshot::Receiver<Result<()>> {
         self.remove_worktree_with_check(
@@ -9699,6 +9755,7 @@ impl Repository {
             true,
             Some(WorktreeRemovalCheck {
                 created_at,
+                checkpoint,
                 can_remove: Box::new(can_remove),
             }),
         )
@@ -9720,9 +9777,26 @@ impl Repository {
                     RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
                         let guarded = check.is_some();
                         if let Some(check) = check {
+                            let WorktreeRemovalCheck {
+                                created_at: expected_created_at,
+                                checkpoint,
+                                can_remove,
+                            } = check;
                             let created_at = backend.worktree_created_at(path.clone()).await?;
-                            if created_at.is_some_and(|created_at| created_at != check.created_at)
-                                || !cx.update(|cx| (check.can_remove)(cx))
+                            if created_at
+                                .is_some_and(|created_at| created_at != expected_created_at)
+                                || (created_at.is_some()
+                                    && !backend
+                                        .worktree_matches_archive_checkpoint(
+                                            path.clone(),
+                                            checkpoint,
+                                        )
+                                        .await
+                                        .context(
+                                            "failed to verify the archived worktree contents",
+                                        )?)
+                                || backend.worktree_created_at(path.clone()).await? != created_at
+                                || !cx.update(|cx| can_remove(cx))
                             {
                                 return Err(WorktreeRemovalVetoed.into());
                             }
@@ -9757,7 +9831,10 @@ impl Repository {
                                 )
                                 .await
                                 .with_context(|| {
-                                    format!("failed to delete worktree directory '{}'", path.display())
+                                    format!(
+                                        "failed to delete worktree directory '{}'",
+                                        path.display()
+                                    )
                                 });
                             if let Err(error) = result {
                                 if guarded {

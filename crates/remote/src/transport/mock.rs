@@ -53,7 +53,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use util::paths::{PathStyle, RemotePathBuf};
@@ -72,6 +72,7 @@ pub struct MockRemoteConnection {
     message_interceptors: parking_lot::Mutex<Option<MessageInterceptors>>,
     path_style: parking_lot::Mutex<PathStyle>,
     reported_options: parking_lot::Mutex<Option<RemoteConnectionOptions>>,
+    run_git_locally: AtomicBool,
     pub(crate) proxy_tx: parking_lot::Mutex<
         Option<
             mpsc::UnboundedSender<(
@@ -155,6 +156,13 @@ impl MockConnection {
         *Self::pending(options, cx).path_style.lock() = path_style;
     }
 
+    /// Runs Git commands on the test host when the mock server uses real repositories.
+    pub fn run_git_locally(options: &RemoteConnectionOptions, cx: &mut App) {
+        Self::pending(options, cx)
+            .run_git_locally
+            .store(true, Ordering::Relaxed);
+    }
+
     /// Makes the connection report `reported` as its options, as a real connection reports the
     /// options it was opened with, such as a saved SSH connection.
     pub fn report_connection_options(
@@ -229,6 +237,7 @@ impl MockConnection {
             message_interceptors: parking_lot::Mutex::new(None),
             path_style: parking_lot::Mutex::new(PathStyle::local()),
             reported_options: parking_lot::Mutex::new(None),
+            run_git_locally: AtomicBool::new(false),
             proxy_tx: Default::default(),
             proxy_exit_code: Default::default(),
         });
@@ -266,10 +275,21 @@ impl RemoteConnection for MockRemoteConnection {
         program: Option<String>,
         args: &[String],
         env: &HashMap<String, String>,
-        _working_dir: Option<String>,
-        _port_forward: Option<(u16, String, u16)>,
+        working_dir: Option<String>,
+        port_forward: Option<(u16, String, u16)>,
         interactive: Interactive,
     ) -> Result<CommandTemplate> {
+        if self.run_git_locally.load(Ordering::Relaxed) && program.as_deref() == Some("git") {
+            anyhow::ensure!(
+                working_dir.is_none() && port_forward.is_none() && interactive == Interactive::No,
+                "mock Git only supports direct noninteractive commands"
+            );
+            return Ok(CommandTemplate {
+                program: "git".into(),
+                args: args.to_vec(),
+                env: env.clone(),
+            });
+        }
         let shell_program = program.unwrap_or_else(|| "sh".to_string());
         let mut shell_args = Vec::new();
         match interactive {
