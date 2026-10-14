@@ -5,22 +5,23 @@ use std::sync::Arc;
 use crate::agent_connection_store::AgentConnectionStore;
 
 use crate::thread_metadata_store::{
-    ThreadId, ThreadMetadata, ThreadMetadataStore, worktree_info_from_thread_paths,
+    ArchiveCleanupTarget, ThreadId, ThreadMetadata, ThreadMetadataStore,
+    worktree_info_from_thread_paths,
 };
 use crate::{Agent, ArchiveSelectedThread, RemoveSelectedThread};
 
 use agent::ThreadStore;
-use agent_client_protocol::v2::schema as acp;
 use agent_settings::AgentSettings;
+use anyhow::Context as _;
 use chrono::{DateTime, Datelike as _, Local, NaiveDate, TimeDelta, Utc};
 use collections::HashMap;
 use editor::Editor;
 use fs::Fs;
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
-    AnyElement, App, Context, Decorations, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, ListState, Render, SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
-    list, prelude::*, px,
+    AnyElement, App, AsyncApp, Context, Decorations, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, ListState, Render, SharedString, Subscription, Task, TaskExt,
+    WeakEntity, Window, list, prelude::*, px,
 };
 use itertools::Itertools as _;
 use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
@@ -32,7 +33,8 @@ use platform_title_bar::{
     SidebarWindowControls, TitleBarSettings, apply_title_bar_insets, sidebar_header_height,
     traffic_light_drag_area,
 };
-use project::{AgentId, AgentServerStore};
+use project::AgentServerStore;
+use remote::RemoteConnectionOptions;
 use settings::Settings as _;
 use theme::ActiveTheme;
 use ui::{
@@ -42,8 +44,8 @@ use ui::{
 use util::ResultExt;
 use util::paths::PathExt;
 use workspace::{
-    CloseWindow, ModalView, PathList, RecentWorkspace, SerializedWorkspaceLocation, Workspace,
-    WorkspaceDb, WorkspaceId, dedupe_recent_workspaces,
+    CloseWindow, ModalView, PathList, RecentWorkspace, SerializedWorkspaceLocation, Toast,
+    Workspace, WorkspaceDb, WorkspaceId, dedupe_recent_workspaces, notifications::NotificationId,
 };
 
 use zed_actions::agents_sidebar::FocusSidebarFilter;
@@ -155,6 +157,7 @@ pub struct ThreadsArchiveView {
     agent_connection_store: WeakEntity<AgentConnectionStore>,
     agent_server_store: WeakEntity<AgentServerStore>,
     restoring: HashSet<ThreadId>,
+    deleting: HashSet<ThreadId>,
     archived_thread_ids: HashSet<ThreadId>,
     archived_branch_names: HashMap<ThreadId, HashMap<PathBuf, String>>,
     _load_branch_names_task: Task<()>,
@@ -229,6 +232,7 @@ impl ThreadsArchiveView {
             agent_connection_store,
             agent_server_store,
             restoring: HashSet::default(),
+            deleting: HashSet::default(),
             archived_thread_ids: HashSet::default(),
             archived_branch_names: HashMap::default(),
             _load_branch_names_task: Task::ready(()),
@@ -439,13 +443,16 @@ impl ThreadsArchiveView {
         self.archive_thread(thread.thread_id, cx);
     }
 
-    fn unarchive_thread(
+    pub(crate) fn unarchive_thread(
         &mut self,
         thread: ThreadMetadata,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restoring.contains(&thread.thread_id) {
+        if self.refuse_archive_cleanup_pending(thread.thread_id, cx) {
+            return;
+        }
+        if self.restoring.contains(&thread.thread_id) || self.deleting.contains(&thread.thread_id) {
             return;
         }
 
@@ -458,6 +465,29 @@ impl ThreadsArchiveView {
         self.selection = None;
         self.reset_filter_editor_text(window, cx);
         cx.emit(ThreadsArchiveViewEvent::Activate { thread });
+    }
+
+    fn refuse_archive_cleanup_pending(&self, thread_id: ThreadId, cx: &mut App) -> bool {
+        if !ThreadMetadataStore::global(cx)
+            .read(cx)
+            .is_archive_cleanup_pending(thread_id)
+        {
+            return false;
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                struct ArchiveCleanupPending;
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<ArchiveCleanupPending>(),
+                        "This thread is pending permanent deletion. Choose Delete Thread to retry.",
+                    )
+                    .autohide(),
+                    cx,
+                );
+            })
+            .ok();
+        true
     }
 
     fn show_project_picker_for_thread(
@@ -689,7 +719,9 @@ impl ThreadsArchiveView {
                         }
                     }));
 
-                if is_restoring {
+                if self.deleting.contains(&thread.thread_id) {
+                    base.status(AgentThreadStatus::Running).into_any_element()
+                } else if is_restoring {
                     base.status(AgentThreadStatus::Running)
                         .action_slot(
                             IconButton::new("cancel-restore", IconName::Close)
@@ -726,17 +758,9 @@ impl ThreadsArchiveView {
                                 }
                             })
                             .on_click({
-                                let agent = thread.agent_id.clone();
                                 let thread_id = thread.thread_id;
-                                let session_id = thread.session_id.clone();
                                 cx.listener(move |this, _, _, cx| {
-                                    this.preserve_selection_on_next_update = true;
-                                    this.delete_thread(
-                                        thread_id,
-                                        session_id.clone(),
-                                        agent.clone(),
-                                        cx,
-                                    );
+                                    this.request_delete_thread(thread_id, cx);
                                     cx.stop_propagation();
                                 })
                             }),
@@ -800,59 +824,169 @@ impl ThreadsArchiveView {
             return;
         };
 
-        self.preserve_selection_on_next_update = true;
-        self.delete_thread(
-            thread.thread_id,
-            thread.session_id.clone(),
-            thread.agent_id.clone(),
-            cx,
-        );
+        self.request_delete_thread(thread.thread_id, cx);
+    }
+
+    fn request_delete_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(task) = self.delete_thread(thread_id, cx) {
+            task.detach_and_log_err(cx);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_delete_thread(
+        &mut self,
+        thread_id: ThreadId,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<anyhow::Result<()>>> {
+        self.delete_thread(thread_id, cx)
     }
 
     fn delete_thread(
         &mut self,
         thread_id: ThreadId,
-        session_id: Option<acp::SessionId>,
-        agent: AgentId,
         cx: &mut Context<Self>,
-    ) {
-        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx));
-
-        let agent = Agent::from(agent);
-
-        let Some(agent_connection_store) = self.agent_connection_store.upgrade() else {
-            return;
+    ) -> Option<Task<anyhow::Result<()>>> {
+        if self.restoring.contains(&thread_id) || self.deleting.contains(&thread_id) {
+            return None;
+        }
+        let store = ThreadMetadataStore::global(cx);
+        store.read(cx).entry(thread_id)?;
+        let agent_connection_store = self.agent_connection_store.clone();
+        let Some(deletion) = store.update(cx, |store, cx| {
+            store.start_archive_cleanup(
+                thread_id,
+                async move |target, cx| {
+                    Self::delete_archived_session(target, agent_connection_store, cx).await
+                },
+                cx,
+            )
+        }) else {
+            self.show_delete_error("Another window is restoring or deleting this thread.", cx);
+            return None;
         };
-        let fs = <dyn Fs>::global(cx);
-
-        let task = agent_connection_store.update(cx, |store, cx| {
-            store
-                .request_connection(agent.clone(), agent.server(fs, ThreadStore::global(cx)), cx)
-                .read(cx)
-                .wait_for_connection()
-        });
-        cx.spawn(async move |_this, cx| {
-            crate::thread_worktree_archive::cleanup_thread_archived_worktrees(thread_id, cx).await;
-
-            let state = task.await?;
-            let task = cx.update(|cx| {
-                if let Some(session_id) = &session_id {
-                    if let Some(list) = state
-                        .connection
-                        .session_list(cx)
-                        .filter(|list| list.supports_delete())
-                    {
-                        list.delete_session(session_id, cx)
-                    } else {
-                        Task::ready(Ok(()))
-                    }
-                } else {
-                    Task::ready(Ok(()))
+        self.deleting.insert(thread_id);
+        self.preserve_selection_on_next_update = true;
+        cx.notify();
+        Some(cx.spawn(async move |this, cx| {
+            let result = deletion.await;
+            this.update(cx, |this, cx| {
+                this.deleting.remove(&thread_id);
+                if let Err(error) = &result {
+                    this.show_delete_error(
+                        &format!("Could not delete archived thread: {error:#}"),
+                        cx,
+                    );
                 }
-            });
-            task.await
-        })
-        .detach_and_log_err(cx);
+                cx.notify();
+            })
+            .ok();
+            result
+        }))
+    }
+
+    async fn delete_archived_session(
+        target: ArchiveCleanupTarget,
+        connection_store: WeakEntity<AgentConnectionStore>,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<()> {
+        let Some(session_id) = target.session_id else {
+            return Ok(());
+        };
+        let agent = Agent::from(target.agent_id);
+        if agent.is_native() {
+            let thread_store = cx
+                .update(|cx| ThreadStore::try_global(cx))
+                .context("The Zed Agent thread store is unavailable")?;
+            thread_store
+                .update(cx, |store, cx| store.delete_thread(session_id.clone(), cx))
+                .await?;
+            thread_store.read_with(cx, |store, _| store.reload_task()).await;
+            // A stale native cache can feed this session back into metadata migration.
+            anyhow::ensure!(
+                thread_store.read_with(cx, |store, _| {
+                    store.thread_from_session_id(&session_id).is_none()
+                }),
+                "Could not refresh the Zed Agent thread store after deletion"
+            );
+            return Ok(());
+        }
+
+        let connection = connection_store
+            .update(cx, |store, cx| {
+                let project = store.project().read(cx);
+                let saved_connection = target
+                    .remote_connection
+                    .map(|options| {
+                        recent_projects::restore_project_group_connection_options(options, cx)
+                    })
+                    .transpose()?;
+                let live_connection = project.remote_connection_options(cx);
+                anyhow::ensure!(
+                    !project.is_disconnected(cx)
+                        && (saved_connection.is_some() || project.is_local())
+                        && project::same_remote_identity_and_engine(
+                            saved_connection.as_ref(),
+                            live_connection,
+                        ),
+                    "The session owner is unavailable in this workspace. Open the owning workspace and retry"
+                );
+                if let (
+                    Some(RemoteConnectionOptions::Ssh(saved)),
+                    Some(RemoteConnectionOptions::Ssh(live)),
+                ) = (saved_connection.as_ref(), live_connection)
+                {
+                    anyhow::ensure!(
+                        workspace::matches_ssh_route(live, saved),
+                        "The session owner's SSH route is not active in this workspace"
+                    );
+                }
+                let thread_store = ThreadStore::try_global(cx)
+                    .context("The Zed Agent thread store is unavailable")?;
+                let server = agent.server(<dyn Fs>::global(cx), thread_store);
+                Ok::<_, anyhow::Error>(
+                    store
+                        .request_connection(agent, server, cx)
+                        .read(cx)
+                        .wait_for_connection(),
+                )
+            })
+            .context("The workspace that owns the agent connection is unavailable")??
+            .await?;
+        let deletion = cx.update(|cx| {
+            anyhow::ensure!(
+                connection_store.upgrade().is_some(),
+                "The workspace that owns the agent connection is unavailable"
+            );
+            // Without a session list, the connection exposes no session deletion API.
+            Ok::<_, anyhow::Error>(
+                connection
+                    .connection
+                    .session_list(cx)
+                    .filter(|list| list.supports_delete())
+                    .map(|list| list.delete_session(&session_id, cx)),
+            )
+        })?;
+        if let Some(deletion) = deletion {
+            deletion.await?;
+        }
+        Ok(())
+    }
+
+    fn show_delete_error(&self, message: &str, cx: &mut App) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                struct DeleteArchivedThreadError;
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<DeleteArchivedThreadError>(),
+                        message.to_owned(),
+                    )
+                    .autohide(),
+                    cx,
+                );
+            })
+            .ok();
     }
 
     fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1246,14 +1380,20 @@ impl ProjectPickerDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        self.thread.worktree_paths =
-            super::thread_metadata_store::WorktreePaths::from_folder_paths(&paths);
-        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-            store.update_working_directories(self.thread.thread_id, paths, cx);
-        });
-
+        let thread_id = self.thread.thread_id;
         self.archive_view
             .update(cx, |view, cx| {
+                let store = ThreadMetadataStore::global(cx);
+                if view.refuse_archive_cleanup_pending(thread_id, cx)
+                    || store.read(cx).entry(thread_id).is_none()
+                {
+                    return;
+                }
+                self.thread.worktree_paths =
+                    super::thread_metadata_store::WorktreePaths::from_folder_paths(&paths);
+                store.update(cx, |store, cx| {
+                    store.update_working_directories(thread_id, paths, cx)
+                });
                 view.selection = None;
                 view.reset_filter_editor_text(window, cx);
                 cx.emit(ThreadsArchiveViewEvent::Activate {
@@ -1787,8 +1927,12 @@ async fn load_project_picker_workspaces(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use db::sqlez::statement::Statement;
-    use std::path::Path;
+    use crate::thread_metadata_store::TestMetadataDbName;
+    use agent_client_protocol::v2::schema as acp;
+    use agent_servers::{AgentServer as _, FakeAcpAgentServer};
+    use db::sqlez::{connection::Connection, statement::Statement};
+    use project::Project;
+    use std::{path::Path, rc::Rc};
     use util::path;
 
     #[test]
@@ -2036,6 +2180,81 @@ mod tests {
         assert_eq!(
             row_counts,
             [(51, 51), (100, 100), (100, 100), (100, 100), (100, 0)]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_delete_archived_acp_v1_thread_without_session_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::test_support::init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (store, db_name) = cx.update(|cx| {
+            <dyn Fs>::set_global(fs, cx);
+            ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            (
+                ThreadMetadataStore::global(cx),
+                TestMetadataDbName::global(cx),
+            )
+        });
+        store.read_with(cx, |store, _| store.reload_task()).await;
+
+        let connections = cx.new(|cx| AgentConnectionStore::new(project, cx));
+        let server = Rc::new(FakeAcpAgentServer::new());
+        let agent = Agent::from(server.agent_id());
+        let entry = connections.update(cx, |store, cx| {
+            store.request_connection(agent.clone(), server, cx)
+        });
+        let connected = entry
+            .read_with(cx, |entry, _| entry.wait_for_connection())
+            .await
+            .expect("ACP v1 agent should connect");
+        assert!(cx.update(|cx| connected.connection.session_list(cx).is_none()));
+
+        let thread_id = ThreadId::new();
+        store.update(cx, |store, cx| {
+            store.save(
+                ThreadMetadata {
+                    thread_id,
+                    session_id: Some(acp::SessionId::new("archived-session")),
+                    agent_id: agent.id(),
+                    title: Some("Archived ACP v1 thread".into()),
+                    title_override: None,
+                    updated_at: Utc::now(),
+                    created_at: None,
+                    interacted_at: None,
+                    worktree_paths: Default::default(),
+                    remote_connection: None,
+                    archived: true,
+                },
+                cx,
+            );
+        });
+        let view = cx.add_window(|window, cx| {
+            ThreadsArchiveView::new(
+                WeakEntity::new_invalid(),
+                connections.downgrade(),
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, _, cx| view.delete_thread(thread_id, cx))
+            .unwrap()
+            .expect("archived thread should be deletable")
+            .await
+            .expect("an ACP v1 agent without a session list should allow metadata-only deletion");
+        assert!(store.read_with(cx, |store, _| store.entry(thread_id).is_none()));
+        let db = Connection::open_memory(Some(&db_name));
+        assert_eq!(
+            db.select_row_bound::<ThreadId, ThreadId>(
+                "SELECT thread_id FROM sidebar_threads WHERE thread_id = ?1",
+            )
+            .unwrap()(thread_id)
+            .unwrap(),
+            None,
         );
     }
 

@@ -704,37 +704,47 @@ impl Pane {
             toolbar.focus_changed(true, window, cx);
         });
 
+        if !self.resolve_direct_focus(window, cx)
+            && let Some(active_item) = self.active_item()
+            && let Some(focused) = window.focused(cx)
+            && !self.context_menu_focused(window, cx)
+        {
+            self.last_focus_handle_by_item
+                .insert(active_item.item_id(), focused.downgrade());
+        }
+    }
+
+    /// Forwards focus when this pane itself is directly focused to its active item or welcome page.
+    pub fn resolve_direct_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.focus_handle.is_focused(window) {
+            return false;
+        }
         if let Some(active_item) = self.active_item() {
-            if self.focus_handle.is_focused(window) {
-                // Schedule a redraw next frame, so that the focus changes below take effect
-                cx.on_next_frame(window, |_, _, cx| {
-                    cx.notify();
-                });
+            // Schedule a redraw next frame, so that the focus changes below take effect
+            cx.on_next_frame(window, |_, _, cx| {
+                cx.notify();
+            });
 
-                // Pane was focused directly. We need to either focus a view inside the active item,
-                // or focus the active item itself
-                if let Some(weak_last_focus_handle) =
-                    self.last_focus_handle_by_item.get(&active_item.item_id())
-                    && let Some(focus_handle) = weak_last_focus_handle.upgrade()
-                {
-                    focus_handle.focus(window, cx);
-                    return;
-                }
-
-                active_item.item_focus_handle(cx).focus(window, cx);
-            } else if let Some(focused) = window.focused(cx)
-                && !self.context_menu_focused(window, cx)
+            // Pane was focused directly. We need to either focus a view inside the active item,
+            // or focus the active item itself
+            if let Some(weak_last_focus_handle) =
+                self.last_focus_handle_by_item.get(&active_item.item_id())
+                && let Some(focus_handle) = weak_last_focus_handle.upgrade()
             {
-                self.last_focus_handle_by_item
-                    .insert(active_item.item_id(), focused.downgrade());
+                focus_handle.focus(window, cx);
+                return true;
             }
-        } else if self.should_display_welcome_page
+
+            active_item.item_focus_handle(cx).focus(window, cx);
+            return true;
+        }
+        if self.should_display_welcome_page
             && let Some(welcome_page) = self.welcome_page.as_ref()
         {
-            if self.focus_handle.is_focused(window) {
-                welcome_page.read(cx).focus_handle(cx).focus(window, cx);
-            }
+            welcome_page.read(cx).focus_handle(cx).focus(window, cx);
+            return true;
         }
+        false
     }
 
     pub fn context_menu_focused(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
