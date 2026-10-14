@@ -16,7 +16,10 @@ use settings::Settings;
 use util::{ResultExt, paths::PathStyle};
 use workspace::{AppState, MultiWorkspace, Workspace};
 
-use crate::thread_metadata_store::{ArchivedGitWorktree, ThreadId, ThreadMetadataStore};
+use crate::{
+    terminal_thread_metadata_store::terminal_remote_route_is_known,
+    thread_metadata_store::{ArchivedGitWorktree, ThreadId, ThreadMetadataStore},
+};
 
 /// The plan for archiving a single git worktree root.
 ///
@@ -74,6 +77,67 @@ pub struct AffectedProject {
     pub worktree_id: WorktreeId,
 }
 
+#[derive(Clone, Copy)]
+pub enum RootRemovalStage {
+    Detach,
+    Delete,
+}
+
+pub fn same_archive_route(
+    left: Option<&RemoteConnectionOptions>,
+    right: Option<&RemoteConnectionOptions>,
+) -> bool {
+    if left.map(RemoteConnectionOptions::identity) != right.map(RemoteConnectionOptions::identity)
+        || !terminal_remote_route_is_known(left)
+        || !terminal_remote_route_is_known(right)
+    {
+        return false;
+    }
+    match (left, right) {
+        (Some(RemoteConnectionOptions::Ssh(left)), Some(RemoteConnectionOptions::Ssh(right))) => {
+            left.args.as_deref().unwrap_or_default() == right.args.as_deref().unwrap_or_default()
+                && left.port_forwards.as_deref().unwrap_or_default()
+                    == right.port_forwards.as_deref().unwrap_or_default()
+        }
+        (
+            Some(RemoteConnectionOptions::Docker(left)),
+            Some(RemoteConnectionOptions::Docker(right)),
+        ) => left.name == right.name && left.use_podman == right.use_podman,
+        _ => true,
+    }
+}
+
+/// A legacy terminal may still own this root even if it did not store its route.
+pub fn terminal_may_own_archive_route(
+    terminal: Option<&RemoteConnectionOptions>,
+    root: Option<&RemoteConnectionOptions>,
+) -> bool {
+    same_archive_route(terminal, root)
+        || (!terminal_remote_route_is_known(terminal)
+            && terminal.map(RemoteConnectionOptions::identity)
+                == root.map(RemoteConnectionOptions::identity))
+}
+
+impl RootPlan {
+    pub fn matches_target(&self, other: &Self) -> bool {
+        self.root_path == other.root_path
+            && self.main_repo_path == other.main_repo_path
+            && self.worktree_repo == other.worktree_repo
+            && self.branch_name == other.branch_name
+            && self.recorded_created_at == other.recorded_created_at
+            && same_archive_route(
+                self.remote_connection.as_ref(),
+                other.remote_connection.as_ref(),
+            )
+            && self.affected_projects.len() == other.affected_projects.len()
+            && self.affected_projects.iter().all(|target| {
+                other.affected_projects.iter().any(|candidate| {
+                    target.project == candidate.project && target.worktree_id == candidate.worktree_id
+                })
+            })
+    }
+}
+
 fn archived_worktree_ref_name(id: i64) -> String {
     format!("refs/archived-worktrees/{}", id)
 }
@@ -121,9 +185,10 @@ pub fn build_root_plan(
         .iter()
         .filter_map(|workspace| {
             let project = workspace.read(cx).project().clone();
-            if project.read(cx).remote_connection_identity(cx)
-                != remote_connection.map(|o| o.identity())
-            {
+            if !same_archive_route(
+                project.read(cx).remote_connection_options(cx),
+                remote_connection,
+            ) {
                 return None;
             }
             let worktree = project
@@ -145,12 +210,10 @@ pub fn build_root_plan(
     let linked_repo = workspaces
         .iter()
         .filter(|workspace| {
-            workspace
-                .read(cx)
-                .project()
-                .read(cx)
-                .remote_connection_identity(cx)
-                == remote_connection.map(|o| o.identity())
+            same_archive_route(
+                workspace.read(cx).project().read(cx).remote_connection_options(cx),
+                remote_connection,
+            )
         })
         .flat_map(|workspace| {
             workspace
@@ -214,27 +277,38 @@ pub fn build_root_plan(
 /// first detaches the worktree from every [`AffectedProject`], waits for
 /// each project to fully release it, then asks the main repository to
 /// delete the worktree directory. If the git removal fails, the worktree
-/// is re-added to each project via [`rollback_root`].
-pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
-    verify_created_by_zed(&root, cx).await?;
+/// is re-added to each project via [`rollback_root`]. A veto returns
+/// `Ok(false)` and leaves the worktree in place.
+pub async fn remove_root(
+    root: &RootPlan,
+    can_remove: impl Fn(&RootPlan, RootRemovalStage, &App) -> bool,
+    cx: &mut AsyncApp,
+) -> Result<bool> {
+    verify_created_by_zed(root, cx).await?;
 
-    let release_tasks: Vec<_> = root
-        .affected_projects
-        .iter()
-        .map(|affected| {
-            let project = affected.project.clone();
-            let worktree_id = affected.worktree_id;
-            project.update(cx, |project, cx| {
-                let wait = project.wait_for_worktree_release(worktree_id, cx);
-                project.remove_worktree(worktree_id, cx);
-                wait
-            })
+    let release_tasks = cx.update(|cx| {
+        can_remove(root, RootRemovalStage::Detach, cx).then(|| {
+            root.affected_projects
+                .iter()
+                .map(|affected| {
+                    let worktree_id = affected.worktree_id;
+                    affected.project.update(cx, |project, cx| {
+                        let wait = project.wait_for_worktree_release(worktree_id, cx);
+                        project.remove_worktree(worktree_id, cx);
+                        wait
+                    })
+                })
+                .collect()
         })
-        .collect();
+    });
+    let Some(release_tasks) = release_tasks else {
+        return Ok(false);
+    };
 
-    if let Err(error) = remove_root_after_worktree_removal(&root, release_tasks, cx).await {
-        rollback_root(&root, cx).await;
-        return Err(error);
+    let result = remove_root_after_worktree_removal(root, release_tasks, can_remove, cx).await;
+    if !matches!(&result, Ok(true)) {
+        rollback_root(root, cx).await;
+        return result;
     }
 
     // The worktree is gone, so its registry record is now stale. If the
@@ -251,7 +325,7 @@ pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
     .await
     .log_err();
 
-    Ok(())
+    Ok(true)
 }
 
 /// Confirms that the worktree on disk is still the one Zed created, by
@@ -307,8 +381,9 @@ async fn verify_created_by_zed(root: &RootPlan, cx: &mut AsyncApp) -> Result<()>
 async fn remove_root_after_worktree_removal(
     root: &RootPlan,
     release_tasks: Vec<Task<Result<()>>>,
+    can_remove: impl Fn(&RootPlan, RootRemovalStage, &App) -> bool,
     cx: &mut AsyncApp,
-) -> Result<()> {
+) -> Result<bool> {
     for task in release_tasks {
         if let Err(error) = task.await {
             log::error!("Failed waiting for worktree release: {error:#}");
@@ -324,9 +399,14 @@ async fn remove_root_after_worktree_removal(
     // need to touch the filesystem here. For remote projects that cleanup
     // runs on the headless server via the `GitRemoveWorktree` RPC, which is
     // the only code path with access to the remote machine's filesystem.
-    let receiver = repo.update(cx, |repo: &mut Repository, _cx| {
-        repo.remove_worktree(root.root_path.clone(), true)
+    let receiver = cx.update(|cx| {
+        can_remove(root, RootRemovalStage::Delete, cx).then(|| {
+            repo.update(cx, |repo, _cx| repo.remove_worktree(root.root_path.clone(), true))
+        })
     });
+    let Some(receiver) = receiver else {
+        return Ok(false);
+    };
     let result = receiver
         .await
         .map_err(|_| anyhow!("git worktree metadata cleanup was canceled"))?;
@@ -335,7 +415,7 @@ async fn remove_root_after_worktree_removal(
     // alive until the repo removes the worktree
     drop(project);
     result.context("git worktree metadata cleanup failed")?;
-    Ok(())
+    Ok(true)
 }
 
 /// Finds a live `Repository` entity for the given path, or creates a temporary
@@ -348,7 +428,7 @@ async fn remove_root_after_worktree_removal(
 /// a `Project::local`; for remote paths we build a `Project::remote` through
 /// the connection pool (reusing the existing SSH transport), which requires
 /// the caller to pass the matching `RemoteConnectionOptions` so we only match
-/// and fall back onto projects that share the same remote identity. The
+/// and fall back onto projects that share the same remote route. The
 /// caller keeps the returned `Entity<Project>` alive for the duration of the
 /// git operations, then drops it.
 ///
@@ -371,9 +451,10 @@ async fn find_or_create_repository(
             .into_iter()
             .filter_map(|workspace| {
                 let project = workspace.read(cx).project().clone();
-                if project.read(cx).remote_connection_identity(cx)
-                    != remote_connection_owned.as_ref().map(|o| o.identity())
-                {
+                if !same_archive_route(
+                    project.read(cx).remote_connection_options(cx),
+                    remote_connection_owned.as_ref(),
+                ) {
                     return None;
                 }
 
@@ -405,6 +486,10 @@ async fn find_or_create_repository(
     // remote project. Each RemoteClient gets its own server-side headless
     // project, so there are no RPC routing conflicts with other projects.
     let temp_project = if let Some(connection) = remote_connection_owned {
+        anyhow::ensure!(
+            terminal_remote_route_is_known(Some(&connection)),
+            "cannot open repository without a known remote route"
+        );
         let remote_client = cx
             .update(|cx| {
                 if !remote::has_active_connection(&connection, cx) {
@@ -553,7 +638,10 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
         store
             .entries()
             .filter(|thread| {
-                thread
+                same_archive_route(
+                    thread.remote_connection.as_ref(),
+                    root.remote_connection.as_ref(),
+                ) && thread
                     .folder_paths()
                     .paths()
                     .iter()
@@ -966,6 +1054,36 @@ mod tests {
     use settings::SettingsStore;
     use std::time::Duration;
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn test_archive_route_matches_ssh_arguments_and_rejects_unknown_targets() {
+        let unknown = remote::SshConnectionOptions {
+            host: "work.example".into(),
+            username: Some("dev".into()),
+            port: Some(22),
+            ..Default::default()
+        };
+        let direct = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            args: Some(Vec::new()),
+            ..unknown.clone()
+        });
+        let first = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            args: Some(vec!["-J".into(), "jump-a".into()]),
+            ..unknown.clone()
+        });
+        let second = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            args: Some(vec!["-J".into(), "jump-b".into()]),
+            ..unknown.clone()
+        });
+        let unknown = RemoteConnectionOptions::Ssh(unknown);
+        assert_eq!(first.identity(), second.identity());
+        assert!(!same_archive_route(Some(&first), Some(&second)));
+        assert!(!terminal_may_own_archive_route(Some(&first), Some(&second)));
+        assert!(same_archive_route(Some(&first), Some(&first)));
+        assert!(same_archive_route(Some(&direct), Some(&direct)));
+        assert!(!same_archive_route(Some(&unknown), Some(&direct)));
+        assert!(terminal_may_own_archive_route(Some(&unknown), Some(&direct)));
+    }
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1438,8 +1556,10 @@ mod tests {
         );
 
         // Remove the root.
-        let task = cx.update(|cx| cx.spawn(async move |cx| remove_root(root, cx).await));
-        task.await.expect("remove_root should succeed");
+        let task = cx.update(|cx| {
+            cx.spawn(async move |cx| remove_root(&root, |_, _, _| true, cx).await)
+        });
+        assert!(task.await.expect("remove_root should succeed"));
 
         cx.run_until_parked();
 
@@ -1534,9 +1654,13 @@ mod tests {
         // remove_root should still succeed — fs.remove_dir with
         // ignore_if_not_exists handles NotFound, and git worktree remove
         // handles a missing working tree directory.
-        let task = cx.update(|cx| cx.spawn(async move |cx| remove_root(root, cx).await));
-        task.await
-            .expect("remove_root should succeed even when directory is already gone");
+        let task = cx.update(|cx| {
+            cx.spawn(async move |cx| remove_root(&root, |_, _, _| true, cx).await)
+        });
+        assert!(
+            task.await
+                .expect("remove_root should succeed even when directory is already gone")
+        );
     }
 
     #[gpui::test]
@@ -1616,7 +1740,9 @@ mod tests {
             })
             .expect("should produce a root plan while the record exists");
 
-        let task = cx.update(|cx| cx.spawn(async move |cx| remove_root(root, cx).await));
+        let task = cx.update(|cx| {
+            cx.spawn(async move |cx| remove_root(&root, |_, _, _| true, cx).await)
+        });
         let error = task
             .await
             .expect_err("remove_root should refuse to delete a recreated worktree");
@@ -1719,7 +1845,9 @@ mod tests {
         let worktree_path = Path::new("/worktrees/project/feature/project");
         fs.set_remove_dir_error(worktree_path, "simulated remove_dir failure".to_string());
 
-        let task = cx.update(|cx| cx.spawn(async move |cx| remove_root(root, cx).await));
+        let task = cx.update(|cx| {
+            cx.spawn(async move |cx| remove_root(&root, |_, _, _| true, cx).await)
+        });
         let result = task.await;
 
         assert!(
