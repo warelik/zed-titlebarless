@@ -1264,7 +1264,7 @@ impl BaseView {
 pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
-    workspace_id: Option<WorkspaceId>,
+    workspace_id: Rc<Cell<Option<WorkspaceId>>>,
     user_store: Entity<UserStore>,
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
@@ -1325,7 +1325,7 @@ enum TerminalSelectMode {
 
 impl AgentPanel {
     fn serialize(&mut self, cx: &mut App) {
-        let Some(workspace_id) = self.workspace_id else {
+        let Some(workspace_id) = self.workspace_id.get() else {
             return;
         };
 
@@ -1664,7 +1664,7 @@ impl AgentPanel {
         let project = workspace.project();
         let language_registry = project.read(cx).languages().clone();
         let client = workspace.client().clone();
-        let workspace_id = workspace.database_id();
+        let workspace_id = workspace.database_id_handle();
         let workspace = workspace.weak_handle();
 
         let context_server_registry =
@@ -2497,7 +2497,7 @@ impl AgentPanel {
         let terminal_working_directory = working_directory.clone();
         let init_command = Self::terminal_init_command(run_init_command, cx);
         let workspace = self.workspace.clone();
-        let workspace_id = self.workspace_id;
+        let workspace_id = self.workspace_id.clone();
         let project = self.project.downgrade();
 
         let recovery_metadata = TerminalThreadMetadata {
@@ -2643,7 +2643,7 @@ impl AgentPanel {
                                     let mut view = TerminalView::new(
                                         terminal,
                                         workspace.clone(),
-                                        workspace_id,
+                                        workspace_id.get(),
                                         project.clone(),
                                         window,
                                         cx,
@@ -2705,8 +2705,14 @@ impl AgentPanel {
                 cx.notify();
                 let terminal_for_init_command = terminal.clone();
                 let terminal_view = cx.new(|cx| {
-                    let mut view =
-                        TerminalView::new(terminal, workspace, workspace_id, project, window, cx);
+                    let mut view = TerminalView::new(
+                        terminal,
+                        workspace,
+                        workspace_id.get(),
+                        project,
+                        window,
+                        cx,
+                    );
                     view.set_show_workspace_actions(false, cx);
                     view
                 });
@@ -5509,7 +5515,7 @@ impl AgentPanel {
     }
 
     pub fn workspace_id(&self) -> Option<WorkspaceId> {
-        self.workspace_id
+        self.workspace_id.get()
     }
 
     pub fn retained_threads(&self) -> &HashMap<ThreadId, Entity<ConversationView>> {
@@ -5989,6 +5995,14 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            if store.read(cx).is_archive_cleanup_pending(thread_id) {
+                Self::show_deferred_toast(
+                    &self.workspace,
+                    "This thread is pending deletion. Retry Delete in thread history.",
+                    cx,
+                );
+                return;
+            }
             store.update(cx, |store, cx| {
                 store.unarchive(thread_id, cx);
             });
@@ -8311,7 +8325,11 @@ impl Render for AgentPanel {
                         .id("terminal-metadata-load-error")
                         .p_2()
                         .flex_shrink_0()
-                        .child(Label::new(error).size(LabelSize::Small).color(Color::Warning)),
+                        .child(
+                            Label::new(error)
+                                .size(LabelSize::Small)
+                                .color(Color::Warning),
+                        ),
                 )
             })
             .children(self.render_new_user_onboarding(window, cx))
@@ -8655,7 +8673,7 @@ impl AgentPanel {
             let mut view = TerminalView::new(
                 terminal,
                 self.workspace.clone(),
-                self.workspace_id,
+                self.workspace_id.get(),
                 self.project.downgrade(),
                 window,
                 cx,
@@ -11730,15 +11748,22 @@ mod tests {
 
         cx.update(|window, cx| {
             assert!(workspace::threads_sidebar_in_agent_panel(cx));
-            assert!(sidebar.update(cx, |sidebar, cx| {
-                workspace::Sidebar::agent_panel_tab_rows(sidebar, cx)
-            }).is_some(), "the provider must offer rows just as the production sidebar does");
+            assert!(
+                sidebar
+                    .update(cx, |sidebar, cx| {
+                        workspace::Sidebar::agent_panel_tab_rows(sidebar, cx)
+                    })
+                    .is_some(),
+                "the provider must offer rows just as the production sidebar does"
+            );
             assert!(
                 !AgentPanel::shows_sidebar_tab_rows(window, cx),
                 "empty tab rows must not replace the active entry toolbar"
             );
-            assert!(AgentPanel::sidebar_tab_rows(window, cx).is_none(),
-                "the rendering path must reject replacement rows without an active project group");
+            assert!(
+                AgentPanel::sidebar_tab_rows(window, cx).is_none(),
+                "the rendering path must reject replacement rows without an active project group"
+            );
         });
         let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
             cx.new(|cx| AgentPanel::new(workspace, window, cx))

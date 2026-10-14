@@ -1,6 +1,9 @@
 use std::{
+    collections::VecDeque,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
+    time::SystemTime,
 };
 
 use agent::{ThreadStore, ZED_AGENT_ID};
@@ -12,6 +15,7 @@ use db::{
     kvp::KeyValueStore,
     sqlez::{
         bindable::{Bind, Column},
+        connection::Connection,
         domain::Domain,
         statement::Statement,
         thread_safe_connection::ThreadSafeConnection,
@@ -20,12 +24,13 @@ use db::{
 };
 use fs::Fs;
 use futures::{FutureExt, future::Shared, lock::Mutex};
-use gpui::{AppContext as _, Entity, Global, Subscription, Task, TaskExt};
+use gpui::{AppContext as _, AsyncApp, Entity, Global, Subscription, Task, TaskExt};
 pub use project::WorktreePaths;
 use project::{AgentId, delta_checkout_short_name, linked_worktree_short_name};
+use release_channel::ReleaseChannel;
 use remote::RemoteConnectionOptions;
 use ui::{App, Context, SharedString, ThreadItemWorktreeInfo, WorktreeKind};
-use util::{ResultExt as _, paths::PathStyle};
+use util::{ResultExt as _, path_list::SerializedPathList, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
 
 use crate::DEFAULT_THREAD_TITLE;
@@ -60,20 +65,102 @@ impl Column for ThreadId {
 const THREAD_REMOTE_CONNECTION_MIGRATION_KEY: &str = "thread-metadata-remote-connection-backfill";
 const THREAD_ID_MIGRATION_KEY: &str = "thread-metadata-thread-id-backfill";
 
-/// List all sidebar thread metadata from an arbitrary SQLite connection.
-///
-/// This is used to read thread metadata from another release channel's
-/// database without opening a full `ThreadSafeConnection`.
-pub(crate) fn list_thread_metadata_from_connection(
-    connection: &db::sqlez::connection::Connection,
-) -> anyhow::Result<Vec<ThreadMetadata>> {
-    match connection.select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY) {
-        Ok(mut list_thread_metadata) => list_thread_metadata(),
-        // Thread import reads the database of another release channel, whose migrations may not have added `delta_clones` yet.
-        Err(_) => connection
-            .select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_DELTA_CLONES)?(
-        ),
+fn sidebar_thread_columns(connection: &Connection, schema: &str) -> anyhow::Result<Vec<String>> {
+    connection.select_bound::<&str, String>(
+        "SELECT name FROM pragma_table_info('sidebar_threads', ?1)",
+    )?(schema)
+}
+
+fn importable_threads_filter(columns: &[String]) -> &'static str {
+    if columns.iter().any(|name| name == "archive_cleanup_pending") {
+        "WHERE archive_cleanup_pending = 0"
+    } else {
+        ""
     }
+}
+
+/// Read importable sidebar thread metadata without migrating the other channel's database.
+pub(crate) fn list_thread_metadata_from_connection(
+    connection: &Connection,
+) -> anyhow::Result<Vec<ThreadMetadata>> {
+    // Use one read snapshot so a concurrent migration cannot add the marker between queries.
+    connection.with_savepoint("list_importable_threads", || {
+        let columns = sidebar_thread_columns(connection, "main")?;
+        let delta_clones = if columns.iter().any(|name| name == "delta_clones") {
+            "delta_clones"
+        } else {
+            "NULL"
+        };
+        let filter = importable_threads_filter(&columns);
+        connection.select::<ThreadMetadata>(&format!(
+            "SELECT thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, \
+             folder_paths, folder_paths_order, archived, main_worktree_paths, \
+             main_worktree_paths_order, remote_connection, title_override, {delta_clones} \
+             FROM sidebar_threads {filter} ORDER BY updated_at DESC"
+        ))?()
+    })
+}
+
+pub(crate) fn has_importable_thread_metadata(
+    connection: &Connection,
+) -> anyhow::Result<bool> {
+    connection.with_savepoint("has_importable_threads", || {
+        let columns = sidebar_thread_columns(connection, "main")?;
+        let filter = importable_threads_filter(&columns);
+        Ok(connection
+            .select_row::<bool>(&format!("SELECT 1 FROM sidebar_threads {filter} LIMIT 1"))?()
+            .unwrap_or(false))
+    })
+}
+
+fn foreign_pending_native_sessions(
+    database_dir: &Path,
+    current_channel: ReleaseChannel,
+) -> anyhow::Result<HashSet<Arc<str>>> {
+    let mut session_ids = HashSet::default();
+    for channel in ReleaseChannel::ALL {
+        if channel == current_channel || channel == ReleaseChannel::Dev {
+            continue;
+        }
+        let database_path = db::db_path(database_dir, channel);
+        let metadata = match database_path.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", database_path.display()));
+            }
+        };
+        anyhow::ensure!(
+            metadata.is_file(),
+            "{} is not a database file",
+            database_path.display()
+        );
+        session_ids.extend(read_pending_native_sessions(&database_path).with_context(|| {
+            format!("read pending native sessions from {}", database_path.display())
+        })?);
+    }
+    Ok(session_ids)
+}
+
+fn read_pending_native_sessions(database_path: &Path) -> anyhow::Result<Vec<Arc<str>>> {
+    let mut uri = url::Url::from_file_path(database_path)
+        .map_err(|()| anyhow::anyhow!("could not make a SQLite file URI"))?;
+    uri.set_query(Some("mode=ro"));
+    // A named memory database enables URI options; ATTACH propagates open errors.
+    let connection =
+        Connection::open_memory(Some(&format!("native_migration_{}", uuid::Uuid::new_v4())));
+    connection.exec_bound::<&str>("ATTACH DATABASE ?1 AS foreign_threads")?(uri.as_str())?;
+    connection.with_savepoint("pending_native_sessions", || {
+        let columns = sidebar_thread_columns(&connection, "foreign_threads")?;
+        if !columns.iter().any(|name| name == "archive_cleanup_pending") {
+            return Ok(Vec::new());
+        }
+        connection.select_bound::<&str, Arc<str>>(
+            "SELECT session_id FROM foreign_threads.sidebar_threads \
+             WHERE archive_cleanup_pending = 1 AND session_id IS NOT NULL \
+             AND (agent_id IS NULL OR agent_id = ?1)",
+        )?(ZED_AGENT_ID.as_ref())
+    })
 }
 
 /// Run the `ThreadMetadataDb` migrations on a raw connection.
@@ -81,7 +168,7 @@ pub(crate) fn list_thread_metadata_from_connection(
 /// This is used in tests to set up the sidebar_threads schema in a
 /// temporary database.
 #[cfg(test)]
-pub(crate) fn run_thread_metadata_migrations(connection: &db::sqlez::connection::Connection) {
+pub(crate) fn run_thread_metadata_migrations(connection: &Connection) {
     connection
         .migrate(
             ThreadMetadataDb::NAME,
@@ -103,6 +190,11 @@ pub fn init(cx: &mut App) {
 ///
 /// TODO: Remove this after N weeks of shipping the sidebar
 fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
+    migrate_thread_metadata_in(paths::database_dir().clone(), cx)
+}
+
+fn migrate_thread_metadata_in(database_dir: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> {
+    let current_channel = ReleaseChannel::global(cx);
     let store = ThreadMetadataStore::global(cx);
     let db = store.read(cx).db.clone();
     let thread_store = ThreadStore::global(cx);
@@ -116,42 +208,74 @@ fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
         // `test_migration_awaits_thread_store_reload` pins this behavior.
         thread_store_ready.await;
 
-        let existing_list = db.list()?;
-        let existing_session_ids: HashSet<Arc<str>> = existing_list
-            .into_iter()
-            .filter_map(|m| m.session_id.map(|s| s.0))
-            .collect();
+        let scan_excluded_sessions = |cx: &AsyncApp| {
+            let database_dir = database_dir.clone();
+            let db = db.clone();
+            cx.background_spawn(async move {
+                let mut excluded = foreign_pending_native_sessions(&database_dir, current_channel)?;
+                excluded.extend(
+                    db.list()?
+                        .into_iter()
+                        .filter_map(|row| row.session_id.map(|id| id.0)),
+                );
+                anyhow::Ok(excluded)
+            })
+        };
+        let mut excluded = scan_excluded_sessions(cx).await?;
+        let has_candidates = thread_store.read_with(cx, |store, _cx| {
+            store.entry_ids().any(|id| !excluded.contains(&id.0))
+        });
+        if !has_candidates {
+            return anyhow::Ok(());
+        }
 
-        let mut to_migrate = thread_store.read_with(cx, |store, _cx| {
+        // The initial cache can still contain sessions another process deleted.
+        thread_store
+            .update(cx, |store, cx| {
+                store.reload(cx);
+                store.reload_task()
+            })
+            .await;
+        // Keep any pending marker we observed even if deletion has since removed it.
+        excluded.extend(scan_excluded_sessions(cx).await?);
+
+        let candidates = thread_store.read_with(cx, |store, _cx| {
             store
                 .entries()
-                .filter_map(|entry| {
-                    if existing_session_ids.contains(&entry.id.0) {
-                        return None;
-                    }
-
-                    Some(ThreadMetadata {
-                        thread_id: ThreadId::new(),
-                        session_id: Some(entry.id),
-                        agent_id: ZED_AGENT_ID.clone(),
-                        title: if entry.title.is_empty()
-                            || entry.title.as_ref() == DEFAULT_THREAD_TITLE
-                        {
-                            None
-                        } else {
-                            Some(entry.title)
-                        },
-                        title_override: None,
-                        updated_at: entry.updated_at,
-                        created_at: entry.created_at,
-                        interacted_at: None,
-                        worktree_paths: WorktreePaths::from_folder_paths(&entry.folder_paths),
-                        remote_connection: None,
-                        archived: true,
-                    })
-                })
+                .filter(|entry| !excluded.contains(&entry.id.0))
                 .collect::<Vec<_>>()
         });
+        // A failed reload can leave stale entries; check all payloads before writing metadata.
+        let mut to_migrate = Vec::with_capacity(candidates.len());
+        for entry in candidates {
+            if thread_store
+                .update(cx, |store, cx| store.load_thread(entry.id.clone(), cx))
+                .await
+                .with_context(|| {
+                    format!("load native session {} for metadata migration", entry.id.0)
+                })?
+                .is_none()
+            {
+                continue;
+            }
+            to_migrate.push(ThreadMetadata {
+                thread_id: ThreadId::new(),
+                session_id: Some(entry.id),
+                agent_id: ZED_AGENT_ID.clone(),
+                title: if entry.title.is_empty() || entry.title.as_ref() == DEFAULT_THREAD_TITLE {
+                    None
+                } else {
+                    Some(entry.title)
+                },
+                title_override: None,
+                updated_at: entry.updated_at,
+                created_at: entry.created_at,
+                interacted_at: None,
+                worktree_paths: WorktreePaths::from_folder_paths(&entry.folder_paths),
+                remote_connection: None,
+                archived: true,
+            });
+        }
 
         if to_migrate.is_empty() {
             return anyhow::Ok(());
@@ -238,7 +362,10 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
     let fs = <dyn Fs>::global(cx);
 
     cx.spawn(async move |cx| -> anyhow::Result<()> {
-        migration_task.await?;
+        let native_migration = migration_task.await;
+        if let Err(error) = &native_migration {
+            log::warn!("Failed to migrate native thread metadata: {error:#}");
+        }
 
         if kvp
             .read_kvp(THREAD_REMOTE_CONNECTION_MIGRATION_KEY)?
@@ -300,11 +427,13 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
             .then_some(store.update(cx, |store, cx| store.reload(cx)))
             .unwrap_or(Task::ready(()).shared());
 
-        kvp.write_kvp(
-            THREAD_REMOTE_CONNECTION_MIGRATION_KEY.to_string(),
-            "1".to_string(),
-        )
-        .await?;
+        if native_migration.is_ok() {
+            kvp.write_kvp(
+                THREAD_REMOTE_CONNECTION_MIGRATION_KEY.to_string(),
+                "1".to_string(),
+            )
+            .await?;
+        }
         reloaded_task.await;
 
         Ok(())
@@ -400,8 +529,7 @@ impl ThreadMetadata {
         &self,
         remote_connection: Option<&RemoteConnectionOptions>,
     ) -> bool {
-        self.remote_connection.as_ref().map(|o| o.identity())
-            == remote_connection.map(|o| o.identity())
+        project::same_remote_identity_and_engine(self.remote_connection.as_ref(), remote_connection)
     }
 }
 
@@ -506,11 +634,11 @@ pub struct ArchivedGitWorktree {
     pub id: i64,
     /// Absolute path to the directory of the worktree before it was deleted.
     /// Used when restoring, to put the recreated worktree back where it was.
-    /// If the path already exists on disk, the worktree is assumed to be
-    /// already restored and is used as-is.
     pub worktree_path: PathBuf,
     /// Path of the checkout created by a completed restore, if any.
     pub restored_path: Option<PathBuf>,
+    /// Creation time of that checkout's Git administration directory.
+    pub restored_created_at: Option<SystemTime>,
     /// Absolute path of the main repository ("main worktree") that owned this worktree.
     /// Used when restoring, to reattach the recreated worktree to the correct main repo.
     /// If the main repo isn't found on disk, unarchiving fails because we only store
@@ -520,8 +648,7 @@ pub struct ArchivedGitWorktree {
     /// Branch that was checked out in the worktree at archive time. `None` if
     /// the worktree was in detached HEAD state, which isn't supported in Zed, but
     /// could happen if the user made a detached one outside of Zed.
-    /// On restore, we try to switch to this branch. If that fails (e.g. it's
-    /// checked out elsewhere), we auto-generate a new one.
+    /// A local restore can rejoin this branch if it still points at the archived HEAD.
     pub branch_name: Option<String>,
     /// SHA of the WIP commit that captures files that were staged (but not yet
     /// committed) at the time of archiving. This commit can be empty if the
@@ -557,8 +684,27 @@ pub struct ThreadMetadataStore {
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     pending_thread_ops_tx: async_channel::Sender<DbRequest>,
     in_flight_archives: HashMap<ThreadId, (Shared<Task<()>>, async_channel::Sender<()>)>,
+    archive_restores: HashMap<ThreadId, Weak<()>>,
+    archive_cleanup_in_flight: HashMap<ThreadId, Weak<()>>,
+    archive_cleanup_pending: HashSet<ThreadId>,
     archived_worktree_locks: HashMap<i64, Weak<Mutex<()>>>,
     _db_operations_task: Task<()>,
+}
+
+struct ArchiveCleanupReservation {
+    _active: Arc<()>,
+}
+
+pub(crate) struct ArchiveCleanupTarget {
+    pub(crate) session_id: Option<acp::SessionId>,
+    pub(crate) agent_id: AgentId,
+    pub(crate) remote_connection: Option<RemoteConnectionOptions>,
+}
+
+/// Keeps permanent deletion from racing a restore, including in another window.
+#[derive(Clone)]
+pub struct ArchiveRestoreGuard {
+    _active: Arc<()>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -569,10 +715,37 @@ enum DbOperation {
 
 enum DbRequest {
     Deferred(DbOperation),
-    PersistRestoredPaths(
-        Vec<ThreadMetadata>,
-        futures::channel::oneshot::Sender<anyhow::Result<()>>,
-    ),
+    Reload(futures::channel::oneshot::Sender<()>),
+    MarkArchiveCleanupPending {
+        thread_id: ThreadId,
+        _reservation: Arc<()>,
+        result: futures::channel::oneshot::Sender<anyhow::Result<ArchiveCleanupTarget>>,
+    },
+    DeleteAfterArchiveCleanup {
+        thread_id: ThreadId,
+        _reservation: Arc<()>,
+        result: futures::channel::oneshot::Sender<anyhow::Result<()>>,
+    },
+    LinkArchive {
+        archived_worktree_id: i64,
+        worktree_path: PathBuf,
+        remote_connection: Option<RemoteConnectionOptions>,
+        thread_ids: Vec<ThreadId>,
+        result: futures::channel::oneshot::Sender<anyhow::Result<Vec<ThreadId>>>,
+    },
+    PersistRestoredPaths {
+        archive: ArchivedGitWorktree,
+        restored_path: PathBuf,
+        restored_created_at: Option<SystemTime>,
+        result: futures::channel::oneshot::Sender<anyhow::Result<()>>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArchivedWorktreeLink {
+    Missing,
+    ReleasedShared,
+    SoleOwner,
 }
 
 impl DbOperation {
@@ -718,36 +891,35 @@ impl ThreadMetadataStore {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
-        let db = self.db.clone();
-        self.reload_task.take();
-
-        let list_task = cx
-            .background_spawn(async move { db.list().context("Failed to fetch sidebar metadata") });
-
+        let (result, rx) = futures::channel::oneshot::channel();
+        self.pending_thread_ops_tx
+            .try_send(DbRequest::Reload(result))
+            .log_err();
         let reload_task = cx
-            .spawn(async move |this, cx| {
-                let Some(rows) = list_task.await.log_err() else {
-                    return;
-                };
-
-                this.update(cx, |this, cx| {
-                    this.threads.clear();
-                    this.threads_by_paths.clear();
-                    this.threads_by_main_paths.clear();
-                    this.threads_by_session.clear();
-
-                    for row in rows {
-                        this.cache_thread_metadata(row);
-                    }
-                    this.is_loaded = true;
-
-                    cx.notify();
-                })
-                .ok();
+            .background_spawn(async move {
+                rx.await.log_err();
             })
             .shared();
         self.reload_task = Some(reload_task.clone());
         reload_task
+    }
+
+    fn apply_reload(&mut self, rows: Vec<(ThreadMetadata, bool)>, cx: &mut Context<Self>) {
+        self.threads.clear();
+        self.threads_by_paths.clear();
+        self.threads_by_main_paths.clear();
+        self.threads_by_session.clear();
+        self.archive_cleanup_pending.clear();
+
+        for (mut row, pending) in rows {
+            if pending {
+                self.archive_cleanup_pending.insert(row.thread_id);
+                row.archived = true;
+            }
+            self.cache_thread_metadata(row);
+        }
+        self.is_loaded = true;
+        cx.notify();
     }
 
     pub fn save_all(&mut self, metadata: Vec<ThreadMetadata>, cx: &mut Context<Self>) {
@@ -825,6 +997,9 @@ impl ThreadMetadataStore {
     }
 
     fn save_internal(&mut self, metadata: ThreadMetadata) {
+        if self.is_archive_cleanup_pending(metadata.thread_id) {
+            return;
+        }
         self.update_cached_thread(metadata.clone());
         self.pending_thread_ops_tx
             .try_send(DbRequest::Deferred(DbOperation::Upsert(metadata)))
@@ -860,6 +1035,9 @@ impl ThreadMetadataStore {
         work_dirs: PathList,
         cx: &mut Context<Self>,
     ) {
+        if self.is_archive_cleanup_pending(thread_id) {
+            return;
+        }
         if let Some(thread) = self.threads.get(&thread_id) {
             debug_assert!(
                 !thread.archived,
@@ -930,6 +1108,9 @@ impl ThreadMetadataStore {
         archive_job: Option<(Task<()>, async_channel::Sender<()>)>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_archive_cleanup_pending(thread_id) {
+            return;
+        }
         self.update_archived(thread_id, true, cx);
 
         if let Some((task, cancel)) = archive_job {
@@ -941,9 +1122,149 @@ impl ThreadMetadataStore {
     }
 
     pub fn unarchive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if self.is_archive_cleanup_pending(thread_id) {
+            log::warn!("Cannot unarchive {thread_id:?} while permanent deletion is pending");
+            return;
+        }
         self.update_archived(thread_id, false, cx);
         // Dropping the Sender triggers cancellation in the background task.
         self.in_flight_archives.remove(&thread_id);
+    }
+
+    pub fn is_archive_cleanup_pending(&self, thread_id: ThreadId) -> bool {
+        self.archive_cleanup_pending.contains(&thread_id)
+            || self
+                .archive_cleanup_in_flight
+                .get(&thread_id)
+                .is_some_and(|guard| guard.strong_count() > 0)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_archive_cleanup_pending_on_disk(
+        &self,
+        thread_id: ThreadId,
+    ) -> anyhow::Result<bool> {
+        Ok(self.db.select_row_bound::<ThreadId, bool>(
+            "SELECT archive_cleanup_pending FROM sidebar_threads WHERE thread_id = ?1",
+        )?(thread_id)?
+        .unwrap_or(false))
+    }
+
+    pub fn begin_archive_restore(&mut self, thread_id: ThreadId) -> Option<ArchiveRestoreGuard> {
+        self.archive_restores
+            .retain(|_, guard| guard.strong_count() > 0);
+        if self.is_archive_cleanup_pending(thread_id)
+            || self.archive_restores.contains_key(&thread_id)
+        {
+            return None;
+        }
+        let active = Arc::new(());
+        self.archive_restores
+            .insert(thread_id, Arc::downgrade(&active));
+        Some(ArchiveRestoreGuard { _active: active })
+    }
+
+    fn try_begin_archive_cleanup(
+        &mut self,
+        thread_id: ThreadId,
+    ) -> Option<ArchiveCleanupReservation> {
+        self.archive_cleanup_in_flight
+            .retain(|_, guard| guard.strong_count() > 0);
+        if !self.threads.contains_key(&thread_id)
+            || self
+                .archive_restores
+                .get(&thread_id)
+                .is_some_and(|guard| guard.strong_count() > 0)
+            || self.archive_cleanup_in_flight.contains_key(&thread_id)
+        {
+            return None;
+        }
+        let active = Arc::new(());
+        self.archive_cleanup_in_flight
+            .insert(thread_id, Arc::downgrade(&active));
+        Some(ArchiveCleanupReservation { _active: active })
+    }
+
+    pub(crate) fn start_archive_cleanup(
+        &mut self,
+        thread_id: ThreadId,
+        delete_session: impl AsyncFnOnce(ArchiveCleanupTarget, &mut AsyncApp) -> anyhow::Result<()>
+            + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<anyhow::Result<()>>> {
+        let reservation = self.try_begin_archive_cleanup(thread_id)?;
+        let pending_archive = self.cancel_pending_archive(thread_id);
+        let store = cx.entity();
+        Some(cx.spawn(async move |_this, cx| {
+            if let Some(pending_archive) = pending_archive {
+                pending_archive.await;
+            }
+            let target = store
+                .read_with(cx, |store, cx| {
+                    store.mark_archive_cleanup_pending(thread_id, &reservation, cx)
+                })
+                .await?;
+            crate::thread_worktree_archive::cleanup_thread_archived_worktrees(
+                thread_id,
+                target.remote_connection.as_ref(),
+                cx,
+            )
+            .await?;
+            delete_session(target, cx).await?;
+            store
+                .read_with(cx, |store, cx| {
+                    store.delete_after_archive_cleanup(thread_id, &reservation, cx)
+                })
+                .await
+        }))
+    }
+
+    fn mark_archive_cleanup_pending(
+        &self,
+        thread_id: ThreadId,
+        reservation: &ArchiveCleanupReservation,
+        cx: &App,
+    ) -> Task<anyhow::Result<ArchiveCleanupTarget>> {
+        let (result, rx) = futures::channel::oneshot::channel();
+        if self
+            .pending_thread_ops_tx
+            .try_send(DbRequest::MarkArchiveCleanupPending {
+                thread_id,
+                _reservation: reservation._active.clone(),
+                result,
+            })
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("thread metadata writer closed")));
+        }
+        cx.background_spawn(async move {
+            rx.await
+                .context("thread metadata writer dropped the cleanup marker result")?
+        })
+    }
+
+    fn delete_after_archive_cleanup(
+        &self,
+        thread_id: ThreadId,
+        reservation: &ArchiveCleanupReservation,
+        cx: &App,
+    ) -> Task<anyhow::Result<()>> {
+        let (result, rx) = futures::channel::oneshot::channel();
+        if self
+            .pending_thread_ops_tx
+            .try_send(DbRequest::DeleteAfterArchiveCleanup {
+                thread_id,
+                _reservation: reservation._active.clone(),
+                result,
+            })
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("thread metadata writer closed")));
+        }
+        cx.background_spawn(async move {
+            rx.await
+                .context("thread metadata writer dropped the archive deletion result")?
+        })
     }
 
     pub fn cleanup_completed_archive(&mut self, thread_id: ThreadId) {
@@ -1049,53 +1370,29 @@ impl ThreadMetadataStore {
         }
     }
 
-    pub fn persist_restored_worktree_paths(
-        &mut self,
-        linked_thread_ids: &[ThreadId],
-        old_path: &Path,
+    pub(crate) fn persist_restored_worktree_paths(
+        &self,
+        archive: &ArchivedGitWorktree,
         restored_path: &Path,
-        cx: &mut Context<Self>,
+        restored_created_at: Option<SystemTime>,
+        cx: &App,
     ) -> Task<anyhow::Result<()>> {
-        if old_path == restored_path {
-            return Task::ready(Ok(()));
-        }
-        let mut threads = Vec::new();
-        for id in linked_thread_ids {
-            let Some(mut thread) = self.entry(*id).cloned() else {
-                continue;
-            };
-            if !thread.references_folder_path(old_path) {
-                continue;
-            }
-            let mut paths = thread.folder_paths().paths().to_vec();
-            for path in &mut paths {
-                if path.as_path() == old_path {
-                    *path = restored_path.to_path_buf();
-                }
-            }
-            let new_paths = PathList::new(&paths);
-            thread.worktree_paths = WorktreePaths::from_path_lists(
-                thread.main_worktree_paths().clone(),
-                new_paths.clone(),
-            )
-            .unwrap_or_else(|_| WorktreePaths::from_folder_paths(&new_paths));
-            // A previous write may have updated the cache before the database failed.
-            threads.push(thread);
-        }
-        let (tx, rx) = futures::channel::oneshot::channel();
+        let (result, rx) = futures::channel::oneshot::channel();
         if self
             .pending_thread_ops_tx
-            .try_send(DbRequest::PersistRestoredPaths(threads.clone(), tx))
+            .try_send(DbRequest::PersistRestoredPaths {
+                archive: archive.clone(),
+                restored_path: restored_path.to_path_buf(),
+                restored_created_at,
+                result,
+            })
             .is_err()
         {
             return Task::ready(Err(anyhow::anyhow!("thread metadata writer closed")));
         }
-        for thread in &threads {
-            self.update_cached_thread(thread.clone());
-        }
-        cx.notify();
         cx.background_spawn(async move {
-            rx.await.context("thread metadata writer dropped the restore result")?
+            rx.await
+                .context("thread metadata writer dropped the restore result")?
         })
     }
 
@@ -1138,6 +1435,9 @@ impl ThreadMetadataStore {
 
         let mut changed = false;
         for thread_id in thread_ids {
+            if self.is_archive_cleanup_pending(*thread_id) {
+                continue;
+            }
             if let Some(thread) = self.threads.get_mut(thread_id) {
                 let mut worktree_paths = thread.worktree_paths.clone();
                 mutate(&mut worktree_paths);
@@ -1215,6 +1515,34 @@ impl ThreadMetadataStore {
         })
     }
 
+    pub(crate) fn link_current_archive_owners(
+        &self,
+        archived_worktree_id: i64,
+        worktree_path: PathBuf,
+        remote_connection: Option<RemoteConnectionOptions>,
+        thread_ids: Vec<ThreadId>,
+        cx: &App,
+    ) -> Task<anyhow::Result<Vec<ThreadId>>> {
+        let (result, rx) = futures::channel::oneshot::channel();
+        if self
+            .pending_thread_ops_tx
+            .try_send(DbRequest::LinkArchive {
+                archived_worktree_id,
+                worktree_path,
+                remote_connection,
+                thread_ids,
+                result,
+            })
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("thread metadata writer closed")));
+        }
+        cx.background_spawn(async move {
+            rx.await
+                .context("thread metadata writer dropped the archive links result")?
+        })
+    }
+
     pub fn get_archived_worktrees_for_thread(
         &self,
         thread_id: ThreadId,
@@ -1222,6 +1550,16 @@ impl ThreadMetadataStore {
     ) -> Task<anyhow::Result<Vec<ArchivedGitWorktree>>> {
         let db = self.db.clone();
         cx.background_spawn(async move { db.get_archived_worktrees_for_thread(thread_id).await })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn archived_worktree_thread_ids(
+        &self,
+        id: i64,
+        cx: &App,
+    ) -> Task<anyhow::Result<Vec<ThreadId>>> {
+        let db = self.db.clone();
+        cx.background_spawn(async move { db.archived_worktree_thread_ids(id) })
     }
 
     pub fn archived_worktree_lock(&mut self, id: i64) -> Arc<Mutex<()>> {
@@ -1236,68 +1574,44 @@ impl ThreadMetadataStore {
         lock
     }
 
-    pub fn archived_worktree_thread_ids(
-        &self,
-        id: i64,
-        cx: &App,
-    ) -> Task<anyhow::Result<Vec<ThreadId>>> {
-        let db = self.db.clone();
-        cx.background_spawn(async move { db.archived_worktree_thread_ids(id) })
-    }
-
-    pub fn mark_archived_worktree_restored(
-        &self,
-        id: i64,
-        restored_path: PathBuf,
-        cx: &App,
-    ) -> Task<anyhow::Result<bool>> {
-        let db = self.db.clone();
-        cx.background_spawn(async move {
-            db.mark_archived_worktree_restored(id, restored_path).await
-        })
-    }
-
     pub fn delete_archived_worktree(&self, id: i64, cx: &App) -> Task<anyhow::Result<()>> {
         let db = self.db.clone();
         cx.background_spawn(async move { db.delete_archived_worktree(id).await })
     }
 
-    pub fn unlink_thread_from_all_archived_worktrees(
-        &self,
-        thread_id: ThreadId,
-        cx: &App,
-    ) -> Task<anyhow::Result<()>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_block_archive_delete(&self, cx: &App) -> Task<anyhow::Result<()>> {
         let db = self.db.clone();
         cx.background_spawn(async move {
-            db.unlink_thread_from_all_archived_worktrees(thread_id)
+            db.write(|conn| {
+                conn.exec(
+                    "CREATE TRIGGER block_archive_delete BEFORE DELETE ON archived_git_worktrees \
+                     BEGIN SELECT RAISE(ABORT, 'injected archive delete failure'); END",
+                )?()
+            })
+            .await
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_unblock_archive_delete(&self, cx: &App) -> Task<anyhow::Result<()>> {
+        let db = self.db.clone();
+        cx.background_spawn(async move {
+            db.write(|conn| conn.exec("DROP TRIGGER block_archive_delete")?())
                 .await
         })
     }
 
-    pub fn is_archived_worktree_referenced(
-        &self,
-        archived_worktree_id: i64,
-        cx: &App,
-    ) -> Task<anyhow::Result<bool>> {
-        let db = self.db.clone();
-        cx.background_spawn(async move {
-            db.is_archived_worktree_referenced(archived_worktree_id)
-                .await
-        })
-    }
-
-    /// Releases this thread's link only when another thread still owns the
-    /// archived worktree. A false result leaves the sole link in place so
-    /// ref cleanup can safely be retried after a transient failure.
-    pub fn release_archived_worktree_link_if_shared(
+    /// Keeps the sole link in place until ref deletion succeeds, so cleanup can be retried.
+    pub(crate) fn release_archived_worktree_link(
         &self,
         thread_id: ThreadId,
         archived_worktree_id: i64,
         cx: &App,
-    ) -> Task<anyhow::Result<bool>> {
+    ) -> Task<anyhow::Result<ArchivedWorktreeLink>> {
         let db = self.db.clone();
         cx.background_spawn(async move {
-            db.release_archived_worktree_link_if_shared(thread_id, archived_worktree_id)
+            db.release_archived_worktree_link(thread_id, archived_worktree_id)
                 .await
         })
     }
@@ -1321,6 +1635,22 @@ impl ThreadMetadataStore {
     }
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if self.is_archive_cleanup_pending(thread_id) {
+            return;
+        }
+        self.remove_cached_thread(thread_id, cx);
+        self.pending_thread_ops_tx
+            .try_send(DbRequest::Deferred(DbOperation::Delete(thread_id)))
+            .log_err();
+    }
+
+    fn remove_cached_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.uncache_thread(thread_id);
+        crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
+        cx.notify();
+    }
+
+    fn uncache_thread(&mut self, thread_id: ThreadId) {
         if let Some(thread) = self.threads.get(&thread_id) {
             if let Some(sid) = &thread.session_id {
                 self.threads_by_session.remove(sid);
@@ -1338,11 +1668,6 @@ impl ThreadMetadataStore {
             }
         }
         self.threads.remove(&thread_id);
-        self.pending_thread_ops_tx
-            .try_send(DbRequest::Deferred(DbOperation::Delete(thread_id)))
-            .log_err();
-        crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
-        cx.notify();
     }
 
     pub fn unarchived_draft_ids_matching(
@@ -1395,32 +1720,180 @@ impl ThreadMetadataStore {
         .detach();
 
         let (tx, rx) = async_channel::unbounded();
-        let _db_operations_task = cx.background_spawn({
+        let _db_operations_task = cx.spawn({
             let db = db.clone();
-            async move {
-                while let Ok(first_update) = rx.recv().await {
-                    let mut updates = vec![first_update];
-                    while let Ok(update) = rx.try_recv() {
-                        updates.push(update);
+            async move |this, cx| {
+                let mut updates = VecDeque::new();
+                let mut deferred = Vec::new();
+                loop {
+                    if updates.is_empty() {
+                        let Ok(request) = rx.recv().await else { break };
+                        updates.push_back(request);
+                        while let Ok(request) = rx.try_recv() {
+                            updates.push_back(request);
+                        }
                     }
-                    let mut deferred = Vec::new();
-                    for request in updates {
+                    while let Some(request) = updates.pop_front() {
                         match request {
                             DbRequest::Deferred(operation) => deferred.push(operation),
-                            DbRequest::PersistRestoredPaths(threads, result) => {
+                            DbRequest::Reload(result) => {
                                 Self::flush_db_operations(&db, std::mem::take(&mut deferred)).await;
-                                let outcome = async {
-                                    for thread in threads {
-                                        db.save(thread).await?;
-                                    }
-                                    anyhow::Ok(())
+                                let db = db.clone();
+                                let rows = cx
+                                    .background_spawn(async move {
+                                        db.list_with_archive_cleanup()
+                                            .context("Failed to fetch sidebar metadata")
+                                    })
+                                    .await;
+                                if let Some(rows) = rows.log_err() {
+                                    this.update(cx, |this, cx| {
+                                        this.apply_reload(rows, cx);
+                                        // Metadata edited while reading SQLite already changed the cache.
+                                        while let Ok(request) = rx.try_recv() {
+                                            updates.push_back(request);
+                                        }
+                                        for request in &updates {
+                                            if let DbRequest::Deferred(operation) = request {
+                                                match operation {
+                                                    DbOperation::Upsert(metadata) => {
+                                                        this.update_cached_thread(metadata.clone())
+                                                    }
+                                                    DbOperation::Delete(thread_id) => {
+                                                        this.uncache_thread(*thread_id)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .ok();
                                 }
-                                .await;
+                                let _ = result.send(());
+                            }
+                            DbRequest::MarkArchiveCleanupPending {
+                                thread_id,
+                                _reservation,
+                                result,
+                            } => {
+                                Self::flush_db_operations(&db, std::mem::take(&mut deferred)).await;
+                                let outcome = db
+                                    .mark_archive_cleanup_pending(thread_id)
+                                    .await
+                                    .and_then(|target| {
+                                        // Publish a committed marker even if the caller stopped waiting.
+                                        this.update(cx, |this, cx| {
+                                            this.archive_cleanup_pending.insert(thread_id);
+                                            let was_active = this
+                                                .threads
+                                                .get_mut(&thread_id)
+                                                .is_some_and(|thread| {
+                                                    let was_active = !thread.archived;
+                                                    thread.archived = true;
+                                                    was_active
+                                                });
+                                            if was_active {
+                                                cx.emit(ThreadMetadataStoreEvent::ThreadArchived(
+                                                    thread_id,
+                                                ));
+                                            }
+                                            cx.notify();
+                                        })?;
+                                        Ok(target)
+                                    });
+                                let _ = result.send(outcome);
+                            }
+                            DbRequest::DeleteAfterArchiveCleanup {
+                                thread_id,
+                                _reservation,
+                                result,
+                            } => {
+                                Self::flush_db_operations(&db, std::mem::take(&mut deferred)).await;
+                                let outcome = db
+                                    .delete_after_archive_cleanup(thread_id)
+                                    .await
+                                    .and_then(|()| {
+                                        this.update(cx, |this, cx| {
+                                            this.archive_cleanup_pending.remove(&thread_id);
+                                            this.remove_cached_thread(thread_id, cx);
+                                        })?;
+                                        Ok(())
+                                    });
+                                let _ = result.send(outcome);
+                            }
+                            DbRequest::LinkArchive {
+                                archived_worktree_id,
+                                worktree_path,
+                                remote_connection,
+                                thread_ids,
+                                result,
+                            } => {
+                                Self::flush_db_operations(&db, std::mem::take(&mut deferred)).await;
+                                let outcome = db
+                                    .link_current_archive_owners(
+                                        archived_worktree_id,
+                                        worktree_path,
+                                        remote_connection,
+                                        thread_ids,
+                                    )
+                                    .await;
+                                let _ = result.send(outcome);
+                            }
+                            DbRequest::PersistRestoredPaths {
+                                archive,
+                                restored_path,
+                                restored_created_at,
+                                result,
+                            } => {
+                                Self::flush_db_operations(&db, std::mem::take(&mut deferred)).await;
+                                let old_paths = archive.restore_source_paths(&restored_path);
+                                let outcome = db
+                                        .persist_restored_worktree_paths(
+                                            archive.clone(),
+                                            restored_path.clone(),
+                                            restored_created_at,
+                                        )
+                                        .await
+                                        .and_then(|thread_ids| {
+                                            this.update(cx, |this, cx| {
+                                                for thread_id in &thread_ids {
+                                                    if let Some(mut thread) =
+                                                        this.entry(*thread_id).cloned()
+                                                        && replace_thread_folder_path(
+                                                            &mut thread,
+                                                            &old_paths,
+                                                            &restored_path,
+                                                        )
+                                                    {
+                                                        this.update_cached_thread(thread);
+                                                    }
+                                                }
+                                                if !thread_ids.is_empty() {
+                                                    cx.notify();
+                                                }
+                                            })?;
+                                            // Writes queued while SQLite was committing still contain the old path.
+                                            while let Ok(request) = rx.try_recv() {
+                                                updates.push_back(request);
+                                            }
+                                            for request in &mut updates {
+                                                if let DbRequest::Deferred(DbOperation::Upsert(
+                                                    thread,
+                                                )) = request
+                                                    && thread_ids.contains(&thread.thread_id)
+                                                {
+                                                    replace_thread_folder_path(
+                                                        thread,
+                                                        &old_paths,
+                                                        &restored_path,
+                                                    );
+                                                }
+                                            }
+                                            Ok(())
+                                        });
                                 let _ = result.send(outcome);
                             }
                         }
                     }
-                    Self::flush_db_operations(&db, deferred).await;
+                    Self::flush_db_operations(&db, std::mem::take(&mut deferred)).await;
                 }
             }
         });
@@ -1436,6 +1909,9 @@ impl ThreadMetadataStore {
             conversation_subscriptions: HashMap::default(),
             pending_thread_ops_tx: tx,
             in_flight_archives: HashMap::default(),
+            archive_restores: HashMap::default(),
+            archive_cleanup_in_flight: HashMap::default(),
+            archive_cleanup_pending: HashSet::default(),
             archived_worktree_locks: HashMap::default(),
             _db_operations_task,
         };
@@ -1664,15 +2140,31 @@ impl Domain for ThreadMetadataDb {
             ALTER TABLE sidebar_threads ADD COLUMN title_override TEXT;
         ),
         sql!(ALTER TABLE archived_git_worktrees ADD COLUMN restored_path TEXT),
+        sql!(ALTER TABLE archived_git_worktrees ADD COLUMN restored_created_at TEXT),
         sql!(
             ALTER TABLE sidebar_threads ADD COLUMN delta_clones TEXT;
         ),
+        sql!(ALTER TABLE sidebar_threads ADD COLUMN archive_cleanup_pending INTEGER NOT NULL DEFAULT 0),
     ];
+
+    // Upstream recorded `delta_clones` as its twelfth step, where this fork keeps its own steps.
+    fn relocate_migration(index: usize, _proposed: &str, _stored: &str) -> Option<usize> {
+        if index != 11 {
+            return None;
+        }
+        Self::delta_clones_migration_index()
+    }
 }
 
 db::static_connection!(ThreadMetadataDb, []);
 
 impl ThreadMetadataDb {
+    fn delta_clones_migration_index() -> Option<usize> {
+        Self::MIGRATIONS
+            .iter()
+            .position(|migration| migration.contains("delta_clones"))
+    }
+
     #[allow(dead_code)]
     pub fn list_ids(&self) -> anyhow::Result<Vec<ThreadId>> {
         self.select::<ThreadId>(
@@ -1687,17 +2179,20 @@ impl ThreadMetadataDb {
         FROM sidebar_threads \
         ORDER BY updated_at DESC";
 
-    const LIST_QUERY_WITHOUT_DELTA_CLONES: &str = "SELECT thread_id, session_id, agent_id, \
-        title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, \
-        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, NULL \
-        FROM sidebar_threads \
-        ORDER BY updated_at DESC";
-
     /// List all sidebar thread metadata, ordered by updated_at descending.
     ///
     /// Only returns threads that have a `session_id`.
     pub fn list(&self) -> anyhow::Result<Vec<ThreadMetadata>> {
         self.select::<ThreadMetadata>(Self::LIST_QUERY)?()
+    }
+
+    const LIST_WITH_ARCHIVE_CLEANUP_QUERY: &str = "SELECT thread_id, session_id, agent_id, title, \
+        updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, \
+        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, \
+        delta_clones, archive_cleanup_pending FROM sidebar_threads ORDER BY updated_at DESC";
+
+    fn list_with_archive_cleanup(&self) -> anyhow::Result<Vec<(ThreadMetadata, bool)>> {
+        self.select::<(ThreadMetadata, bool)>(Self::LIST_WITH_ARCHIVE_CLEANUP_QUERY)?()
     }
 
     /// Upsert metadata for a thread.
@@ -1761,7 +2256,8 @@ impl ThreadMetadataDb {
                            main_worktree_paths_order = excluded.main_worktree_paths_order, \
                            remote_connection = excluded.remote_connection, \
                            title_override = excluded.title_override, \
-                           delta_clones = excluded.delta_clones";
+                           delta_clones = excluded.delta_clones \
+                       WHERE sidebar_threads.archive_cleanup_pending = 0";
             let mut stmt = Statement::prepare(conn, sql)?;
             let mut i = stmt.bind(&thread_id, 1)?;
             i = stmt.bind(&session_id, i)?;
@@ -1783,11 +2279,59 @@ impl ThreadMetadataDb {
         .await
     }
 
+    async fn mark_archive_cleanup_pending(
+        &self,
+        thread_id: ThreadId,
+    ) -> anyhow::Result<ArchiveCleanupTarget> {
+        self.write(move |conn| {
+            conn.with_savepoint("mark_archive_cleanup_pending", || {
+                let mut stmt = conn.select_row_bound::<
+                    ThreadId,
+                    (bool, bool, Option<String>, Option<String>, Option<String>),
+                >(
+                    "UPDATE sidebar_threads SET archived = 1, archive_cleanup_pending = 1 \
+                     WHERE thread_id = ?1 \
+                     RETURNING archived, archive_cleanup_pending, session_id, agent_id, remote_connection",
+                )?;
+                let (_, _, session_id, agent_id, remote) = stmt(thread_id)?
+                    .filter(|(archived, pending, ..)| *archived && *pending)
+                    .context("thread metadata no longer available for archive cleanup")?;
+                Ok(ArchiveCleanupTarget {
+                    session_id: session_id.map(acp::SessionId::new),
+                    agent_id: agent_id
+                        .map(AgentId::new)
+                        .unwrap_or_else(|| ZED_AGENT_ID.clone()),
+                    remote_connection: remote
+                        .map(|json| serde_json::from_str(&json))
+                        .transpose()
+                        .context("deserialize archive cleanup remote connection")?,
+                })
+            })
+        })
+        .await
+    }
+
+    async fn delete_after_archive_cleanup(&self, thread_id: ThreadId) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            let mut delete = conn.select_row_bound::<ThreadId, ThreadId>(
+                "DELETE FROM sidebar_threads WHERE thread_id = ?1 AND archive_cleanup_pending = 1 \
+                 AND NOT EXISTS (SELECT 1 FROM thread_archived_worktrees WHERE thread_id = ?1) \
+                 RETURNING thread_id",
+            )?;
+            delete(thread_id)?
+                .context("thread metadata or checkpoint links changed during archive cleanup")?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Delete metadata for a single thread.
     pub async fn delete(&self, thread_id: ThreadId) -> anyhow::Result<()> {
         self.write(move |conn| {
-            let mut stmt =
-                Statement::prepare(conn, "DELETE FROM sidebar_threads WHERE thread_id = ?")?;
+            let mut stmt = Statement::prepare(
+                conn,
+                "DELETE FROM sidebar_threads WHERE thread_id = ?1 AND archive_cleanup_pending = 0",
+            )?;
             stmt.bind(&thread_id, 1)?;
             stmt.exec()
         })
@@ -1839,94 +2383,173 @@ impl ThreadMetadataDb {
         .await
     }
 
+    async fn link_current_archive_owners(
+        &self,
+        archived_worktree_id: i64,
+        worktree_path: PathBuf,
+        remote_connection: Option<RemoteConnectionOptions>,
+        thread_ids: Vec<ThreadId>,
+    ) -> anyhow::Result<Vec<ThreadId>> {
+        self.write(move |conn| {
+            conn.with_savepoint("link_current_archive_owners", || {
+                let mut owner = conn
+                    .select_row_bound::<ThreadId, (String, Option<String>, Option<String>)>(
+                        "SELECT folder_paths, folder_paths_order, remote_connection \
+                          FROM sidebar_threads WHERE thread_id = ?1 AND folder_paths IS NOT NULL \
+                            AND archive_cleanup_pending = 0",
+                    )?;
+                let mut link = conn.exec_bound::<(ThreadId, i64)>(
+                    "INSERT INTO thread_archived_worktrees(thread_id, archived_worktree_id) \
+                     VALUES (?1, ?2)",
+                )?;
+                let mut linked = Vec::new();
+                for thread_id in thread_ids {
+                    let Some((paths, order, remote)) = owner(thread_id)? else {
+                        continue;
+                    };
+                    let paths = PathList::deserialize(&SerializedPathList {
+                        paths,
+                        order: order.unwrap_or_default(),
+                    });
+                    let remote = remote
+                        .as_deref()
+                        .map(serde_json::from_str::<RemoteConnectionOptions>)
+                        .transpose()
+                        .context("deserialize archive owner remote connection")?;
+                    if paths.paths().contains(&worktree_path)
+                        && crate::thread_worktree_archive::same_archive_route(
+                            remote.as_ref(),
+                            remote_connection.as_ref(),
+                        )
+                    {
+                        link((thread_id, archived_worktree_id))?;
+                        linked.push(thread_id);
+                    }
+                }
+                Ok(linked)
+            })
+        })
+        .await
+    }
+
     pub async fn get_archived_worktrees_for_thread(
         &self,
         thread_id: ThreadId,
     ) -> anyhow::Result<Vec<ArchivedGitWorktree>> {
         self.select_bound::<ThreadId, ArchivedGitWorktree>(
-            "SELECT a.id, a.worktree_path, a.main_repo_path, a.branch_name, a.staged_commit_hash, a.unstaged_commit_hash, a.original_commit_hash, a.restored_path \
+            "SELECT a.id, a.worktree_path, a.main_repo_path, a.branch_name, a.staged_commit_hash, a.unstaged_commit_hash, a.original_commit_hash, a.restored_path, a.restored_created_at \
              FROM archived_git_worktrees a \
              JOIN thread_archived_worktrees t ON a.id = t.archived_worktree_id \
              WHERE t.thread_id = ?1 ORDER BY a.id",
         )?(thread_id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn archived_worktree_thread_ids(&self, id: i64) -> anyhow::Result<Vec<ThreadId>> {
         self.select_bound::<i64, ThreadId>(
             "SELECT thread_id FROM thread_archived_worktrees WHERE archived_worktree_id = ?1",
         )?(id)
     }
 
-    pub async fn mark_archived_worktree_restored(
+    async fn persist_restored_worktree_paths(
         &self,
-        id: i64,
+        archive: ArchivedGitWorktree,
         restored_path: PathBuf,
-    ) -> anyhow::Result<bool> {
-        let restored_path = restored_path
-            .to_str()
-            .context("restored worktree path is not UTF-8")?
-            .to_owned();
+        restored_created_at: Option<SystemTime>,
+    ) -> anyhow::Result<HashSet<ThreadId>> {
         self.write(move |conn| {
-            let mut stmt = Statement::prepare(
-                conn,
-                "UPDATE archived_git_worktrees SET restored_path = ?1 \
-                 WHERE id = ?2 AND (restored_path IS NULL OR restored_path = ?1) \
-                 RETURNING id",
-            )?;
-            let next = stmt.bind(&restored_path, 1)?;
-            stmt.bind(&id, next)?;
-            Ok(stmt.maybe_row::<i64>()?.is_some())
+            conn.with_savepoint("persist_restored_worktree_paths", || {
+                let restored_path_str = restored_path
+                    .to_str()
+                    .context("restored worktree path is not UTF-8")?;
+                let expected_path = archive
+                    .restored_path
+                    .as_deref()
+                    .map(|path| path.to_str().context("recorded worktree path is not UTF-8"))
+                    .transpose()?;
+                let expected_created_at = archive
+                    .restored_created_at
+                    .map(|time| DateTime::<Utc>::from(time).to_rfc3339());
+                let restored_created_at =
+                    restored_created_at.map(|time| DateTime::<Utc>::from(time).to_rfc3339());
+                let mut stmt = Statement::prepare(
+                    conn,
+                    "UPDATE archived_git_worktrees SET restored_path = ?1, restored_created_at = ?2 \
+                     WHERE id = ?3 AND restored_path IS ?4 AND restored_created_at IS ?5 \
+                     RETURNING id",
+                )?;
+                let next = stmt.bind(&restored_path_str, 1)?;
+                let next = stmt.bind(&restored_created_at, next)?;
+                let next = stmt.bind(&archive.id, next)?;
+                let next = stmt.bind(&expected_path, next)?;
+                stmt.bind(&expected_created_at, next)?;
+                anyhow::ensure!(
+                    stmt.maybe_row::<i64>()?.is_some(),
+                    "archived worktree changed while restoring its checkpoint",
+                );
+                drop(stmt);
+
+                let old_paths = archive.restore_source_paths(&restored_path);
+                let rows = conn
+                    .select_bound::<i64, (ThreadId, Option<String>, Option<String>, Option<String>)>(
+                        "SELECT s.thread_id, s.folder_paths, s.folder_paths_order, s.delta_clones \
+                         FROM sidebar_threads s JOIN thread_archived_worktrees t ON s.thread_id = t.thread_id \
+                         WHERE t.archived_worktree_id = ?1",
+                    )?(archive.id)?;
+                let mut affected_threads = HashSet::default();
+                let mut update = conn.exec_bound::<(String, String, Option<String>, ThreadId)>(
+                    "UPDATE sidebar_threads SET folder_paths = ?1, folder_paths_order = ?2, \
+                     delta_clones = ?3 WHERE thread_id = ?4",
+                )?;
+                for (thread_id, paths, order, delta_clones) in rows {
+                    let paths = PathList::deserialize(&SerializedPathList {
+                        paths: paths.unwrap_or_default(),
+                        order: order.unwrap_or_default(),
+                    });
+                    if let Some(paths) = replace_folder_path(&paths, &old_paths, &restored_path) {
+                        let delta_clones = delta_clones
+                            .as_deref()
+                            .and_then(|json| {
+                                serde_json::from_str::<
+                                    std::collections::BTreeMap<PathBuf, project::DeltaClone>,
+                                >(json)
+                                .log_err()
+                            })
+                            .map(|clones| {
+                                replace_delta_clone_paths(&clones, &old_paths, &restored_path)
+                            })
+                            .filter(|clones| !clones.is_empty())
+                            .and_then(|clones| serde_json::to_string(&clones).log_err());
+                        let paths = paths.serialize();
+                        update((paths.paths, paths.order, delta_clones, thread_id))?;
+                        affected_threads.insert(thread_id);
+                    } else if paths.paths().iter().any(|path| *path == restored_path) {
+                        affected_threads.insert(thread_id);
+                    }
+                }
+                Ok(affected_threads)
+            })
         })
         .await
     }
 
     pub async fn delete_archived_worktree(&self, id: i64) -> anyhow::Result<()> {
         self.write(move |conn| {
-            let mut stmt = Statement::prepare(
-                conn,
-                "DELETE FROM thread_archived_worktrees WHERE archived_worktree_id = ?",
-            )?;
-            stmt.bind(&id, 1)?;
-            stmt.exec()?;
-
-            let mut stmt =
-                Statement::prepare(conn, "DELETE FROM archived_git_worktrees WHERE id = ?")?;
-            stmt.bind(&id, 1)?;
-            stmt.exec()
+            conn.with_savepoint("delete_archived_worktree", || {
+                conn.exec_bound::<i64>(
+                    "DELETE FROM thread_archived_worktrees WHERE archived_worktree_id = ?1",
+                )?(id)?;
+                conn.exec_bound::<i64>("DELETE FROM archived_git_worktrees WHERE id = ?1")?(id)
+            })
         })
         .await
     }
 
-    pub async fn unlink_thread_from_all_archived_worktrees(
-        &self,
-        thread_id: ThreadId,
-    ) -> anyhow::Result<()> {
-        self.write(move |conn| {
-            let mut stmt = Statement::prepare(
-                conn,
-                "DELETE FROM thread_archived_worktrees WHERE thread_id = ?",
-            )?;
-            stmt.bind(&thread_id, 1)?;
-            stmt.exec()
-        })
-        .await
-    }
-
-    pub async fn is_archived_worktree_referenced(
-        &self,
-        archived_worktree_id: i64,
-    ) -> anyhow::Result<bool> {
-        self.select_row_bound::<i64, i64>(
-            "SELECT COUNT(*) FROM thread_archived_worktrees WHERE archived_worktree_id = ?1",
-        )?(archived_worktree_id)
-        .map(|count| count.unwrap_or(0) > 0)
-    }
-
-    pub async fn release_archived_worktree_link_if_shared(
+    async fn release_archived_worktree_link(
         &self,
         thread_id: ThreadId,
         archived_worktree_id: i64,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<ArchivedWorktreeLink> {
         self.write(move |conn| {
             let mut stmt = Statement::prepare(
                 conn,
@@ -1938,7 +2561,18 @@ impl ThreadMetadataDb {
             )?;
             let i = stmt.bind(&thread_id, 1)?;
             stmt.bind(&archived_worktree_id, i)?;
-            Ok(stmt.maybe_row::<i64>()?.is_some())
+            if stmt.maybe_row::<i64>()?.is_some() {
+                return Ok(ArchivedWorktreeLink::ReleasedShared);
+            }
+            let link = conn.select_row_bound::<(ThreadId, i64), i64>(
+                "SELECT archived_worktree_id FROM thread_archived_worktrees \
+                 WHERE thread_id = ?1 AND archived_worktree_id = ?2",
+            )?((thread_id, archived_worktree_id))?;
+            Ok(if link.is_some() {
+                ArchivedWorktreeLink::SoleOwner
+            } else {
+                ArchivedWorktreeLink::Missing
+            })
         })
         .await
     }
@@ -2045,6 +2679,83 @@ impl Column for ThreadMetadata {
     }
 }
 
+impl ArchivedGitWorktree {
+    fn restore_source_paths<'a>(&'a self, restored_path: &Path) -> Vec<&'a Path> {
+        std::iter::once(self.worktree_path.as_path())
+            .chain(self.restored_path.as_deref())
+            .filter(|path| *path != restored_path)
+            .collect()
+    }
+}
+
+fn replace_folder_path(
+    paths: &PathList,
+    old_paths: &[&Path],
+    restored_path: &Path,
+) -> Option<PathList> {
+    paths
+        .paths()
+        .iter()
+        .any(|path| old_paths.contains(&path.as_path()))
+        .then(|| {
+            let paths = paths
+                .ordered_paths()
+                .map(|path| {
+                    if old_paths.contains(&path.as_path()) {
+                        restored_path
+                    } else {
+                        path.as_path()
+                    }
+                })
+                .collect::<Vec<_>>();
+            PathList::new(&paths)
+        })
+}
+
+fn replace_thread_folder_path(
+    thread: &mut ThreadMetadata,
+    old_paths: &[&Path],
+    restored_path: &Path,
+) -> bool {
+    let Some(paths) = replace_folder_path(thread.folder_paths(), old_paths, restored_path) else {
+        return false;
+    };
+    let delta_clones =
+        replace_delta_clone_paths(thread.worktree_paths.delta_clones(), old_paths, restored_path);
+    thread.worktree_paths =
+        WorktreePaths::from_path_lists(thread.main_worktree_paths().clone(), paths)
+            .expect("replacing a path preserves the number of worktrees")
+            .with_delta_clones(delta_clones);
+    true
+}
+
+/// Moves delta clone records together with the folder path they belong to.
+fn replace_delta_clone_paths(
+    delta_clones: &std::collections::BTreeMap<PathBuf, project::DeltaClone>,
+    old_paths: &[&Path],
+    restored_path: &Path,
+) -> std::collections::BTreeMap<PathBuf, project::DeltaClone> {
+    delta_clones
+        .iter()
+        .map(|(folder_path, clone)| {
+            let mut clone = clone.clone();
+            if clone
+                .checkout_path
+                .as_deref()
+                .is_some_and(|path| old_paths.contains(&path))
+            {
+                clone.checkout_path = Some(restored_path.to_path_buf());
+            }
+            let folder_path = if old_paths.contains(&folder_path.as_path()) {
+                restored_path.to_path_buf()
+            } else {
+                folder_path.clone()
+            };
+            (folder_path, clone)
+        })
+        .collect()
+}
+
 impl Column for ArchivedGitWorktree {
     fn column(statement: &mut Statement, start_index: i32) -> anyhow::Result<(Self, i32)> {
         let (id, next): (i64, i32) = Column::column(statement, start_index)?;
@@ -2055,12 +2766,19 @@ impl Column for ArchivedGitWorktree {
         let (unstaged_commit_hash, next): (String, i32) = Column::column(statement, next)?;
         let (original_commit_hash, next): (String, i32) = Column::column(statement, next)?;
         let (restored_path, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (restored_created_at, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let restored_created_at = restored_created_at
+            .as_deref()
+            .map(DateTime::parse_from_rfc3339)
+            .transpose()?
+            .map(SystemTime::from);
 
         Ok((
             ArchivedGitWorktree {
                 id,
                 worktree_path: PathBuf::from(worktree_path_str),
                 restored_path: restored_path.map(PathBuf::from),
+                restored_created_at,
                 main_repo_path: PathBuf::from(main_repo_path_str),
                 branch_name,
                 staged_commit_hash,
@@ -2178,8 +2896,9 @@ mod tests {
 
     fn run_store_migrations(cx: &mut TestAppContext) {
         clear_thread_metadata_remote_connection_backfill(cx);
+        let directory = tempfile::tempdir().unwrap();
         cx.update(|cx| {
-            let migration_task = migrate_thread_metadata(cx);
+            let migration_task = migrate_thread_metadata_in(directory.path().to_path_buf(), cx);
             migrate_thread_remote_connections(cx, migration_task);
         });
         cx.run_until_parked();
@@ -2274,6 +2993,706 @@ mod tests {
         assert_eq!(rows[0].title.as_deref(), Some("Agent Generated Title"));
         assert_eq!(rows[0].title_override.as_deref(), Some("User Title"));
         assert_eq!(rows[0].title().as_deref(), Some("User Title"));
+    }
+
+    #[gpui::test]
+    async fn test_restore_path_write_retries_atomically_after_database_failure(
+        cx: &mut TestAppContext,
+    ) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_RESTORE_TRANSACTION",
+        )));
+        let old_path = Path::new("/old-worktree");
+        let restored_path = Path::new("/restored-worktree");
+        let recovered_path = Path::new("/recovered-worktree");
+        let old_paths = PathList::new(&[Path::new("/second-root"), old_path]);
+        let restored_paths = PathList::new(&[Path::new("/second-root"), restored_path]);
+        let recovered_paths = PathList::new(&[Path::new("/second-root"), recovered_path]);
+        let main_paths = PathList::new(&[Path::new("/second-main"), Path::new("/main")]);
+        let archive_id = db
+            .create_archived_worktree(
+                old_path.to_str().unwrap().to_owned(),
+                "/main".to_owned(),
+                None,
+                "staged".to_owned(),
+                "unstaged".to_owned(),
+                "head".to_owned(),
+            )
+            .await
+            .unwrap();
+        let mut thread_ids = Vec::new();
+        for name in ["first", "second"] {
+            let mut thread = make_metadata(name, name, Utc::now(), old_paths.clone());
+            thread.worktree_paths =
+                WorktreePaths::from_path_lists(main_paths.clone(), old_paths.clone()).unwrap();
+            let thread_id = thread.thread_id;
+            db.save(thread).await.unwrap();
+            db.link_thread_to_archived_worktree(thread_id, archive_id)
+                .await
+                .unwrap();
+            thread_ids.push(thread_id);
+        }
+        let archive_row = || async {
+            db.get_archived_worktrees_for_thread(thread_ids[0])
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let store = cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let archive = archive_row().await;
+        let restored_created_at = std::time::UNIX_EPOCH;
+        store
+            .read_with(cx, |store, cx| {
+                store.persist_restored_worktree_paths(
+                    &archive,
+                    restored_path,
+                    Some(restored_created_at),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let archive = archive_row().await;
+        let recovered_created_at = restored_created_at + std::time::Duration::from_secs(1);
+        let persist = |cx: &TestAppContext| {
+            store.read_with(cx, |store, cx| {
+                store.persist_restored_worktree_paths(
+                    &archive,
+                    recovered_path,
+                    Some(recovered_created_at),
+                    cx,
+                )
+            })
+        };
+        let assert_paths = |paths: &PathList, cx: &TestAppContext| {
+            let expected =
+                WorktreePaths::from_path_lists(main_paths.clone(), paths.clone()).unwrap();
+            store.read_with(cx, |store, _| {
+                for thread_id in &thread_ids {
+                    assert_eq!(store.entry(*thread_id).unwrap().worktree_paths, expected);
+                }
+            });
+            let disk_rows = db.list().unwrap();
+            assert_eq!(disk_rows.len(), thread_ids.len());
+            assert!(
+                disk_rows
+                    .iter()
+                    .all(|thread| thread.worktree_paths == expected)
+            );
+        };
+
+        db.write(|conn| {
+            conn.exec(
+                "CREATE TRIGGER block_restored_paths BEFORE UPDATE OF folder_paths ON sidebar_threads \
+                 WHEN OLD.title = 'second' \
+                 BEGIN SELECT RAISE(ABORT, 'injected restore path write failure'); END",
+            )?()
+        })
+        .await
+        .unwrap();
+        assert!(persist(cx).await.is_err());
+        let rolled_back = archive_row().await;
+        assert_eq!(rolled_back.restored_path.as_deref(), Some(restored_path));
+        assert_eq!(rolled_back.restored_created_at, Some(restored_created_at));
+        assert_paths(&restored_paths, cx);
+
+        db.write(|conn| conn.exec("DROP TRIGGER block_restored_paths")?())
+            .await
+            .unwrap();
+        persist(cx).await.unwrap();
+        let recovered = archive_row().await;
+        assert_eq!(recovered.restored_path.as_deref(), Some(recovered_path));
+        assert_eq!(recovered.restored_created_at, Some(recovered_created_at));
+        assert_paths(&recovered_paths, cx);
+    }
+
+    #[gpui::test]
+    async fn test_restore_path_moves_delta_clones_with_the_folder_path(cx: &mut TestAppContext) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_RESTORE_DELTA_CLONES",
+        )));
+        let old_path = Path::new("/old-worktree");
+        let restored_path = Path::new("/restored-worktree");
+        let old_paths = PathList::new(&[old_path]);
+        let restored_paths = PathList::new(&[restored_path]);
+        let main_paths = PathList::new(&[Path::new("/main")]);
+        let archive_id = db
+            .create_archived_worktree(
+                old_path.to_str().unwrap().to_owned(),
+                "/main".to_owned(),
+                None,
+                "staged".to_owned(),
+                "unstaged".to_owned(),
+                "head".to_owned(),
+            )
+            .await
+            .unwrap();
+        let delta_clone = |checkout: &Path| project::DeltaClone {
+            path: PathBuf::from("/source"),
+            is_linked_worktree: false,
+            checkout_path: Some(checkout.to_path_buf()),
+        };
+        let mut thread = make_metadata("delta", "delta", Utc::now(), old_paths.clone());
+        thread.worktree_paths =
+            WorktreePaths::from_path_lists(main_paths.clone(), old_paths.clone())
+                .unwrap()
+                .with_delta_clones([(old_path.to_path_buf(), delta_clone(old_path))]);
+        let thread_id = thread.thread_id;
+        db.save(thread).await.unwrap();
+        db.link_thread_to_archived_worktree(thread_id, archive_id)
+            .await
+            .unwrap();
+        let store = cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let archive = db
+            .get_archived_worktrees_for_thread(thread_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        store
+            .read_with(cx, |store, cx| {
+                store.persist_restored_worktree_paths(&archive, restored_path, None, cx)
+            })
+            .await
+            .unwrap();
+
+        let expected = WorktreePaths::from_path_lists(main_paths, restored_paths)
+            .unwrap()
+            .with_delta_clones([(restored_path.to_path_buf(), delta_clone(restored_path))]);
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(thread_id).unwrap().worktree_paths, expected);
+        });
+        let saved = db.list().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].worktree_paths, expected);
+    }
+
+    #[gpui::test]
+    async fn test_archive_cleanup_retries_after_ref_deletion(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let fs = FakeFs::new(cx.executor());
+        let main_path = Path::new("/project");
+        let git_dir = main_path.join(".git");
+        let archive_path = Path::new("/worktrees/project/feature");
+        fs.insert_tree(main_path, serde_json::json!({ ".git": {} }))
+            .await;
+        fs.set_branch_name(&git_dir, Some("main"));
+        let project = Project::test(fs.clone(), [main_path], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let _workspace = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+        let mut thread = make_metadata(
+            "archive-cleanup",
+            "",
+            Utc::now(),
+            PathList::new(&[archive_path]),
+        );
+        thread.archived = true;
+        let thread_id = thread.thread_id;
+        db.save(thread).await.unwrap();
+        let expected = "1".repeat(40);
+        let replacement = "2".repeat(40);
+        let archive_id = db
+            .create_archived_worktree(
+                archive_path.to_str().unwrap().to_owned(),
+                main_path.to_str().unwrap().to_owned(),
+                None,
+                "3".repeat(40),
+                expected.clone(),
+                "4".repeat(40),
+            )
+            .await
+            .unwrap();
+        db.link_thread_to_archived_worktree(thread_id, archive_id)
+            .await
+            .unwrap();
+        let ref_name = format!("refs/archived-worktrees/{archive_id}");
+        let set_ref = |commit: &str| {
+            fs.with_git_state(&git_dir, true, |state| {
+                state.refs.insert(ref_name.clone(), commit.to_owned());
+            })
+            .unwrap();
+        };
+        let read_ref = || {
+            fs.with_git_state(&git_dir, false, |state| state.refs.get(&ref_name).cloned())
+                .unwrap()
+        };
+        let cleanup = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.spawn(async move |cx| {
+                    crate::thread_worktree_archive::cleanup_thread_archived_worktrees(
+                        thread_id, None, cx,
+                    )
+                    .await
+                })
+            })
+        };
+        let linked_rows = || db.get_archived_worktrees_for_thread(thread_id);
+
+        set_ref(&replacement);
+        assert!(cleanup(cx).await.is_err());
+        assert_eq!(read_ref().as_deref(), Some(replacement.as_str()));
+        assert_eq!(linked_rows().await.unwrap()[0].id, archive_id);
+
+        set_ref(&expected);
+        db.write(|conn| {
+            conn.exec(
+                "CREATE TRIGGER block_archive_delete BEFORE DELETE ON archived_git_worktrees \
+                 BEGIN SELECT RAISE(ABORT, 'injected archive delete failure'); END",
+            )?()
+        })
+        .await
+        .unwrap();
+        let error = cleanup(cx).await.unwrap_err();
+        assert!(format!("{error:#}").contains("injected archive delete failure"));
+        assert_eq!(read_ref(), None);
+        assert_eq!(linked_rows().await.unwrap()[0].id, archive_id);
+
+        db.write(|conn| conn.exec("DROP TRIGGER block_archive_delete")?())
+            .await
+            .unwrap();
+        cleanup(cx).await.unwrap();
+        assert!(linked_rows().await.unwrap().is_empty());
+        assert_eq!(
+            db.select_row_bound::<i64, i64>("SELECT id FROM archived_git_worktrees WHERE id = ?1")
+                .unwrap()(archive_id)
+            .unwrap(),
+            None,
+        );
+    }
+
+    #[gpui::test]
+    async fn test_partial_archive_cleanup_reloads_and_retries_delete(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let fs = FakeFs::new(cx.executor());
+        let main_paths = [Path::new("/repo-a"), Path::new("/repo-b")];
+        let checkout_paths = [Path::new("/worktrees/a"), Path::new("/worktrees/b")];
+        let expected = "1".repeat(40);
+        let replacement = "2".repeat(40);
+        let thread = make_metadata(
+            "partial-cleanup",
+            "Partial cleanup",
+            Utc::now(),
+            PathList::new(&checkout_paths),
+        );
+        let thread_id = thread.thread_id;
+        store.update(cx, |store, cx| store.save(thread, cx));
+
+        let mut archives = Vec::new();
+        for (main, checkout) in main_paths.into_iter().zip(checkout_paths) {
+            let git_dir = main.join(".git");
+            fs.insert_tree(main, serde_json::json!({ ".git": {} }))
+                .await;
+            fs.set_branch_name(&git_dir, Some("main"));
+            let id = db
+                .create_archived_worktree(
+                    checkout.to_str().unwrap().to_owned(),
+                    main.to_str().unwrap().to_owned(),
+                    None,
+                    "3".repeat(40),
+                    expected.clone(),
+                    "4".repeat(40),
+                )
+                .await
+                .unwrap();
+            db.link_thread_to_archived_worktree(thread_id, id)
+                .await
+                .unwrap();
+            let ref_name = format!("refs/archived-worktrees/{id}");
+            fs.with_git_state(&git_dir, true, |state| {
+                state.refs.insert(ref_name.clone(), expected.clone());
+            })
+            .unwrap();
+            archives.push((id, git_dir, ref_name));
+        }
+        let project = Project::test(fs.clone(), main_paths, cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let archive_view = window
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().downgrade();
+                cx.new(|cx| {
+                    crate::threads_archive_view::ThreadsArchiveView::new(
+                        workspace,
+                        gpui::WeakEntity::new_invalid(),
+                        gpui::WeakEntity::new_invalid(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+
+        let [
+            (first_id, first_git_dir, first_ref),
+            (second_id, second_git_dir, second_ref),
+        ] = archives.as_slice()
+        else {
+            panic!("expected two sole-owner checkpoints");
+        };
+        let read_ref = |git_dir: &Path, name: &str| {
+            fs.with_git_state(git_dir, false, |state| state.refs.get(name).cloned())
+                .unwrap()
+        };
+        fs.with_git_state(second_git_dir, true, |state| {
+            state.refs.insert(second_ref.clone(), replacement.clone());
+        })
+        .unwrap();
+
+        let deletion = archive_view
+            .update(cx, |view, cx| view.test_delete_thread(thread_id, cx))
+            .unwrap();
+        deletion.await.unwrap_err();
+        assert_eq!(read_ref(first_git_dir, first_ref), None);
+        assert_eq!(
+            read_ref(second_git_dir, second_ref).as_deref(),
+            Some(replacement.as_str())
+        );
+        assert!(
+            db.archived_worktree_thread_ids(*first_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.archived_worktree_thread_ids(*second_id).unwrap(),
+            [thread_id]
+        );
+        assert!(
+            store
+                .read_with(cx, |store, _| store
+                    .test_archive_cleanup_pending_on_disk(thread_id))
+                .unwrap()
+        );
+
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        let pending_thread = store.update(cx, |store, cx| {
+            assert!(store.entry(thread_id).unwrap().archived);
+            assert!(store.is_archive_cleanup_pending(thread_id));
+            assert!(store.begin_archive_restore(thread_id).is_none());
+            store.unarchive(thread_id, cx);
+            let thread = store.entry(thread_id).unwrap();
+            assert!(thread.archived);
+            thread.clone()
+        });
+        let _no_activation = cx.update(|cx| {
+            cx.subscribe(
+                &archive_view,
+                |_, event: &crate::threads_archive_view::ThreadsArchiveViewEvent, _| {
+                    assert!(!matches!(
+                        event,
+                        crate::threads_archive_view::ThreadsArchiveViewEvent::Activate { .. }
+                    ));
+                },
+            )
+        });
+        window
+            .update(cx, |_multi_workspace, window, cx| {
+                archive_view.update(cx, |view, cx| {
+                    view.unarchive_thread(pending_thread, window, cx)
+                });
+            })
+            .unwrap();
+        assert_eq!(
+            read_ref(second_git_dir, second_ref).as_deref(),
+            Some(replacement.as_str())
+        );
+
+        fs.with_git_state(second_git_dir, true, |state| {
+            state.refs.insert(second_ref.clone(), expected.clone());
+        })
+        .unwrap();
+        let deletion = archive_view
+            .update(cx, |view, cx| view.test_delete_thread(thread_id, cx))
+            .unwrap();
+        deletion.await.unwrap();
+        assert_eq!(read_ref(first_git_dir, first_ref), None);
+        assert_eq!(read_ref(second_git_dir, second_ref), None);
+        assert!(
+            db.get_archived_worktrees_for_thread(thread_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.read_with(cx, |store, _| {
+            assert!(store.entry(thread_id).is_none());
+            assert!(!store.is_archive_cleanup_pending(thread_id));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_archive_session_delete_failure_leaves_pending_until_retry(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("thread-metadata.sqlite");
+        let open_db = || {
+            ThreadSafeConnection::builder::<ThreadMetadataDb>(database_path.to_str().unwrap(), true)
+                .with_write_queue_constructor(db::sqlez::thread_safe_connection::locking_queue())
+                .build()
+        };
+        let db = ThreadMetadataDb(open_db().await.unwrap());
+        assert!(database_path.is_file());
+        let store = cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx));
+        cx.update(|cx| cx.set_global(GlobalThreadMetadataStore(store.clone())));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let thread_store = cx.update(|cx| ThreadStore::global(cx));
+        let now = Utc::now();
+        let paths = PathList::new(&[Path::new("/worktrees/feature")]);
+        let mut thread = make_metadata("delete-native", "Native thread", now, paths.clone());
+        thread.archived = true;
+        let thread_id = thread.thread_id;
+        let session_id = thread.session_id.clone().unwrap();
+        thread_store
+            .update(cx, |store, cx| {
+                store.save_thread(
+                    session_id.clone(),
+                    make_db_thread("Native thread", now),
+                    paths,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let other_thread = make_metadata("other-owner", "Other owner", now, PathList::default());
+        let other_thread_id = other_thread.thread_id;
+        store.update(cx, |store, cx| store.save_all(vec![thread, other_thread], cx));
+        let archive_id = db
+            .create_archived_worktree(
+                "/worktrees/feature".to_owned(),
+                "/repo".to_owned(),
+                None,
+                "1".repeat(40),
+                "2".repeat(40),
+                "3".repeat(40),
+            )
+            .await
+            .unwrap();
+        for owner in [thread_id, other_thread_id] {
+            db.link_thread_to_archived_worktree(owner, archive_id)
+                .await
+                .unwrap();
+        }
+
+        let (entered, entered_session_delete) = futures::channel::oneshot::channel();
+        let (fail, fail_session_delete) = futures::channel::oneshot::channel();
+        let expected_session_id = session_id.clone();
+        let deletion = store
+            .update(cx, |store, cx| {
+                store.start_archive_cleanup(
+                    thread_id,
+                    async move |target, _| {
+                        assert_eq!(target.session_id, Some(expected_session_id));
+                        assert_eq!(target.agent_id, agent::ZED_AGENT_ID.clone());
+                        entered.send(()).unwrap();
+                        fail_session_delete.await.unwrap();
+                        anyhow::bail!("injected native session deletion failure")
+                    },
+                    cx,
+                )
+            })
+            .unwrap();
+        entered_session_delete.await.unwrap();
+        let checkpoint_owners = db.archived_worktree_thread_ids(archive_id).unwrap();
+        assert_eq!(checkpoint_owners, [other_thread_id]);
+        store.update(cx, |store, cx| {
+            assert!(
+                store
+                    .test_archive_cleanup_pending_on_disk(thread_id)
+                    .unwrap()
+            );
+            assert!(store.begin_archive_restore(thread_id).is_none());
+            assert!(
+                store
+                    .start_archive_cleanup(thread_id, async |_, _| Ok(()), cx)
+                    .is_none()
+            );
+        });
+        fail.send(()).unwrap();
+        let error = deletion.await.unwrap_err();
+        assert!(format!("{error:#}").contains("injected native session deletion failure"));
+
+        let db = ThreadMetadataDb(open_db().await.unwrap());
+        let store = cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx));
+        cx.update(|cx| cx.set_global(GlobalThreadMetadataStore(store.clone())));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        store.update(cx, |store, cx| {
+            assert!(
+                store
+                    .test_archive_cleanup_pending_on_disk(thread_id)
+                    .unwrap()
+            );
+            assert!(store.is_archive_cleanup_pending(thread_id));
+            assert!(store.begin_archive_restore(thread_id).is_none());
+            store.unarchive(thread_id, cx);
+            assert!(store.entry(thread_id).unwrap().archived);
+        });
+        thread_store.read_with(cx, |store, _| store.reload_task()).await;
+        thread_store.read_with(cx, |store, _| {
+            assert!(store.thread_from_session_id(&session_id).is_some());
+        });
+        cx.update(|cx| migrate_thread_metadata_in(directory.path().to_path_buf(), cx))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.list()
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.session_id.as_ref() == Some(&session_id))
+                .map(|row| row.thread_id)
+                .collect::<Vec<_>>(),
+            [thread_id],
+        );
+
+        let view = cx.add_window(|window, cx| {
+            crate::threads_archive_view::ThreadsArchiveView::new(
+                gpui::WeakEntity::new_invalid(),
+                gpui::WeakEntity::new_invalid(),
+                gpui::WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, _, cx| view.test_delete_thread(thread_id, cx))
+            .unwrap()
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(
+            thread_store
+                .update(cx, |store, cx| store.load_thread(session_id, cx))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.read_with(cx, |store, _| {
+            assert!(store.entry(thread_id).is_none());
+            assert!(!store.is_archive_cleanup_pending(thread_id));
+        });
+        assert_eq!(
+            db.list()
+                .unwrap()
+                .into_iter()
+                .map(|row| row.thread_id)
+                .collect::<Vec<_>>(),
+            [other_thread_id],
+        );
+    }
+
+    #[gpui::test]
+    async fn test_archive_restore_and_delete_reservations_are_mutually_exclusive(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let mut thread = make_metadata("archive-reservation", "", Utc::now(), PathList::default());
+        thread.archived = true;
+        let thread_id = thread.thread_id;
+        store.update(cx, |store, cx| store.save(thread, cx));
+        let restore = store
+            .update(cx, |store, _| store.begin_archive_restore(thread_id))
+            .unwrap();
+        store.update(cx, |store, cx| {
+            assert!(store.begin_archive_restore(thread_id).is_none());
+            assert!(
+                store
+                    .start_archive_cleanup(thread_id, async |_, _| Ok(()), cx)
+                    .is_none()
+            );
+            assert!(!store.is_archive_cleanup_pending(thread_id));
+        });
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.read_with(cx, |store, _| {
+            assert!(store.entry(thread_id).unwrap().archived);
+            assert!(
+                !store
+                    .test_archive_cleanup_pending_on_disk(thread_id)
+                    .unwrap()
+            );
+        });
+        drop(restore);
+        let deletion = store.update(cx, |store, cx| {
+            let deletion = store
+                .start_archive_cleanup(thread_id, async |_, _| Ok(()), cx)
+                .unwrap();
+            assert!(store.is_archive_cleanup_pending(thread_id));
+            assert!(store.begin_archive_restore(thread_id).is_none());
+            assert!(
+                store
+                    .start_archive_cleanup(thread_id, async |_, _| Ok(()), cx)
+                    .is_none()
+            );
+            deletion
+        });
+        deletion.await.unwrap();
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.read_with(cx, |store, _| assert!(store.entry(thread_id).is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_archive_cleanup_marker_write_failure_releases_reservation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let thread = make_metadata(
+            "archive-marker-failure",
+            "",
+            Utc::now(),
+            PathList::default(),
+        );
+        let thread_id = thread.thread_id;
+        let archive_id = db
+            .create_archived_worktree(
+                "/worktrees/retained".to_owned(),
+                "/unavailable-repo".to_owned(),
+                None,
+                "1".repeat(40),
+                "2".repeat(40),
+                "3".repeat(40),
+            )
+            .await
+            .unwrap();
+        db.link_thread_to_archived_worktree(thread_id, archive_id)
+            .await
+            .unwrap();
+        store.update(cx, |store, cx| store.save(thread, cx));
+        db.write(|conn| conn.exec(
+            "CREATE TRIGGER block_cleanup_marker BEFORE UPDATE OF archive_cleanup_pending ON sidebar_threads \
+             BEGIN SELECT RAISE(ABORT, 'injected archive cleanup marker failure'); END",
+        )?()).await.unwrap();
+
+        let deletion = store.update(cx, |store, cx| {
+            store
+                .start_archive_cleanup(thread_id, async |_, _| Ok(()), cx)
+                .unwrap()
+        });
+        let error = deletion.await.unwrap_err();
+        assert!(format!("{error:#}").contains("injected archive cleanup marker failure"));
+        assert_eq!(
+            db.archived_worktree_thread_ids(archive_id).unwrap(),
+            [thread_id]
+        );
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.update(cx, |store, _| {
+            assert!(!store.entry(thread_id).unwrap().archived);
+            assert!(!store.is_archive_cleanup_pending(thread_id));
+            assert!(store.begin_archive_restore(thread_id).is_some());
+        });
     }
 
     #[gpui::test]
@@ -2730,6 +4149,26 @@ mod tests {
     async fn test_migrate_thread_remote_connections_backfills_from_workspace_db(
         cx: &mut TestAppContext,
     ) {
+        check_thread_remote_connection_backfill(Ok(()), Some("1"), cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_migrate_thread_remote_connections_backfills_after_native_migration_failure(
+        cx: &mut TestAppContext,
+    ) {
+        check_thread_remote_connection_backfill(
+            Err(anyhow::anyhow!("injected native thread migration error")),
+            None,
+            cx,
+        )
+        .await;
+    }
+
+    async fn check_thread_remote_connection_backfill(
+        native_migration: anyhow::Result<()>,
+        expected_marker: Option<&str>,
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
 
         let folder_paths = PathList::new(&[Path::new("/remote-project")]);
@@ -2780,7 +4219,7 @@ mod tests {
 
         clear_thread_metadata_remote_connection_backfill(cx);
         cx.update(|cx| {
-            migrate_thread_remote_connections(cx, Task::ready(Ok(())));
+            migrate_thread_remote_connections(cx, Task::ready(native_migration));
         });
         cx.run_until_parked();
 
@@ -2800,6 +4239,12 @@ mod tests {
                 user: Some("anth".to_string()),
             }))
         );
+        let marker = cx.read(|cx| {
+            KeyValueStore::global(cx)
+                .read_kvp(THREAD_REMOTE_CONNECTION_MIGRATION_KEY)
+                .unwrap()
+        });
+        assert_eq!(marker.as_deref(), expected_marker);
     }
 
     #[gpui::test]
@@ -2954,6 +4399,127 @@ mod tests {
              ThreadStore::reload has not yet completed, but got {} entries",
             list.len()
         );
+    }
+
+    #[gpui::test]
+    async fn test_migration_does_not_restore_a_deleted_native_session_from_cache(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let directory = tempfile::tempdir().unwrap();
+        let thread_store = cx.update(|cx| ThreadStore::global(cx));
+        let paths = PathList::new(&[Path::new("/project")]);
+        let now = Utc::now();
+        let removed = acp::SessionId::new("deleted-native");
+        let control = acp::SessionId::new("remaining-native");
+        for (session_id, title) in [(&removed, "Deleted native"), (&control, "Remaining native")] {
+            thread_store
+                .update(cx, |store, cx| {
+                    store.save_thread(
+                        session_id.clone(),
+                        make_db_thread(title, now),
+                        paths.clone(),
+                        cx,
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        thread_store.read_with(cx, |store, _| store.reload_task()).await;
+
+        // Both stores share the database, but deletion refreshes only the second store's cache.
+        let deleting_store = cx.new(ThreadStore::new);
+        deleting_store
+            .update(cx, |store, cx| store.delete_thread(removed.clone(), cx))
+            .await
+            .unwrap();
+        assert!(
+            thread_store
+                .update(cx, |store, cx| store.load_thread(removed.clone(), cx))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(thread_store.read_with(cx, |store, _| {
+            store.thread_from_session_id(&removed).is_some()
+        }));
+
+        cx.update(|cx| migrate_thread_metadata_in(directory.path().to_path_buf(), cx))
+            .await
+            .unwrap();
+        cx.read(|cx| {
+            let rows = ThreadMetadataStore::global(cx).read(cx).db.list().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].session_id.as_ref(), Some(&control));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_migration_skips_native_sessions_pending_deletion_in_another_channel(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let current_channel = cx.update(|cx| ReleaseChannel::global(cx));
+        let foreign_channel = ReleaseChannel::ALL
+            .into_iter()
+            .find(|channel| *channel != current_channel && *channel != ReleaseChannel::Dev)
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = db::db_path(directory.path(), foreign_channel);
+        std::fs::create_dir_all(database_path.parent().unwrap()).unwrap();
+        {
+            let connection = Connection::open_file(database_path.to_str().unwrap());
+            run_thread_metadata_migrations(&connection);
+            connection
+                .exec_bound::<(ThreadId, ThreadId)>(
+                    "INSERT INTO sidebar_threads \
+                     (thread_id, session_id, agent_id, title, updated_at, archived, archive_cleanup_pending) \
+                     VALUES (?1, 'pending-native', NULL, 'Pending native', '2025-01-15T10:00:00Z', 1, 1), \
+                            (?2, 'control-native', 'External agent', 'External', '2025-01-15T10:00:00Z', 1, 1)",
+                )
+                .unwrap()((ThreadId::new(), ThreadId::new()))
+                .unwrap();
+        }
+
+        let thread_store = cx.update(|cx| ThreadStore::global(cx));
+        let paths = PathList::new(&[Path::new("/project")]);
+        let now = Utc::now();
+        let pending = acp::SessionId::new("pending-native");
+        let control = acp::SessionId::new("control-native");
+        for (session_id, title) in [(&pending, "Pending native"), (&control, "Control native")] {
+            thread_store
+                .update(cx, |store, cx| {
+                    store.save_thread(
+                        session_id.clone(),
+                        make_db_thread(title, now),
+                        paths.clone(),
+                        cx,
+                    )
+                })
+                .await
+                .unwrap();
+        }
+
+        cx.update(|cx| migrate_thread_metadata_in(directory.path().to_path_buf(), cx))
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            let rows = ThreadMetadataStore::global(cx).read(cx).db.list().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].session_id.as_ref(), Some(&control));
+        });
+    }
+
+    #[test]
+    fn test_pending_native_sessions_fail_closed_for_an_unreadable_foreign_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = db::db_path(directory.path(), ReleaseChannel::Nightly);
+        std::fs::create_dir_all(database_path.parent().unwrap()).unwrap();
+        std::fs::write(&database_path, b"not a SQLite database").unwrap();
+
+        let error = foreign_pending_native_sessions(directory.path(), ReleaseChannel::Stable)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(&database_path.display().to_string()));
     }
 
     #[gpui::test]
@@ -3976,6 +5542,74 @@ mod tests {
     }
 
     #[test]
+    fn test_database_with_the_upstream_delta_clones_history_opens_with_fork_migrations() {
+        use db::sqlez::connection::Connection;
+
+        let migrations = ThreadMetadataDb::MIGRATIONS;
+        let delta_clones_index = ThreadMetadataDb::delta_clones_migration_index().unwrap();
+        let mut upstream = migrations[..11].to_vec();
+        upstream.push(migrations[delta_clones_index]);
+        let connection = Connection::open_memory(Some(
+            "test_database_with_the_upstream_delta_clones_history_opens_with_fork_migrations",
+        ));
+        connection
+            .migrate(ThreadMetadataDb::NAME, &upstream, &mut |_, _, _| false)
+            .unwrap();
+        connection
+            .exec(
+                "INSERT INTO sidebar_threads (thread_id, session_id, title, updated_at, delta_clones) \
+                 VALUES (X'0102030405060708090A0B0C0D0E0F10', 's', 'T', '2024-01-01T00:00:00Z', '{}')",
+            )
+            .unwrap()()
+        .unwrap();
+
+        for _ in 0..2 {
+            connection
+                .migrate_with_relocation(
+                    ThreadMetadataDb::NAME,
+                    migrations,
+                    &mut |_, _, _| false,
+                    &mut <ThreadMetadataDb as Domain>::relocate_migration,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            connection
+                .select_row::<i64>(
+                    "SELECT COUNT(*) FROM pragma_table_info('archived_git_worktrees') \
+                     WHERE name IN ('restored_path', 'restored_created_at')",
+                )
+                .unwrap()()
+            .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            connection
+                .select_row::<String>("SELECT delta_clones FROM sidebar_threads")
+                .unwrap()()
+            .unwrap(),
+            Some("{}".to_string())
+        );
+        assert_eq!(
+            connection
+                .select_row::<bool>("SELECT archive_cleanup_pending FROM sidebar_threads")
+                .unwrap()()
+            .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            connection
+                .select_row::<i64>(
+                    "SELECT COUNT(*) FROM migrations WHERE domain = 'ThreadMetadataDb'"
+                )
+                .unwrap()()
+            .unwrap(),
+            Some(migrations.len() as i64)
+        );
+    }
+
+    #[test]
     fn test_list_reads_database_saved_before_delta_clones() {
         let connection = db::sqlez::connection::Connection::open_memory(Some(
             "test_list_reads_database_saved_before_delta_clones",
@@ -3983,7 +5617,8 @@ mod tests {
         connection
             .migrate(
                 ThreadMetadataDb::NAME,
-                &ThreadMetadataDb::MIGRATIONS[..ThreadMetadataDb::MIGRATIONS.len() - 1],
+                &ThreadMetadataDb::MIGRATIONS
+                    [..ThreadMetadataDb::delta_clones_migration_index().unwrap()],
                 &mut |_, _, _| false,
             )
             .unwrap();

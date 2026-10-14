@@ -1597,7 +1597,8 @@ pub struct FakeFs {
     native_watcher: Arc<fs_watcher::OsWatcher>,
     poll_watcher: Arc<fs_watcher::OsWatcher>,
     // A fresh linked checkout reads objects from the same common Git directory.
-    archive_checkpoints: Mutex<std::collections::HashMap<(PathBuf, git::Oid), FakeFsEntry>>,
+    archive_checkpoints:
+        Mutex<std::collections::HashMap<(PathBuf, git::Oid), fake_git_repo::FakeArchiveCheckpoint>>,
 }
 
 #[cfg(feature = "test-support")]

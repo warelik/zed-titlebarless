@@ -29,7 +29,9 @@ use workspace::{ModalView, MultiWorkspace, Workspace};
 use crate::{
     Agent, AgentPanel,
     agent_connection_store::AgentConnectionStore,
-    thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore, WorktreePaths},
+    thread_metadata_store::{
+        ThreadId, ThreadMetadata, ThreadMetadataStore, WorktreePaths, has_importable_thread_metadata,
+    },
 };
 
 pub struct AcpThreadImportOnboarding;
@@ -69,19 +71,6 @@ pub fn channels_with_threads(cx: &App) -> Task<Vec<SharedString>> {
     };
     let database_dir = paths::database_dir();
 
-    let channel_has_threads = |database_dir: &std::path::Path, channel: ReleaseChannel| {
-        let db_path = db::db_path(database_dir, channel);
-        if !db_path.exists() {
-            return false;
-        }
-        let connection = sqlez::connection::Connection::open_file(&db_path.to_string_lossy());
-        connection
-            .select_row::<bool>("SELECT 1 FROM sidebar_threads LIMIT 1")
-            .ok()
-            .and_then(|mut query| query().ok().flatten())
-            .unwrap_or(false)
-    };
-
     cx.background_spawn(async move {
         ReleaseChannel::ALL
             .iter()
@@ -94,6 +83,15 @@ pub fn channels_with_threads(cx: &App) -> Task<Vec<SharedString>> {
             .map(|channel| SharedString::new_static(channel.display_name()))
             .collect()
     })
+}
+
+fn channel_has_threads(database_dir: &std::path::Path, channel: ReleaseChannel) -> bool {
+    let db_path = db::db_path(database_dir, channel);
+    if !db_path.exists() {
+        return false;
+    }
+    let connection = sqlez::connection::Connection::open_file(&db_path.to_string_lossy());
+    has_importable_thread_metadata(&connection).unwrap_or(false)
 }
 
 #[derive(Clone)]
@@ -1322,6 +1320,73 @@ mod tests {
         assert!(archived.archived);
     }
 
+    #[test]
+    fn test_cross_channel_import_reads_optional_columns_independently() {
+        let folder = Path::new("/worktrees/feature");
+        let folders = PathList::new(&[folder]);
+        let worktree_paths = WorktreePaths::from_folder_paths(&folders).with_delta_clones([(
+            folder.to_path_buf(),
+            project::DeltaClone {
+                path: "/source".into(),
+                is_linked_worktree: false,
+                checkout_path: Some(folder.to_path_buf()),
+            },
+        )]);
+        let delta_clones = worktree_paths.serialized_delta_clones().unwrap();
+        let serialized = folders.serialize();
+
+        for (has_delta_clones, has_pending_marker) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let connection = create_channel_db(directory.path(), ReleaseChannel::Nightly);
+            let archived_id = ThreadId::new();
+            connection
+                .exec_bound::<(ThreadId, &str, &str, &str)>(
+                    "INSERT INTO sidebar_threads \
+                     (thread_id, session_id, title, updated_at, archived, folder_paths, folder_paths_order, delta_clones) \
+                     VALUES (?1, 'archived', 'Archived', '2025-01-15T10:00:00Z', 1, ?2, ?3, ?4)",
+                )
+                .unwrap()((archived_id, &serialized.paths, &serialized.order, &delta_clones))
+                .unwrap();
+            if !has_delta_clones {
+                connection
+                    .exec("ALTER TABLE sidebar_threads DROP COLUMN delta_clones")
+                    .unwrap()()
+                .unwrap();
+            }
+            if !has_pending_marker {
+                connection
+                    .exec("ALTER TABLE sidebar_threads DROP COLUMN archive_cleanup_pending")
+                    .unwrap()()
+                .unwrap();
+            } else {
+                connection
+                    .exec("UPDATE sidebar_threads SET archive_cleanup_pending = 1")
+                    .unwrap()()
+                .unwrap();
+                assert!(!channel_has_threads(directory.path(), ReleaseChannel::Nightly));
+                assert!(read_threads_from_channel(directory.path(), ReleaseChannel::Nightly)
+                    .unwrap()
+                    .is_empty());
+                connection
+                    .exec("UPDATE sidebar_threads SET archive_cleanup_pending = 0")
+                    .unwrap()()
+                .unwrap();
+            }
+            drop(connection);
+
+            assert!(channel_has_threads(directory.path(), ReleaseChannel::Nightly));
+            let imported = read_threads_from_channel(directory.path(), ReleaseChannel::Nightly)
+                .unwrap();
+            assert_eq!(imported.len(), 1);
+            let archived = &imported[0];
+            assert_eq!(archived.thread_id, archived_id);
+            assert!(archived.archived);
+            assert_eq!(archived.worktree_paths.delta_clone(folder).is_some(), has_delta_clones);
+        }
+    }
+
     fn init_test(cx: &mut TestAppContext) {
         let fs = fs::FakeFs::new(cx.executor());
         cx.update(|cx| {
@@ -1360,10 +1425,21 @@ mod tests {
         let db_a = create_channel_db(dir.path(), channel_a);
         insert_thread(&db_a, "Thread A1", "2025-01-15T10:00:00Z", false);
         insert_thread(&db_a, "Thread A2", "2025-01-15T11:00:00Z", true);
+        insert_thread(&db_a, "Pending", "2025-01-15T14:00:00Z", true);
+        db_a.exec("UPDATE sidebar_threads SET archive_cleanup_pending = 1 WHERE title = 'Pending'")
+            .unwrap()()
+        .unwrap();
         drop(db_a);
 
         let db_b = create_channel_db(dir.path(), channel_b);
         insert_thread(&db_b, "Thread B1", "2025-01-15T12:00:00Z", false);
+        let draft_id = ThreadId::new();
+        db_b.exec_bound::<ThreadId>(
+            "INSERT INTO sidebar_threads (thread_id, title, updated_at, archived) \
+             VALUES (?1, 'Draft', '2025-01-15T13:00:00Z', 0)",
+        )
+        .unwrap()(draft_id)
+        .unwrap();
         drop(db_b);
 
         // Create a workspace and run the import.
@@ -1381,7 +1457,6 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Verify all three threads were imported into the store.
         cx.update(|cx| {
             let store = ThreadMetadataStore::global(cx);
             let store = store.read(cx);
@@ -1390,10 +1465,13 @@ mod tests {
                 .map(|m| m.display_title().to_string())
                 .collect();
 
-            assert_eq!(titles.len(), 3);
+            assert_eq!(titles.len(), 4);
             assert!(titles.contains("Thread A1"));
             assert!(titles.contains("Thread A2"));
             assert!(titles.contains("Thread B1"));
+            assert!(titles.contains("Draft"));
+            assert!(store.entry(draft_id).unwrap().is_draft());
+            assert!(!titles.contains("Pending"));
 
             // Verify archived state is preserved.
             let thread_a2 = store
