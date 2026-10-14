@@ -42,8 +42,8 @@ use ui::{
 use util::ResultExt;
 use util::paths::PathExt;
 use workspace::{
-    CloseWindow, ModalView, PathList, RecentWorkspace, SerializedWorkspaceLocation, Workspace,
-    WorkspaceDb, WorkspaceId, dedupe_recent_workspaces,
+    CloseWindow, ModalView, PathList, RecentWorkspace, SerializedWorkspaceLocation, Toast,
+    Workspace, WorkspaceDb, WorkspaceId, dedupe_recent_workspaces, notifications::NotificationId,
 };
 
 use zed_actions::agents_sidebar::FocusSidebarFilter;
@@ -155,6 +155,7 @@ pub struct ThreadsArchiveView {
     agent_connection_store: WeakEntity<AgentConnectionStore>,
     agent_server_store: WeakEntity<AgentServerStore>,
     restoring: HashSet<ThreadId>,
+    deleting: HashSet<ThreadId>,
     archived_thread_ids: HashSet<ThreadId>,
     archived_branch_names: HashMap<ThreadId, HashMap<PathBuf, String>>,
     _load_branch_names_task: Task<()>,
@@ -229,6 +230,7 @@ impl ThreadsArchiveView {
             agent_connection_store,
             agent_server_store,
             restoring: HashSet::default(),
+            deleting: HashSet::default(),
             archived_thread_ids: HashSet::default(),
             archived_branch_names: HashMap::default(),
             _load_branch_names_task: Task::ready(()),
@@ -445,7 +447,7 @@ impl ThreadsArchiveView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restoring.contains(&thread.thread_id) {
+        if self.restoring.contains(&thread.thread_id) || self.deleting.contains(&thread.thread_id) {
             return;
         }
 
@@ -689,7 +691,9 @@ impl ThreadsArchiveView {
                         }
                     }));
 
-                if is_restoring {
+                if self.deleting.contains(&thread.thread_id) {
+                    base.status(AgentThreadStatus::Running).into_any_element()
+                } else if is_restoring {
                     base.status(AgentThreadStatus::Running)
                         .action_slot(
                             IconButton::new("cancel-restore", IconName::Close)
@@ -816,36 +820,71 @@ impl ThreadsArchiveView {
         agent: AgentId,
         cx: &mut Context<Self>,
     ) {
-        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx));
-
-        let agent = Agent::from(agent);
-
-        let Some(agent_connection_store) = self.agent_connection_store.upgrade() else {
+        let store = ThreadMetadataStore::global(cx);
+        let Some(metadata) = store.read(cx).entry(thread_id) else {
             return;
         };
-        let fs = <dyn Fs>::global(cx);
-
-        let task = agent_connection_store.update(cx, |store, cx| {
-            store
-                .request_connection(agent.clone(), agent.server(fs, ThreadStore::global(cx)), cx)
-                .read(cx)
-                .wait_for_connection()
-        });
-        cx.spawn(async move |_this, cx| {
-            crate::thread_worktree_archive::cleanup_thread_archived_worktrees(thread_id, cx).await;
-
+        let remote_connection = metadata.remote_connection.clone();
+        if self.restoring.contains(&thread_id) || !self.deleting.insert(thread_id) {
+            return;
+        }
+        cx.notify();
+        let pending_archive = store.read(cx).cancel_pending_archive(thread_id);
+        let agent = Agent::from(agent);
+        let agent_connection_store = self.agent_connection_store.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(pending_archive) = pending_archive {
+                pending_archive.await;
+            }
+            let cleanup = crate::thread_worktree_archive::cleanup_thread_archived_worktrees(
+                thread_id,
+                remote_connection.as_ref(),
+                cx,
+            )
+            .await;
+            this.update(cx, |this, cx| {
+                this.deleting.remove(&thread_id);
+                cx.notify();
+            })
+            .ok();
+            if let Err(error) = cleanup {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        struct DeleteArchivedThreadError;
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<DeleteArchivedThreadError>(),
+                                format!("Could not delete archived thread: {error:#}"),
+                            )
+                            .autohide(),
+                            cx,
+                        );
+                    })
+                    .ok();
+                return Err(error);
+            }
+            store.update(cx, |store, cx| store.delete(thread_id, cx));
+            let (Some(agent_connection_store), Some(session_id)) =
+                (agent_connection_store.upgrade(), session_id)
+            else {
+                return Ok(());
+            };
+            let task = agent_connection_store.update(cx, |store, cx| {
+                let fs = <dyn Fs>::global(cx);
+                store
+                    .request_connection(agent.clone(), agent.server(fs, ThreadStore::global(cx)), cx)
+                    .read(cx)
+                    .wait_for_connection()
+            });
             let state = task.await?;
             let task = cx.update(|cx| {
-                if let Some(session_id) = &session_id {
-                    if let Some(list) = state
-                        .connection
-                        .session_list(cx)
-                        .filter(|list| list.supports_delete())
-                    {
-                        list.delete_session(session_id, cx)
-                    } else {
-                        Task::ready(Ok(()))
-                    }
+                if let Some(list) = state
+                    .connection
+                    .session_list(cx)
+                    .filter(|list| list.supports_delete())
+                {
+                    list.delete_session(&session_id, cx)
                 } else {
                     Task::ready(Ok(()))
                 }
