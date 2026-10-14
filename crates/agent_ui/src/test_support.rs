@@ -17,6 +17,18 @@ use workspace::{MultiWorkspace, Sidebar as WorkspaceSidebar, SidebarEvent, Sideb
 
 use crate::AgentPanel;
 use crate::agent_panel;
+use crate::thread_metadata_store::{ArchivedGitWorktree, ThreadMetadataStore};
+
+pub fn record_legacy_restored_worktree(
+    store: &Entity<ThreadMetadataStore>,
+    archive: &ArchivedGitWorktree,
+    path: &Path,
+    cx: &App,
+) -> Task<anyhow::Result<()>> {
+    store.read_with(cx, |store, cx| {
+        store.persist_restored_worktree_paths(archive, path, None, cx)
+    })
+}
 
 thread_local! {
     static STUB_AGENT_CONNECTION: RefCell<Option<StubAgentConnection>> = const { RefCell::new(None) };
