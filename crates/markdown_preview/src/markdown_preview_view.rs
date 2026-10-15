@@ -2,6 +2,7 @@ use std::any::TypeId;
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1642,6 +1643,29 @@ impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
 
 impl Item for MarkdownPreviewView {
     type Event = MarkdownPreviewEvent;
+
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut state = DefaultHasher::new();
+        self.mode.to_db().hash(&mut state);
+        self.active_editor
+            .as_ref()
+            .map(|source| {
+                let editor = &source.editor;
+                let path = editor
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .and_then(|buffer| {
+                        buffer.read(cx).file().map(|file| {
+                            (file.worktree_id(cx), file.path().as_unix_str().to_owned())
+                        })
+                    });
+                (editor.entity_id(), path)
+            })
+            .hash(&mut state);
+        state.finish()
+    }
 
     fn act_as_type<'a>(
         &'a self,

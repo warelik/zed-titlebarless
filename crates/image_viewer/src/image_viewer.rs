@@ -1,7 +1,12 @@
 mod image_info;
 mod image_viewer_settings;
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::Context as _;
 use editor::{
@@ -592,6 +597,16 @@ impl EventEmitter<ImageViewEvent> for ImageView {}
 
 impl Item for ImageView {
     type Event = ImageViewEvent;
+
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut state = std::hash::DefaultHasher::new();
+        (
+            self.image_item.entity_id(),
+            self.image_item.read(cx).project_path(cx),
+        )
+            .hash(&mut state);
+        state.finish()
+    }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(workspace::item::ItemEvent)) {
         match event {
