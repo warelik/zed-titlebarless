@@ -6903,6 +6903,7 @@ pub struct ProjectGroupKey {
     /// The paths of the main worktrees for this project group.
     paths: PathList,
     host: Option<RemoteConnectionOptions>,
+    redacted_route_slot: Option<usize>,
 }
 
 impl ProjectGroupKey {
@@ -6910,30 +6911,41 @@ impl ProjectGroupKey {
     ///
     /// The path list should point to the git main worktree paths for a project.
     pub fn new(host: Option<RemoteConnectionOptions>, paths: PathList) -> Self {
-        Self { paths, host }
+        Self {
+            paths,
+            host,
+            redacted_route_slot: None,
+        }
     }
 
     pub fn from_project(project: &Project, cx: &App) -> Self {
         let paths = project.worktree_paths(cx);
         let host = project.remote_connection_options(cx).cloned();
-        Self {
-            paths: paths.main_worktree_path_list().clone(),
-            host,
-        }
+        Self::new(host, paths.main_worktree_path_list().clone())
     }
 
     pub fn from_worktree_paths(
         paths: &WorktreePaths,
         host: Option<RemoteConnectionOptions>,
     ) -> Self {
-        Self {
-            paths: paths.main_worktree_path_list().clone(),
-            host,
-        }
+        Self::new(host, paths.main_worktree_path_list().clone())
+    }
+
+    pub fn redacted_route_slot(&self) -> Option<usize> {
+        self.redacted_route_slot
+    }
+
+    pub fn with_redacted_route_slot(mut self, slot: usize) -> Self {
+        self.redacted_route_slot = Some(slot);
+        self
     }
 
     pub fn path_list(&self) -> &PathList {
         &self.paths
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.host.is_none()
     }
 
     pub fn display_name(
@@ -6956,7 +6968,18 @@ impl ProjectGroupKey {
             }
         }
         if names.is_empty() {
-            "Empty Workspace".into()
+            self.host.as_ref()
+                .map(|host| {
+                    let identity = host.identity();
+                    match &identity {
+                        remote::RemoteConnectionIdentity::Ssh { username: None, port: None, .. }
+                        | remote::RemoteConnectionIdentity::Wsl { user: None, .. } => {
+                            host.display_name().into()
+                        }
+                        _ => format!("{} ({})", host.display_name(), host.host_key()).into(),
+                    }
+                })
+                .unwrap_or_else(|| "Empty Workspace".into())
         } else {
             names.join(", ").into()
         }
@@ -6970,6 +6993,84 @@ impl ProjectGroupKey {
         self.paths == other.paths
             && self.host.as_ref().map(|o| o.identity()) == other.host.as_ref().map(|o| o.identity())
     }
+
+    pub fn matches_identity_and_engine(&self, other: &Self) -> bool {
+        self.paths == other.paths
+            && same_remote_identity_and_engine(self.host.as_ref(), other.host.as_ref())
+    }
+
+    pub fn matches_persisted_route(&self, other: &Self) -> bool {
+        self.paths == other.paths
+            && same_persisted_remote_route(self.host.as_ref(), other.host.as_ref())
+    }
+}
+
+fn ssh_direct_marker(options: &remote::SshConnectionOptions) -> Option<bool> {
+    if options.nickname.is_some() {
+        None
+    } else if options.unresolved_custom_route
+        || options.args.as_ref().is_some_and(|args| !args.is_empty())
+        || options
+            .port_forwards
+            .as_ref()
+            .is_some_and(|forwards| !forwards.is_empty())
+    {
+        Some(false)
+    } else {
+        (options.args.is_some() || options.port_forwards.is_some()).then_some(true)
+    }
+}
+
+pub fn same_persisted_remote_route(
+    left: Option<&RemoteConnectionOptions>,
+    right: Option<&RemoteConnectionOptions>,
+) -> bool {
+    if !same_remote_identity_and_engine(left, right) {
+        return false;
+    }
+    match (left, right) {
+        (Some(RemoteConnectionOptions::Ssh(left)), Some(RemoteConnectionOptions::Ssh(right))) => {
+            if left.unresolved_custom_route || right.unresolved_custom_route {
+                return false;
+            }
+            if left.nickname.is_some() || right.nickname.is_some() {
+                let both_resolved = (left.args.is_some() || left.port_forwards.is_some())
+                    && (right.args.is_some() || right.port_forwards.is_some());
+                left.nickname == right.nickname
+                    && (!both_resolved
+                        || (left.args.as_deref().unwrap_or_default()
+                            == right.args.as_deref().unwrap_or_default()
+                            && left.port_forwards.as_deref().unwrap_or_default()
+                                == right.port_forwards.as_deref().unwrap_or_default()))
+            } else {
+                let left_marker = ssh_direct_marker(left);
+                left_marker == ssh_direct_marker(right)
+                    && if left_marker == Some(false) {
+                        left.args.as_deref().unwrap_or_default()
+                            == right.args.as_deref().unwrap_or_default()
+                            && left.port_forwards.as_deref().unwrap_or_default()
+                                == right.port_forwards.as_deref().unwrap_or_default()
+                    } else {
+                        true
+                    }
+            }
+        }
+        _ => true,
+    }
+}
+
+pub fn same_remote_identity_and_engine(
+    left: Option<&RemoteConnectionOptions>,
+    right: Option<&RemoteConnectionOptions>,
+) -> bool {
+    left.map(RemoteConnectionOptions::identity) == right.map(RemoteConnectionOptions::identity)
+        && match (left, right) {
+            (
+                Some(RemoteConnectionOptions::Docker(left)),
+                Some(RemoteConnectionOptions::Docker(right)),
+            ) => left.use_podman == right.use_podman,
+            _ => true,
+        }
 }
 
 pub fn path_suffix(path: &Path, detail: usize) -> String {

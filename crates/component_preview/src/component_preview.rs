@@ -11,7 +11,7 @@ use language::LanguageRegistry;
 use notifications::status_toast::StatusToast;
 use persistence::ComponentPreviewDb;
 use project::Project;
-use std::{iter::Iterator, ops::Range, sync::Arc};
+use std::{hash::{Hash, Hasher}, iter::Iterator, ops::Range, sync::Arc};
 use ui::{
     ButtonLike, Divider, HighlightedLabel, ListItem, ListSubHeader, Scrollbars, Tooltip,
     WithScrollbar, prelude::*,
@@ -708,6 +708,12 @@ impl From<ComponentId> for ActivePageId {
 
 impl Item for ComponentPreview {
     type Event = ItemEvent;
+
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut state = std::hash::DefaultHasher::new();
+        self.active_page_id(cx).0.hash(&mut state);
+        state.finish()
+    }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         "Component Preview".into()

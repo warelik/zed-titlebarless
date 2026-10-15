@@ -889,6 +889,10 @@ impl Dock {
         self.set_open_internal(serialized.visible, window, cx);
     }
 
+    pub(crate) fn pending_serialized_state(&self) -> Option<&DockData> {
+        self.restoration.pending()
+    }
+
     pub(crate) fn finish_restoration(&mut self) {
         self.restoration = DockRestoreState::Finished;
     }
