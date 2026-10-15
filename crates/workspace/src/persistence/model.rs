@@ -17,7 +17,7 @@ use project::{
     Project, ProjectGroupKey, bookmark_store::SerializedBookmark,
     debugger::breakpoint_store::SourceBreakpoint,
 };
-use remote::RemoteConnectionOptions;
+use remote::{RemoteConnectionOptions, SshConnectionOptions};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -65,6 +65,7 @@ pub struct SessionWorkspace {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedProjectGroup {
     pub path_list: SerializedPathList,
+    #[serde(serialize_with = "serialize_project_group_location")]
     pub(crate) location: SerializedWorkspaceLocation,
     #[serde(default = "default_expanded")]
     pub expanded: bool,
@@ -74,12 +75,76 @@ fn default_expanded() -> bool {
     true
 }
 
+pub(super) fn ssh_direct_marker(options: &SshConnectionOptions) -> Option<bool> {
+    if options.nickname.is_some() {
+        None
+    } else if options.unresolved_custom_route
+        || options.args.as_ref().is_some_and(|args| !args.is_empty())
+        || options
+            .port_forwards
+            .as_ref()
+            .is_some_and(|forwards| !forwards.is_empty())
+    {
+        Some(false)
+    } else {
+        (options.args.is_some() || options.port_forwards.is_some()).then_some(true)
+    }
+}
+
+fn project_group_host_for_persistence(host: RemoteConnectionOptions) -> RemoteConnectionOptions {
+    match host {
+        RemoteConnectionOptions::Ssh(options) => {
+            let direct = ssh_direct_marker(&options);
+            RemoteConnectionOptions::Ssh(SshConnectionOptions {
+                host: options.host,
+                username: options.username,
+                port: options.port,
+                nickname: options.nickname,
+                connection_timeout: options.connection_timeout,
+                args: (direct == Some(true)).then(Vec::new),
+                unresolved_custom_route: direct == Some(false),
+                ..Default::default()
+            })
+        }
+        RemoteConnectionOptions::Docker(mut options) => {
+            options.remote_env.clear();
+            RemoteConnectionOptions::Docker(options)
+        }
+        other => other,
+    }
+}
+
+fn serialize_project_group_location<S: serde::Serializer>(
+    location: &SerializedWorkspaceLocation,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match location {
+        SerializedWorkspaceLocation::Remote(host) => {
+            SerializedWorkspaceLocation::Remote(project_group_host_for_persistence(host.clone()))
+                .serialize(serializer)
+        }
+        SerializedWorkspaceLocation::Local => location.serialize(serializer),
+    }
+}
+
 impl SerializedProjectGroup {
-    pub fn from_group(key: &ProjectGroupKey, expanded: bool) -> Self {
+    pub fn from_group(key: &ProjectGroupKey, expanded: bool, live: bool) -> Self {
         Self {
             path_list: key.path_list().serialize(),
             location: match key.host().cloned() {
-                Some(host) => SerializedWorkspaceLocation::Remote(host),
+                Some(mut host) => {
+                    // Only a live connection proves that absent arguments mean a direct route.
+                    if live
+                        && let RemoteConnectionOptions::Ssh(ssh) = &mut host
+                        && ssh.nickname.is_none()
+                        && ssh.args.is_none()
+                        && !ssh.unresolved_custom_route
+                        && ssh.port_forwards.as_ref().is_none_or(Vec::is_empty)
+                    {
+                        ssh.args = Some(Vec::new());
+                    }
+                    SerializedWorkspaceLocation::Remote(project_group_host_for_persistence(host))
+                }
                 None => SerializedWorkspaceLocation::Local,
             },
             expanded,
@@ -90,7 +155,9 @@ impl SerializedProjectGroup {
         let path_list = PathList::deserialize(&self.path_list);
         let host = match self.location {
             SerializedWorkspaceLocation::Local => None,
-            SerializedWorkspaceLocation::Remote(opts) => Some(opts),
+            SerializedWorkspaceLocation::Remote(opts) => {
+                Some(project_group_host_for_persistence(opts))
+            }
         };
         SerializedProjectGroupState {
             key: ProjectGroupKey::new(host, path_list),
@@ -449,7 +516,10 @@ impl SerializedPane {
 
             if let Some(item_handle) = item_handle {
                 pane.update_in(cx, |pane, window, cx| {
-                    pane.add_item(item_handle.clone(), true, true, None, window, cx);
+                    let focus_item = workspace
+                        .read_with(cx, |workspace, _| workspace.is_active_in_window())
+                        .unwrap_or(false);
+                    pane.add_item(item_handle, true, focus_item, None, window, cx);
                 })?;
             }
         }

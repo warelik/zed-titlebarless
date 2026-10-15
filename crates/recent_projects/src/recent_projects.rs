@@ -17,7 +17,9 @@ mod wsl_picker;
 
 use remote::RemoteConnectionOptions;
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
-pub use remote_connections::{navigate_to_positions, open_remote_project};
+pub use remote_connections::{
+    navigate_to_positions, open_remote_project, restore_project_group_connection_options,
+};
 
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{
@@ -916,12 +918,15 @@ impl PickerDelegate for RecentProjectsDelegate {
             .iter()
             .enumerate()
             .map(|(id, key)| {
-                let combined_string = key
-                    .path_list()
-                    .ordered_paths()
-                    .map(|path| path.compact().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .concat();
+                let combined_string = if key.path_list().is_empty() {
+                    key.display_name(&Default::default()).to_string()
+                } else {
+                    key.path_list()
+                        .ordered_paths()
+                        .map(|path| path.compact().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .concat()
+                };
                 StringMatchCandidate::new(id, &combined_string)
             })
             .collect();
@@ -935,12 +940,15 @@ impl PickerDelegate for RecentProjectsDelegate {
             .enumerate()
             .filter(|(_, workspace)| self.is_valid_recent_candidate(workspace, cx))
             .map(|(id, workspace)| {
-                let combined_string = workspace
-                    .identity_paths
-                    .ordered_paths()
-                    .map(|path| path.compact().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .concat();
+                let combined_string = if workspace.identity_paths.is_empty() {
+                    workspace.project_group_key().display_name(&Default::default()).to_string()
+                } else {
+                    workspace.identity_paths
+                        .ordered_paths()
+                        .map(|path| path.compact().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .concat()
+                };
                 StringMatchCandidate::new(id, &combined_string)
             })
             .collect();
@@ -1086,7 +1094,19 @@ impl PickerDelegate for RecentProjectsDelegate {
                             if let Some(task) = handle
                                 .update(cx, |multi_workspace, window, cx| {
                                     let modal_workspace = multi_workspace.workspace().clone();
-                                    multi_workspace.find_or_create_workspace(
+                                    let host = match host
+                                        .map(|host| restore_project_group_connection_options(host, cx))
+                                        .transpose()
+                                    {
+                                        Ok(host) => host,
+                                        Err(error) => {
+                                            modal_workspace.update(cx, |workspace, cx| {
+                                                workspace.show_error(error.to_string(), cx);
+                                            });
+                                            return None;
+                                        }
+                                    };
+                                    Some(multi_workspace.find_or_create_workspace(
                                         path_list,
                                         host,
                                         Some(key.clone()),
@@ -1103,9 +1123,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                                         None,
                                         window,
                                         cx,
-                                    )
+                                    ))
                                 })
                                 .log_err()
+                                .flatten()
                             {
                                 task.detach_and_log_err(cx);
                             }
@@ -1267,7 +1288,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
                     .collect();
-                let tooltip_path: SharedString = ordered_paths.join("\n").into();
+                let rootless_name = paths.is_empty().then(|| key.display_name(&Default::default()));
+                let tooltip_path: SharedString = rootless_name
+                    .clone()
+                    .unwrap_or_else(|| ordered_paths.join("\n").into());
                 let icon = icon_for_project_group(key);
                 let show_icon = self.filtered_entries_include_remote_project();
                 let path_style = self.path_style_for_project_group(key, window, cx);
@@ -1290,7 +1314,15 @@ impl PickerDelegate for RecentProjectsDelegate {
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix: None,
-                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
+                    match_label: if let Some(name) = rootless_name {
+                        HighlightedMatch {
+                            text: name.to_string(),
+                            highlight_positions: hit.positions.clone(),
+                            color: Color::Default,
+                        }
+                    } else {
+                        HighlightedMatch::join(match_labels.into_iter(), ", ")
+                    },
                     paths: path_highlights,
                     active: is_active,
                 };
@@ -1400,7 +1432,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
                     .collect();
+                let rootless_name = identity_paths.is_empty()
+                    .then(|| workspace.project_group_key().display_name(&Default::default()));
                 let tooltip_path: SharedString = match &location {
+                    _ if rootless_name.is_some() => rootless_name.clone().unwrap(),
                     SerializedWorkspaceLocation::Remote(options) => {
                         let host = options.display_name();
                         if ordered_paths.len() == 1 {
@@ -1435,7 +1470,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
 
                 let prefix = match &location {
-                    SerializedWorkspaceLocation::Remote(options) => {
+                    SerializedWorkspaceLocation::Remote(options) if rootless_name.is_none() => {
                         Some(SharedString::from(options.display_name()))
                     }
                     _ => None,
@@ -1443,7 +1478,15 @@ impl PickerDelegate for RecentProjectsDelegate {
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix,
-                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
+                    match_label: if let Some(name) = rootless_name {
+                        HighlightedMatch {
+                            text: name.to_string(),
+                            highlight_positions: hit.positions.clone(),
+                            color: Color::Default,
+                        }
+                    } else {
+                        HighlightedMatch::join(match_labels.into_iter(), ", ")
+                    },
                     paths,
                     active: false,
                 };
