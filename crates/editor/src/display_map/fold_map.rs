@@ -387,6 +387,18 @@ impl FoldMap {
         (this, snapshot)
     }
 
+    pub(crate) fn live_folded_offset_ranges(&self, snapshot: &MultiBufferSnapshot) -> Vec<(usize, usize)> {
+        self.snapshot
+            .folds
+            .iter()
+            .filter_map(|fold| {
+                let start = fold.range.start.to_offset(snapshot).0;
+                let end = fold.range.end.to_offset(snapshot).0;
+                (start < end).then_some((start, end))
+            })
+            .collect()
+    }
+
     #[ztracing::instrument(skip_all)]
     pub fn read(
         &mut self,

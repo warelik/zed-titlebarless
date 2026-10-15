@@ -1354,7 +1354,7 @@ struct SelectionHistoryEntry {
 }
 
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
-enum SelectionHistoryMode {
+pub(crate) enum SelectionHistoryMode {
     #[default]
     Normal,
     Undoing,
@@ -6128,17 +6128,12 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if let Some(buffer) = self.buffer.read(cx).as_singleton() {
-            buffer.update(cx, |buffer, cx| {
-                buffer.set_capability(
-                    match buffer.capability() {
-                        Capability::ReadWrite => Capability::Read,
-                        Capability::Read => Capability::ReadWrite,
-                        Capability::ReadOnly => Capability::ReadOnly,
-                    },
-                    cx,
-                );
-            })
+            buffer.update(cx, |buffer, cx| buffer.toggle_read_only(cx));
         }
+    }
+
+    pub(crate) fn set_selection_history_mode(&mut self, mode: SelectionHistoryMode) {
+        self.selection_history.mode = mode;
     }
 
     pub fn reload_file(&mut self, _: &ReloadFile, window: &mut Window, cx: &mut Context<Self>) {

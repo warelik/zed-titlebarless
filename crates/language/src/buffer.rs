@@ -134,6 +134,7 @@ pub struct Buffer {
     completion_triggers_timestamp: clock::Lamport,
     deferred_ops: OperationQueue<Operation>,
     capability: Capability,
+    user_read_only_override: bool,
     has_conflict: bool,
     /// Memoize calls to has_changes_since(saved_version).
     /// The contents of a cell are (self.version, has_changes) at the time of a last call.
@@ -1171,6 +1172,7 @@ impl Buffer {
             branch_state: None,
             file,
             capability,
+            user_read_only_override: false,
             syntax_map,
             reparse: None,
             non_text_state_update_count: 0,
@@ -1643,11 +1645,47 @@ impl Buffer {
 
     /// Assign the buffer a new [`Capability`].
     pub fn set_capability(&mut self, capability: Capability, cx: &mut Context<Self>) {
+        self.user_read_only_override = false;
         if self.capability != capability {
             self.capability = capability;
             self.was_changed();
             cx.emit(BufferEvent::CapabilityChanged)
         }
+    }
+
+    /// Toggle the user-controlled read-only mode without conflating it with
+    /// filesystem or project-policy read restrictions.
+    pub fn toggle_read_only(&mut self, cx: &mut Context<Self>) {
+        match self.capability {
+            Capability::ReadWrite => {
+                self.set_capability(Capability::Read, cx);
+                self.user_read_only_override = true;
+            }
+            Capability::Read => {
+                self.set_capability(Capability::ReadWrite, cx);
+                self.user_read_only_override = false;
+            }
+            Capability::ReadOnly => {}
+        }
+    }
+
+    /// Reapply the explicit user read-only mode, preserving the marker even under policy restrictions.
+    pub fn apply_user_read_only_override(&mut self, cx: &mut Context<Self>) {
+        if self.capability == Capability::ReadWrite {
+            self.set_capability(Capability::Read, cx);
+        }
+        self.user_read_only_override = true;
+    }
+
+    pub fn disconnect_from_host(&mut self, cx: &mut Context<Self>) {
+        let had_override = self.user_read_only_override;
+        self.set_capability(Capability::ReadOnly, cx);
+        self.user_read_only_override = had_override;
+    }
+
+    /// Returns only the explicit user-controlled read-only mode.
+    pub fn has_user_read_only_override(&self) -> bool {
+        self.user_read_only_override
     }
 
     /// This method is called to signal that the buffer has been saved.
