@@ -245,7 +245,7 @@ use snippet::Snippet;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     cmp::{self, Ordering, Reverse},
     collections::hash_map,
     iter::{self, Peekable},
@@ -1088,7 +1088,7 @@ pub struct Editor {
     /// without selecting the matched text.
     collapse_matches: bool,
     autoindent_mode: Option<AutoindentMode>,
-    workspace: Option<(WeakEntity<Workspace>, Option<WorkspaceId>)>,
+    workspace: Option<(WeakEntity<Workspace>, Rc<Cell<Option<WorkspaceId>>>)>,
     input_enabled: bool,
     expects_character_input: bool,
     use_modal_editing: bool,
@@ -1350,7 +1350,7 @@ struct SelectionHistoryEntry {
 }
 
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
-enum SelectionHistoryMode {
+pub(crate) enum SelectionHistoryMode {
     #[default]
     Normal,
     Undoing,
@@ -3132,7 +3132,7 @@ impl Editor {
         self.workspace
             .as_ref()
             .filter(|_| self.should_serialize_buffer())
-            .and_then(|workspace| workspace.1)
+            .and_then(|workspace| workspace.1.get())
     }
 
     pub fn title<'a>(&self, cx: &'a App) -> Cow<'a, str> {
@@ -6119,17 +6119,12 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if let Some(buffer) = self.buffer.read(cx).as_singleton() {
-            buffer.update(cx, |buffer, cx| {
-                buffer.set_capability(
-                    match buffer.capability() {
-                        Capability::ReadWrite => Capability::Read,
-                        Capability::Read => Capability::ReadWrite,
-                        Capability::ReadOnly => Capability::ReadOnly,
-                    },
-                    cx,
-                );
-            })
+            buffer.update(cx, |buffer, cx| buffer.toggle_read_only(cx));
         }
+    }
+
+    pub(crate) fn set_selection_history_mode(&mut self, mode: SelectionHistoryMode) {
+        self.selection_history.mode = mode;
     }
 
     pub fn reload_file(&mut self, _: &ReloadFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -11239,6 +11234,7 @@ impl Editor {
         &mut self,
         item_id: u64,
         workspace_id: WorkspaceId,
+        live_workspace_id: Rc<Cell<Option<WorkspaceId>>>,
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) {
@@ -11369,7 +11365,7 @@ impl Editor {
                     self.fold_ranges(valid_folds, false, window, cx);
 
                     // Migrate from editor_folds to file_folds if we loaded from old table
-                    if needs_migration {
+                    if needs_migration && live_workspace_id.get() == Some(workspace_id) {
                         if let Some(ref path) = file_path {
                             let path = path.clone();
                             let db = EditorDb::global(cx);
