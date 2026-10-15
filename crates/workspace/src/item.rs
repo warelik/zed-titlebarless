@@ -9,11 +9,16 @@ use crate::{
 };
 use anyhow::Result;
 use client::{Client, proto};
-use futures::channel::mpsc;
+use collections::HashMap;
+use futures::{
+    FutureExt as _,
+    channel::mpsc,
+    future::{BoxFuture, Shared},
+};
 use gpui::{
     Action, AnyElement, AnyEntity, AnyView, App, AppContext, Context, Entity, EntityId,
-    EventEmitter, FocusHandle, Focusable, Font, Pixels, Point, Render, SharedString, Task, TaskExt,
-    WeakEntity, Window,
+    EventEmitter, FocusHandle, Focusable, Font, Pixels, Point, Render, SharedString, Subscription,
+    Task, TaskExt, WeakEntity, Window,
 };
 pub use language::HighlightedText;
 use language::{Buffer, Capability};
@@ -25,7 +30,7 @@ pub use settings::{
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::Path,
     rc::Rc,
     sync::Arc,
@@ -51,6 +56,58 @@ impl Default for SaveOptions {
             autosave: false,
         }
     }
+}
+
+type ReconnectBufferTask = Shared<Task<Result<Entity<Buffer>, String>>>;
+
+#[derive(Clone, Default)]
+pub struct ReconnectRestoreContext {
+    buffers: Rc<RefCell<HashMap<EntityId, ReconnectBufferTask>>>,
+}
+
+impl ReconnectRestoreContext {
+    pub fn get_or_create_buffer(
+        &self,
+        origin_buffer_id: EntityId,
+        create: impl FnOnce(&mut App) -> Task<Result<Entity<Buffer>>>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Buffer>>> {
+        let task = self
+            .buffers
+            .borrow_mut()
+            .entry(origin_buffer_id)
+            .or_insert_with(|| {
+                let buffer = create(cx);
+                cx.spawn(async move |_| buffer.await.map_err(|error| format!("{error:#}")))
+                    .shared()
+            })
+            .clone();
+        cx.spawn(async move |_| task.await.map_err(anyhow::Error::msg))
+    }
+}
+
+pub struct ReconnectRestoreState {
+    pub(crate) items: HashMap<ItemId, Box<dyn ReconnectItemRestore>>,
+    pub(crate) context: ReconnectRestoreContext,
+}
+
+pub trait ReconnectItemRestore: Send {
+    fn restore(
+        self: Box<Self>,
+        reconnect_cx: &ReconnectRestoreContext,
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Box<dyn ItemHandle>>>;
+}
+
+pub enum ReconnectItemCapture {
+    Snapshot(Box<dyn ReconnectItemRestore>),
+    Fallback,
+    Skip,
 }
 
 #[derive(RegisterSetting)]
@@ -283,6 +340,21 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn is_dirty(&self, _: &App) -> bool {
         false
     }
+    fn capture_for_reconnect(&self, _cx: &App) -> Result<ReconnectItemCapture> {
+        Ok(ReconnectItemCapture::Fallback)
+    }
+    fn commit_reconnect_state(
+        &self,
+        _workspace_id: WorkspaceId,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<BoxFuture<'static, Result<()>>> {
+        None
+    }
+    fn reconnect_state_fingerprint(&self, _cx: &App) -> u64 {
+        0
+    }
+    fn mark_for_reconnect_reserialize(&mut self, _cx: &mut Context<Self>) {}
     fn capability(&self, _: &App) -> Capability {
         Capability::ReadWrite
     }
@@ -479,6 +551,79 @@ where
     }
 }
 
+pub struct ItemCloseGuard {
+    items: Vec<(Box<dyn ItemHandle>, bool)>,
+    changed: Rc<Cell<bool>>,
+    edits: Vec<Rc<Cell<bool>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ItemCloseGuard {
+    pub fn new(items: Vec<Box<dyn ItemHandle>>, window: &mut Window, cx: &mut App) -> Self {
+        let changed = Rc::new(Cell::new(false));
+        let edits: Vec<_> = items.iter().map(|_| Rc::new(Cell::new(false))).collect();
+        let subscriptions = items
+            .iter()
+            .zip(&edits)
+            .map(|(item, edited)| {
+                let changed = changed.clone();
+                let edited = edited.clone();
+                item.subscribe_to_item_events(
+                    window,
+                    cx,
+                    Box::new(move |event, _, _| {
+                        if event == ItemEvent::Edit {
+                            edited.set(true);
+                            changed.set(true);
+                        }
+                    }),
+                )
+            })
+            .collect();
+        let items = items
+            .into_iter()
+            .map(|item| {
+                let dirty = item.is_dirty(cx);
+                (item, dirty)
+            })
+            .collect();
+        Self {
+            items,
+            changed,
+            edits,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    // Observe before consent starts. Saved edits are safe; an unchanged dirty
+    // item can be an explicitly accepted discard. Unsaved edits made while
+    // another prompt was pending must never become the accepted baseline.
+    pub fn accept_consent(&mut self, cx: &App) -> bool {
+        if self
+            .items
+            .iter()
+            .zip(&self.edits)
+            .any(|((item, was_dirty), edited)| item.is_dirty(cx) && (!*was_dirty || edited.get()))
+        {
+            return false;
+        }
+        for ((item, was_dirty), edited) in self.items.iter_mut().zip(&self.edits) {
+            *was_dirty = item.is_dirty(cx);
+            edited.set(false);
+        }
+        self.changed.set(false);
+        true
+    }
+
+    pub fn changed(&self, cx: &App) -> bool {
+        self.changed.get()
+            || self
+                .items
+                .iter()
+                .any(|(item, was_dirty)| item.is_dirty(cx) != *was_dirty)
+    }
+}
+
 pub trait ItemHandle: 'static + Send {
     fn item_focus_handle(&self, cx: &App) -> FocusHandle;
     fn subscribe_to_item_events(
@@ -532,6 +677,17 @@ pub trait ItemHandle: 'static + Send {
     fn item_id(&self) -> EntityId;
     fn to_any_view(&self) -> AnyView;
     fn is_dirty(&self, cx: &App) -> bool;
+    fn capture_for_reconnect(&self, cx: &App) -> Result<ReconnectItemCapture>;
+    fn commit_reconnect_state(
+        &self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<BoxFuture<'static, Result<()>>>;
+    fn reconnect_state_fingerprint(&self, _cx: &App) -> u64 {
+        0
+    }
+    fn mark_for_reconnect_reserialize(&self, _cx: &mut App) {}
     fn capability(&self, cx: &App) -> Capability;
     fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>>;
     fn toggle_read_only(&self, window: &mut Window, cx: &mut App);
@@ -1057,6 +1213,27 @@ impl<T: Item> ItemHandle for Entity<T> {
         self.read(cx).is_dirty(cx)
     }
 
+    fn capture_for_reconnect(&self, cx: &App) -> Result<ReconnectItemCapture> {
+        self.read(cx).capture_for_reconnect(cx)
+    }
+
+    fn commit_reconnect_state(
+        &self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<BoxFuture<'static, Result<()>>> {
+        self.update(cx, |item, cx| item.commit_reconnect_state(workspace_id, window, cx))
+    }
+
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        self.read(cx).reconnect_state_fingerprint(cx)
+    }
+
+    fn mark_for_reconnect_reserialize(&self, cx: &mut App) {
+        self.update(cx, |item, cx| item.mark_for_reconnect_reserialize(cx));
+    }
+
     fn capability(&self, cx: &App) -> Capability {
         self.read(cx).capability(cx)
     }
@@ -1069,16 +1246,7 @@ impl<T: Item> ItemHandle for Entity<T> {
         let Some(buffer) = self.read_only_toggle_buffer(cx) else {
             return;
         };
-        buffer.update(cx, |buffer, cx| {
-            buffer.set_capability(
-                match buffer.capability() {
-                    Capability::ReadWrite => Capability::Read,
-                    Capability::Read => Capability::ReadWrite,
-                    Capability::ReadOnly => Capability::ReadOnly,
-                },
-                cx,
-            );
-        });
+        buffer.update(cx, |buffer, cx| buffer.toggle_read_only(cx));
         window.refresh();
     }
 

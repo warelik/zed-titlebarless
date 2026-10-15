@@ -70,8 +70,10 @@ use gpui::{
 pub use history_manager::*;
 use invalid_item_view::InvalidItemView;
 pub use item::{
-    FollowableItem, FollowableItemHandle, Item, ItemHandle, ItemSettings, PreviewTabsSettings,
-    ProjectItem, SerializableItem, SerializableItemHandle, WeakItemHandle,
+    FollowableItem, FollowableItemHandle, Item, ItemCloseGuard, ItemHandle, ItemSettings,
+    PreviewTabsSettings, ProjectItem, ReconnectItemCapture, ReconnectItemRestore,
+    ReconnectRestoreContext, ReconnectRestoreState, SerializableItem, SerializableItemHandle,
+    WeakItemHandle,
 };
 use itertools::Itertools;
 use language::{Buffer, LanguageRegistry, Rope, language_settings::all_language_settings};
@@ -99,7 +101,12 @@ use postage::stream::Stream;
 use project::{
     DirectoryLister, PathChange, Project, ProjectEntryId, ProjectHost, ProjectPath, ResolvedPath,
     UpdatedEntriesSet, Worktree, WorktreeId, WorktreeSettings,
-    debugger::{breakpoint_store::BreakpointStoreEvent, session::ThreadStatus},
+    debugger::{
+        breakpoint_store::{
+            BreakpointStoreEvent, BreakpointUpdatedReason, BreakpointWithPosition, SourceBreakpoint,
+        },
+        session::ThreadStatus,
+    },
     git_store::{GitStoreEvent, RepositoryEvent},
     project_settings::ProjectSettings,
     toolchain_store::ToolchainStoreEvent,
@@ -175,6 +182,82 @@ use crate::{
 
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 pub const MAX_RECENT_SELECTIONS: usize = 20;
+
+type ReconnectItems = HashMap<ItemId, Box<dyn ReconnectItemRestore>>;
+
+struct ReconnectWorkspaceCapture {
+    snapshot: SerializedWorkspace,
+    items: ReconnectItems,
+    fallback_writes: Vec<(EntityId, Task<Result<()>>)>,
+    origin: ReconnectOriginGuard,
+}
+
+#[derive(PartialEq)]
+struct ReconnectPaneState {
+    id: EntityId,
+    active_item: Option<EntityId>,
+    pinned_count: usize,
+    items: Vec<(EntityId, u64)>,
+}
+
+struct ReconnectOriginGuard {
+    workspace_id: EntityId,
+    active_pane_id: EntityId,
+    panes: Vec<ReconnectPaneState>,
+    snapshot: SerializedWorkspace,
+    kinds: HashMap<EntityId, Arc<str>>,
+    item_guard: ItemCloseGuard,
+}
+
+impl ReconnectOriginGuard {
+    fn unchanged(
+        &self,
+        multi_workspace: &MultiWorkspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<bool> {
+        let origin = multi_workspace.workspace().clone();
+        if origin.entity_id() != self.workspace_id {
+            return Ok(false);
+        }
+        let changed = || anyhow!("workspace changed while reconnecting");
+        if self.item_guard.changed(cx) {
+            return Err(changed());
+        }
+        origin.update(cx, |workspace, cx| {
+            if workspace.serialization_revoked {
+                return Err(changed());
+            }
+            if workspace.active_pane.entity_id() != self.active_pane_id
+                || workspace.reconnect_pane_items(cx) != self.panes
+            {
+                return Err(changed());
+            }
+            let WorkspaceLocation::Location(location, paths) = workspace.workspace_location(cx)
+            else {
+                return Err(changed());
+            };
+            if paths.ordered_paths().ne(self.snapshot.paths.ordered_paths()) {
+                return Err(changed());
+            }
+            let mut snapshot = workspace.capture_serialized_workspace(
+                self.snapshot.id,
+                Some(window.window_handle().window_id().as_u64()),
+                location,
+                paths,
+                Some(&self.kinds),
+                window,
+                cx,
+            );
+            snapshot.window_bounds = None;
+            snapshot.display = None;
+            if snapshot != self.snapshot {
+                return Err(changed());
+            }
+            Ok(true)
+        })
+    }
+}
 
 /// Which optional window-title variables are actually referenced by the active
 /// template. Used to skip expensive lookups when the template doesn't need them.
@@ -1859,7 +1942,19 @@ pub struct Workspace {
     last_active_project_path: Option<ProjectPath>,
     restoring_workspace: Rc<Cell<bool>>,
     restoring_from: Rc<RefCell<Option<SerializedWorkspace>>>,
+    preserved_remote_breakpoints: Option<
+        std::collections::BTreeMap<
+            Arc<Path>,
+            Vec<project::debugger::breakpoint_store::SourceBreakpoint>,
+        >,
+    >,
+    observed_remote_breakpoints: std::collections::BTreeMap<
+        Arc<Path>,
+        Vec<(BreakpointWithPosition, SourceBreakpoint)>,
+    >,
     keeps_saved_state_while_restoring: bool,
+    suppress_serialization: bool,
+    serialization_revoked: bool,
 }
 
 impl EventEmitter<Event> for Workspace {}
@@ -1906,11 +2001,25 @@ pub enum OpenMode {
     Activate,
 }
 
+type LocalWorkspaceOpenCondition =
+    Box<dyn FnOnce(&mut MultiWorkspace, &mut Window, &mut Context<MultiWorkspace>) -> bool>;
+
 impl Workspace {
     pub fn new(
         workspace_id: Option<WorkspaceId>,
         project: Entity<Project>,
         app_state: Arc<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(workspace_id, project, app_state, false, window, cx)
+    }
+
+    fn new_inner(
+        workspace_id: Option<WorkspaceId>,
+        project: Entity<Project>,
+        app_state: Arc<AppState>,
+        suppress_serialization: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2063,12 +2172,77 @@ impl Workspace {
         cx.subscribe_in(
             &project.read(cx).breakpoint_store(),
             window,
-            |workspace, _, event, window, cx| match event {
-                BreakpointStoreEvent::BreakpointsUpdated(_, _)
-                | BreakpointStoreEvent::BreakpointsCleared(_) => {
-                    workspace.serialize_workspace(window, cx);
+            |workspace, store, event, window, cx| {
+                match event {
+                    BreakpointStoreEvent::BreakpointsUpdated(path, reason) => {
+                        if let Some(preserved) = &mut workspace.preserved_remote_breakpoints {
+                            let store = store.read(cx);
+                            let positions = store.breakpoints_from_path(path);
+                            let rows = store.source_breakpoints_from_path(path, cx);
+                            let previous = workspace.observed_remote_breakpoints.remove(path);
+                            if positions.len() == rows.len() {
+                                let live = positions.into_iter().zip(rows).collect::<Vec<_>>();
+                                if matches!(reason, BreakpointUpdatedReason::Toggled)
+                                    && let Some(previous) = previous.as_ref()
+                                    && let Some(saved) = preserved.get_mut(path)
+                                {
+                                    // Consume only live removals; capture already merges additions with saved rows.
+                                    let mut removed = previous.iter().map(|(_, row)| row.clone()).collect::<Vec<_>>();
+                                    for (_, point) in &live {
+                                        if let Some(index) = removed.iter().position(|row| row == point) {
+                                            removed.swap_remove(index);
+                                        }
+                                    }
+                                    for point in removed {
+                                        if let Some(index) = saved.iter().position(|row| row == &point) {
+                                            saved.remove(index);
+                                        }
+                                    }
+                                    if saved.is_empty() {
+                                        preserved.remove(path);
+                                    }
+                                } else if matches!(reason, BreakpointUpdatedReason::FileSaved)
+                                    && let Some(previous) = previous.as_ref()
+                                    && let Some(saved) = preserved.get_mut(path)
+                                {
+                                    // Saved anchors move, so carry only their matched fallback rows.
+                                    let original = saved.clone();
+                                    let mut used_previous = vec![false; previous.len()];
+                                    let mut used_saved = vec![false; original.len()];
+                                    for (position, row) in &live {
+                                        if let Some(previous_index) = previous.iter().enumerate().position(|(index, (old_position, _))| {
+                                            !used_previous[index] && old_position == position
+                                        }) {
+                                            used_previous[previous_index] = true;
+                                            let old_row = &previous[previous_index].1;
+                                            if let Some(saved_index) = original.iter().enumerate().position(|(index, saved_row)| {
+                                                !used_saved[index] && saved_row == old_row
+                                            }) {
+                                                used_saved[saved_index] = true;
+                                                saved[saved_index] = row.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                                if !live.is_empty() {
+                                    workspace.observed_remote_breakpoints.insert(path.clone(), live);
+                                }
+                            }
+                            if preserved.is_empty() {
+                                workspace.preserved_remote_breakpoints = None;
+                                workspace.observed_remote_breakpoints.clear();
+                            }
+                        }
+                    }
+                    BreakpointStoreEvent::BreakpointsCleared(_) => {
+                        workspace.preserved_remote_breakpoints = None;
+                        workspace.observed_remote_breakpoints.clear();
+                    }
+                    BreakpointStoreEvent::SetDebugLine | BreakpointStoreEvent::ClearDebugLines => {
+                        return;
+                    }
                 }
-                BreakpointStoreEvent::SetDebugLine | BreakpointStoreEvent::ClearDebugLines => {}
+                workspace.serialize_workspace(window, cx);
             },
         )
         .detach();
@@ -2087,6 +2261,9 @@ impl Workspace {
         }
 
         cx.on_focus_lost(window, |this, window, cx| {
+            if !this.is_active_in_window() {
+                return;
+            }
             let focus_handle = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
@@ -2115,7 +2292,9 @@ impl Workspace {
         cx.subscribe_in(&center_pane, window, Self::handle_pane_event)
             .detach();
 
-        window.focus(&center_pane.focus_handle(cx), cx);
+        if !suppress_serialization {
+            window.focus(&center_pane.focus_handle(cx), cx);
+        }
 
         cx.emit(Event::PaneAdded(center_pane.clone()));
 
@@ -2300,7 +2479,7 @@ impl Workspace {
 
         #[cfg(target_os = "macos")]
         {
-            if title_bar_in_status_bar(cx) {
+            if !suppress_serialization && title_bar_in_status_bar(cx) {
                 update_traffic_light_position(window, cx);
             }
         }
@@ -2383,7 +2562,11 @@ impl Workspace {
             last_active_project_path: None,
             restoring_workspace: Rc::new(Cell::new(false)),
             restoring_from: Rc::default(),
+            preserved_remote_breakpoints: None,
+            observed_remote_breakpoints: Default::default(),
             keeps_saved_state_while_restoring: false,
+            suppress_serialization,
+            serialization_revoked: false,
         }
     }
 
@@ -2396,6 +2579,52 @@ impl Workspace {
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
+        let open = Self::prepare_local_open(
+            abs_paths,
+            app_state,
+            requesting_window,
+            env,
+            init,
+            open_mode,
+            None,
+            cx,
+        );
+        cx.spawn(async move |cx| Ok(open(cx).await?.expect("unconditional local open")))
+    }
+
+    /// Checks whether to open and activate a local workspace in the same
+    /// update that would create it, after preparing its project.
+    pub(crate) fn activate_local_if(
+        abs_paths: Vec<PathBuf>,
+        app_state: Arc<AppState>,
+        window: WindowHandle<MultiWorkspace>,
+        should_open: impl FnOnce(&mut MultiWorkspace, &mut Window, &mut Context<MultiWorkspace>) -> bool
+        + 'static,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let open = Self::prepare_local_open(
+            abs_paths,
+            app_state,
+            Some(window),
+            None,
+            None,
+            OpenMode::Activate,
+            Some(Box::new(should_open)),
+            cx,
+        );
+        cx.spawn(async move |cx| open(cx).await.map(|_| ()))
+    }
+
+    fn prepare_local_open(
+        abs_paths: Vec<PathBuf>,
+        app_state: Arc<AppState>,
+        requesting_window: Option<WindowHandle<MultiWorkspace>>,
+        env: Option<HashMap<String, String>>,
+        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        open_mode: OpenMode,
+        should_open: Option<LocalWorkspaceOpenCondition>,
+        cx: &mut App,
+    ) -> impl AsyncFnOnce(&mut AsyncApp) -> Result<Option<OpenResult>> + 'static {
         #[cfg(target_os = "windows")]
         let wsl_path = abs_paths
             .iter()
@@ -2413,7 +2642,10 @@ impl Workspace {
 
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
-        cx.spawn(async move |cx| {
+        // A fallback selects a workspace within its window, without raising that window.
+        let activate_window =
+            should_open.is_none() && matches!(open_mode, OpenMode::NewWindow | OpenMode::Activate);
+        async move |cx| {
             let mut paths_to_open = Vec::with_capacity(abs_paths.len());
             for path in abs_paths.into_iter() {
                 if let Some(canonical) = app_state.fs.canonicalize(&path).await.ok() {
@@ -2503,6 +2735,11 @@ impl Workspace {
                         .unwrap_or(false);
 
                     let workspace = window.update(cx, |multi_workspace, window, cx| {
+                        if should_open
+                            .is_some_and(|should_open| !should_open(multi_workspace, window, cx))
+                        {
+                            return None;
+                        }
                         let workspace = cx.new(|cx| {
                             let mut workspace = Workspace::new(
                                 Some(workspace_id),
@@ -2532,8 +2769,11 @@ impl Workspace {
                                 unreachable!()
                             }
                         }
-                        workspace
+                        Some(workspace)
                     })?;
+                    let Some(workspace) = workspace else {
+                        return Ok(None);
+                    };
                     (window, workspace)
                 } else {
                     let window_bounds_override = window_bounds_env_override();
@@ -2665,7 +2905,7 @@ impl Workspace {
                 })
                 .log_err();
 
-            if open_mode == OpenMode::NewWindow || open_mode == OpenMode::Activate {
+            if activate_window {
                 window
                     .update(cx, |_, window, _cx| {
                         window.activate_window();
@@ -2682,12 +2922,12 @@ impl Workspace {
                 })
                 .log_err();
 
-            Ok(OpenResult {
+            Ok(Some(OpenResult {
                 window,
                 workspace,
                 opened_items,
-            })
-        })
+            }))
+        }
     }
 
     pub fn project_group_key(&self, cx: &App) -> ProjectGroupKey {
@@ -2716,45 +2956,42 @@ impl Workspace {
 
     pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
         let left_dock = self.left_dock.read(cx);
-        let left_visible = left_dock.is_open();
-        let left_active_panel = left_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        // `zoomed_position` is kept in sync with individual panel zoom state
-        // by the dock code in `Dock::new` and `Dock::add_panel`.
-        let left_dock_zoom = self.zoomed_position == Some(DockPosition::Left);
+        let left = left_dock
+            .pending_serialized_state()
+            .cloned()
+            .unwrap_or_else(|| DockData {
+                visible: left_dock.is_open(),
+                active_panel: left_dock
+                    .active_panel()
+                    .map(|panel| panel.persistent_name().to_string()),
+                zoom: self.zoomed_position == Some(DockPosition::Left),
+            });
 
         let right_dock = self.right_dock.read(cx);
-        let right_visible = right_dock.is_open();
-        let right_active_panel = right_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        let right_dock_zoom = self.zoomed_position == Some(DockPosition::Right);
+        let right = right_dock
+            .pending_serialized_state()
+            .cloned()
+            .unwrap_or_else(|| DockData {
+                visible: right_dock.is_open(),
+                active_panel: right_dock
+                    .active_panel()
+                    .map(|panel| panel.persistent_name().to_string()),
+                zoom: self.zoomed_position == Some(DockPosition::Right),
+            });
 
         let bottom_dock = self.bottom_dock.read(cx);
-        let bottom_visible = bottom_dock.is_open();
-        let bottom_active_panel = bottom_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        let bottom_dock_zoom = self.zoomed_position == Some(DockPosition::Bottom);
+        let bottom = bottom_dock
+            .pending_serialized_state()
+            .cloned()
+            .unwrap_or_else(|| DockData {
+                visible: bottom_dock.is_open(),
+                active_panel: bottom_dock
+                    .active_panel()
+                    .map(|panel| panel.persistent_name().to_string()),
+                zoom: self.zoomed_position == Some(DockPosition::Bottom),
+            });
 
-        DockStructure {
-            left: DockData {
-                visible: left_visible,
-                active_panel: left_active_panel,
-                zoom: left_dock_zoom,
-            },
-            right: DockData {
-                visible: right_visible,
-                active_panel: right_active_panel,
-                zoom: right_dock_zoom,
-            },
-            bottom: DockData {
-                visible: bottom_visible,
-                active_panel: bottom_active_panel,
-                zoom: bottom_dock_zoom,
-            },
-        }
+        DockStructure { left, right, bottom }
     }
 
     pub fn set_dock_structure(
@@ -3985,7 +4222,32 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
+        self.prepare_to_close_internal(close_intent, None, window, cx)
+    }
+
+    pub(crate) fn prepare_to_remove(
+        &mut self,
+        close_save_receipts: Rc<RefCell<CloseSaveReceipts>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        self.prepare_to_close_internal(
+            CloseIntent::ReplaceWindow,
+            Some(close_save_receipts),
+            window,
+            cx,
+        )
+    }
+
+    fn prepare_to_close_internal(
+        &mut self,
+        close_intent: CloseIntent,
+        close_save_receipts: Option<Rc<RefCell<CloseSaveReceipts>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
         let active_call = self.active_global_call();
+        let is_workspace_removal = close_save_receipts.is_some();
 
         cx.spawn_in(window, async move |this, cx| {
             this.update(cx, |this, _| {
@@ -4049,7 +4311,7 @@ impl Workspace {
                         }
                     }
                 }
-                if close_intent == CloseIntent::ReplaceWindow {
+                if close_intent == CloseIntent::ReplaceWindow && !is_workspace_removal {
                     _ = cx.update(|_window, cx| {
                         let multi_workspace = cx
                             .windows()
@@ -4092,15 +4354,16 @@ impl Workspace {
                     this.save_all_internal(
                         SaveIntent::Close,
                         allow_hot_exit_serialization,
+                        close_save_receipts,
                         window,
                         cx,
                     )
                 })?
                 .await;
 
-            // If we're not quitting, but closing, we remove the workspace from
-            // the current session.
-            if close_intent != CloseIntent::Quit
+            // Multi-workspace removal saves the detached layout after all consent checks.
+            if !is_workspace_removal
+                && close_intent != CloseIntent::Quit
                 && !save_last_workspace
                 && save_result.as_ref().is_ok_and(|&res| res)
             {
@@ -4116,6 +4379,7 @@ impl Workspace {
         self.save_all_internal(
             action.save_intent.unwrap_or(SaveIntent::SaveAll),
             true,
+            None,
             window,
             cx,
         )
@@ -4204,10 +4468,23 @@ impl Workspace {
         state.task.clone().unwrap()
     }
 
+    /// Prompts the user to save or discard each dirty item, returning
+    /// `true` if they confirmed (saved/discarded everything) or `false`
+    /// if they cancelled. Used before removing worktree roots during
+    /// thread archival.
+    pub fn prompt_to_save_or_discard_dirty_items(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        self.save_all_internal(SaveIntent::Close, true, None, window, cx)
+    }
+
     fn save_all_internal(
         &mut self,
         mut save_intent: SaveIntent,
         allow_hot_exit_serialization: bool,
+        close_save_receipts: Option<Rc<RefCell<CloseSaveReceipts>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
@@ -4289,6 +4566,7 @@ impl Workspace {
                 dirty_items
             };
 
+            let mut receipts = close_save_receipts.as_ref().map(|_| CloseSaveReceipts::default());
             for (pane, item) in dirty_items {
                 let (singleton, project_entry_ids) = cx.update(|_, cx| {
                     (
@@ -4296,11 +4574,30 @@ impl Workspace {
                         item.project_entry_ids(cx),
                     )
                 })?;
+                let (deleted_tabs, save_as_roots) = match &mut receipts {
+                    Some(receipts) => (
+                        Some(&mut receipts.deleted_tabs),
+                        Some(&mut receipts.save_as_roots),
+                    ),
+                    None => (None, None),
+                };
                 if (singleton || !project_entry_ids.is_empty())
-                    && !Pane::save_item(project.clone(), pane, &*item, save_intent, cx).await?
+                    && !Pane::save_item_with_close_receipts(
+                        project.clone(),
+                        pane,
+                        &*item,
+                        save_intent,
+                        deleted_tabs,
+                        save_as_roots,
+                        cx,
+                    )
+                    .await?
                 {
                     return Ok(false);
                 }
+            }
+            if let Some((receipts, output)) = receipts.zip(close_save_receipts) {
+                output.replace(receipts);
             }
             Ok(true)
         })
@@ -5209,6 +5506,9 @@ impl Workspace {
     // Otherwise, focusing the center pane triggers dismiss_zoomed_items_to_reveal
     // which closes the zoomed dock.
     pub fn fallback_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        if let Some(modal_focus) = self.modal_layer.read(cx).active_modal_focus_handle(cx) {
+            return modal_focus;
+        }
         self.all_docks()
             .into_iter()
             .find_map(|dock| {
@@ -5286,7 +5586,9 @@ impl Workspace {
             .detach();
         self.panes.push(pane.clone());
 
-        window.focus(&pane.focus_handle(cx), cx);
+        if self.is_active_in_window() {
+            window.focus(&pane.focus_handle(cx), cx);
+        }
 
         cx.emit(Event::PaneAdded(pane.clone()));
         pane
@@ -5469,6 +5771,10 @@ impl Workspace {
             };
 
             pane.update_in(cx, |pane, window, cx| {
+                let focus_item = focus_item
+                    && workspace
+                        .read_with(cx, |workspace, _| workspace.is_active_in_window())
+                        .unwrap_or(false);
                 pane.open_item(
                     project_entry_id,
                     project_path,
@@ -5763,7 +6069,7 @@ impl Workspace {
                         let Some(pane) = pane.upgrade() else {
                             return;
                         };
-                        let focus_item = workspace.owns_window_chrome();
+                        let focus_item = workspace.is_active_in_window();
                         pane.update(cx, |pane, cx| {
                             pane.open_item(
                                 entry_id, path, focus_item, true, true, None, window, cx,
@@ -7115,17 +7421,12 @@ impl Workspace {
         self.update_window_title(window, cx);
     }
 
-    /// Whether this workspace may write the platform window's title and edited
-    /// indicator.
-    ///
-    /// In a multi-workspace window several workspaces share one platform
-    /// window, so only the active one is allowed to write that chrome —
-    /// otherwise a background workspace's project/item events would clobber the
-    /// active workspace's title. `MultiWorkspace` publishes the active
-    /// workspace's id into the shared `active_workspace_id` cell, which we
-    /// simply compare against our own id. A workspace with no shared cell (e.g.
-    /// a plain test window) owns its window unconditionally.
-    fn owns_window_chrome(&self) -> bool {
+    /// Whether this workspace is selected in its window. A standalone workspace
+    /// always owns its window.
+    pub fn is_active_in_window(&self) -> bool {
+        if self.suppress_serialization {
+            return false;
+        }
         match &self.active_workspace_id {
             Some(active_workspace_id) => active_workspace_id.get() == self.weak_self.entity_id(),
             None => true,
@@ -7133,7 +7434,7 @@ impl Workspace {
     }
 
     fn update_window_title(&mut self, window: &mut Window, cx: &mut App) {
-        if !self.owns_window_chrome() {
+        if !self.is_active_in_window() {
             return;
         }
         self.apply_window_title(window, cx);
@@ -7291,7 +7592,7 @@ impl Workspace {
     }
 
     fn update_window_edited(&mut self, window: &mut Window, cx: &mut App) {
-        if !self.owns_window_chrome() {
+        if !self.is_active_in_window() {
             return;
         }
         let is_edited = self.is_window_edited(cx);
@@ -7976,6 +8277,10 @@ impl Workspace {
         self.database_id
     }
 
+    pub fn serialization_revoked(&self) -> bool {
+        self.serialization_revoked
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
         self.database_id = Some(id);
@@ -7986,6 +8291,9 @@ impl Workspace {
     }
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.suppress_serialization || self.serialization_revoked {
+            return Task::ready(());
+        }
         let Some(display) = window.display(cx) else {
             return Task::ready(());
         };
@@ -8031,10 +8339,29 @@ impl Workspace {
     /// to the DB immediately. Returns a task the caller can await to ensure the
     /// writes complete before the process exits.
     pub fn flush_serialization(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.serialization_revoked {
+            return Task::ready(());
+        }
         self._schedule_serialize_workspace.take();
         self._serialize_workspace_task.take();
         self.bounds_save_task_queued.take();
 
+        let item_tasks = self.flush_item_serialization(cx);
+        let bounds_task = self.save_window_bounds(window, cx);
+        let serialize_task = self.serialize_workspace_internal(window, cx);
+        cx.background_spawn(async move {
+            bounds_task.await;
+            serialize_task.await;
+            for result in futures::future::join_all(item_tasks).await {
+                result.log_err();
+            }
+        })
+    }
+
+    fn flush_item_serialization(
+        &mut self,
+        cx: &mut App,
+    ) -> Vec<impl Future<Output = Result<()>> + use<>> {
         let serializable_items = self
             .panes
             .iter()
@@ -8044,7 +8371,7 @@ impl Workspace {
                 items.entry(item.item_id()).or_insert(item);
                 items
             });
-        let item_tasks = serializable_items
+        serializable_items
             .into_values()
             .filter_map(|item| {
                 let item_id = item.item_id();
@@ -8054,15 +8381,48 @@ impl Workspace {
                         .with_context(|| format!("flushing serialization of item {item_id:?}"))
                 })
             })
-            .collect::<Vec<_>>();
-        let bounds_task = self.save_window_bounds(window, cx);
-        let serialize_task = self.serialize_workspace_internal(window, cx);
+            .collect()
+    }
+
+    fn flush_serialization_fallible(
+        &mut self,
+        allow_while_suppressed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        if self.serialization_revoked {
+            return Task::ready(Err(anyhow!("workspace serialization was revoked")));
+        }
+        if self.suppress_serialization && !allow_while_suppressed {
+            return Task::ready(Ok(()));
+        }
+        let Some(database_id) = self.database_id() else {
+            return Task::ready(Err(anyhow!("workspace has no database ID")));
+        };
+        let WorkspaceLocation::Location(location, paths) = self.workspace_location(cx) else {
+            return Task::ready(Err(anyhow!("workspace has no location to persist")));
+        };
+        let snapshot = self.capture_serialized_workspace(
+            database_id,
+            Some(window.window_handle().window_id().as_u64()),
+            location,
+            paths,
+            None,
+            window,
+            cx,
+        );
+        let item_tasks = self.flush_item_serialization(cx);
+        let bounds_task = (!self.suppress_serialization).then(|| self.save_window_bounds(window, cx));
+        let db = WorkspaceDb::global(cx);
         cx.background_spawn(async move {
-            bounds_task.await;
-            serialize_task.await;
+            // Do not publish pane references until all their item writes have succeeded.
             for result in futures::future::join_all(item_tasks).await {
-                result.log_err();
+                result?;
             }
+            if let Some(bounds_task) = bounds_task {
+                bounds_task.await;
+            }
+            db.save_workspace_fallible(snapshot).await
         })
     }
 
@@ -8133,7 +8493,7 @@ impl Workspace {
         } else if removing_active_pane {
             let fallback_pane = self.panes.last().unwrap().clone();
             self.set_active_pane(&fallback_pane, window, cx);
-            if !self.has_active_modal(window, cx) {
+            if self.is_active_in_window() && !self.has_active_modal(window, cx) {
                 fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
             }
         }
@@ -8144,6 +8504,9 @@ impl Workspace {
     }
 
     fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suppress_serialization {
+            return;
+        }
         if self._schedule_serialize_workspace.is_none() {
             self._schedule_serialize_workspace =
                 Some(cx.spawn_in(window, async move |this, cx| {
@@ -8161,11 +8524,87 @@ impl Workspace {
     }
 
     fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        let window_id = Some(window.window_handle().window_id().as_u64());
+        self.serialize_workspace_snapshot(window_id, window, cx)
+    }
+
+    fn clear_serialization_for_detach(&mut self) {
+        self.session_id.take();
+        self._schedule_serialize_workspace.take();
+        self._serialize_workspace_task.take();
+    }
+
+    fn revoke_serialization(&mut self) {
+        self.serialization_revoked = true;
+        self.clear_serialization_for_detach();
+    }
+
+    fn serialize_detached_workspace(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
+        self.clear_serialization_for_detach();
+        self.serialize_workspace_snapshot(None, window, cx)
+    }
+
+    fn serialize_workspace_snapshot(
+        &self,
+        window_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<()> {
+        if self.suppress_serialization || self.serialization_revoked {
+            return Task::ready(());
+        }
         let Some(database_id) = self.database_id() else {
             return Task::ready(());
         };
+        match self.workspace_location(cx) {
+            WorkspaceLocation::Location(location, paths) => {
+                let save_default_docks = paths.is_empty() && location == SerializedWorkspaceLocation::Local;
+                let snapshot = self.capture_serialized_workspace(
+                    database_id, window_id, location, paths, None, window, cx,
+                );
+                let db = WorkspaceDb::global(cx);
+                let kvp = db::kvp::KeyValueStore::global(cx);
+                cx.background_spawn(async move {
+                    if save_default_docks {
+                        persistence::write_default_dock_state(&kvp, snapshot.docks.clone())
+                            .await
+                            .log_err();
+                    }
+                    db.save_workspace(snapshot).await;
+                })
+            }
+            WorkspaceLocation::None => {
+                let docks = self.capture_dock_state(window, cx);
+                let db = WorkspaceDb::global(cx);
+                let kvp = db::kvp::KeyValueStore::global(cx);
+                cx.background_spawn(async move {
+                    if window_id.is_none() {
+                        db.set_session_binding(database_id, None, None)
+                            .await
+                            .log_err();
+                    }
+                    persistence::write_default_dock_state(&kvp, docks)
+                        .await
+                        .log_err();
+                })
+            }
+        }
+    }
+
+    fn capture_serialized_workspace(
+        &self,
+        database_id: WorkspaceId,
+        window_id: Option<u64>,
+        location: SerializedWorkspaceLocation,
+        paths: PathList,
+        reconnect_kinds: Option<&HashMap<EntityId, Arc<str>>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> SerializedWorkspace {
         fn build_serialized_pane_group(
             pane_group: &Member,
+            fallback_active_pane: Option<&Entity<Pane>>,
+            reconnect_kinds: Option<&HashMap<EntityId, Arc<str>>>,
             window: &mut Window,
             cx: &mut App,
         ) -> SerializedPaneGroup {
@@ -8179,110 +8618,177 @@ impl Workspace {
                     axis: SerializedAxis(*axis),
                     children: members
                         .iter()
-                        .map(|member| build_serialized_pane_group(member, window, cx))
-                        .collect::<Vec<_>>(),
+                        .map(|member| {
+                            build_serialized_pane_group(
+                                member, fallback_active_pane, reconnect_kinds, window, cx,
+                            )
+                        })
+                        .collect(),
                     flexes: Some(flexes.lock().clone()),
                 },
-                Member::Pane(pane_handle) => {
-                    SerializedPaneGroup::Pane(serialize_pane_handle(pane_handle, window, cx))
+                Member::Pane(pane_handle) => SerializedPaneGroup::Pane(serialize_pane_handle(
+                    pane_handle, fallback_active_pane, reconnect_kinds, window, cx,
+                )),
+            }
+        }
+
+        let mut bookmarks = self.project.update(cx, |project, cx| {
+            project.bookmark_store().read(cx).all_serialized_bookmarks(cx)
+        });
+        let mut breakpoints = self.project.update(cx, |project, cx| {
+            project.breakpoint_store().read(cx).all_source_breakpoints(cx)
+        });
+        let user_toolchains = self.project.read(cx).user_toolchains(cx).unwrap_or_default();
+        let fallback_active_pane = (!self
+            .center
+            .panes()
+            .into_iter()
+            .any(|pane| pane.read(cx).has_focus(window, cx)))
+        .then_some(&self.active_pane);
+        let mut center_group = build_serialized_pane_group(
+            &self.center.root, fallback_active_pane, reconnect_kinds, window, cx,
+        );
+        let mut docks = self.capture_dock_state(window, cx);
+        if let Some(restoring_from) = self.restoring_from.borrow().clone() {
+            if self.restoring_workspace.get() {
+                center_group = restoring_from
+                    .center_group
+                    .with_panes_opened_while_restoring(center_group);
+                docks = restoring_from.docks;
+                add_saved_rows(&mut bookmarks, restoring_from.bookmarks, |bookmark| bookmark.row);
+            }
+            add_saved_rows(&mut breakpoints, restoring_from.breakpoints, |breakpoint| breakpoint.row);
+        }
+        if let Some(preserved) = &self.preserved_remote_breakpoints {
+            for (path, saved) in preserved {
+                let rows = breakpoints.entry(path.clone()).or_default();
+                // Only live rows can supersede saved rows; keep distinct points on the same line.
+                let mut live = rows.clone();
+                for point in saved {
+                    if let Some(index) = live.iter().position(|row| row == point) {
+                        live.swap_remove(index);
+                    } else {
+                        rows.push(point.clone());
+                    }
                 }
             }
         }
-
-        fn build_serialized_docks(
-            this: &Workspace,
-            window: &mut Window,
-            cx: &mut App,
-        ) -> DockStructure {
-            this.capture_dock_state(window, cx)
+        SerializedWorkspace {
+            id: database_id,
+            location,
+            paths,
+            identity_paths: Some(self.project_group_key(cx).path_list().clone()),
+            center_group,
+            window_bounds: Some(SerializedWindowBounds(window.window_bounds())),
+            display: Default::default(),
+            docks,
+            centered_layout: self.centered_layout,
+            session_id: self.session_id.clone(),
+            bookmarks,
+            breakpoints,
+            window_id,
+            user_toolchains,
+            recent_navigation_history: self.persisted_recent_navigation_history.clone(),
+            path_style: self.path_style(cx),
         }
+    }
 
-        match self.workspace_location(cx) {
-            WorkspaceLocation::Location(location, paths) => {
-                let mut bookmarks = self.project.update(cx, |project, cx| {
-                    project
-                        .bookmark_store()
-                        .read(cx)
-                        .all_serialized_bookmarks(cx)
-                });
-
-                let mut breakpoints = self.project.update(cx, |project, cx| {
-                    project
-                        .breakpoint_store()
-                        .read(cx)
-                        .all_source_breakpoints(cx)
-                });
-                let user_toolchains = self
-                    .project
-                    .read(cx)
-                    .user_toolchains(cx)
-                    .unwrap_or_default();
-
-                let mut center_group = build_serialized_pane_group(&self.center.root, window, cx);
-                let mut docks = build_serialized_docks(self, window, cx);
-                if let Some(restoring_from) = self.restoring_from.borrow().clone() {
-                    if self.restoring_workspace.get() {
-                        center_group = restoring_from
-                            .center_group
-                            .with_panes_opened_while_restoring(center_group);
-                        docks = restoring_from.docks;
-                        add_saved_rows(&mut bookmarks, restoring_from.bookmarks, |bookmark| {
-                            bookmark.row
-                        });
-                    }
-                    add_saved_rows(&mut breakpoints, restoring_from.breakpoints, |breakpoint| {
-                        breakpoint.row
-                    });
+    fn reconnect_pane_items(&self, cx: &App) -> Vec<ReconnectPaneState> {
+        self.panes
+            .iter()
+            .map(|pane| {
+                let id = pane.entity_id();
+                let pane = pane.read(cx);
+                ReconnectPaneState {
+                    id,
+                    active_item: pane.active_item().map(|item| item.item_id()),
+                    pinned_count: pane.pinned_count(),
+                    items: pane
+                        .items()
+                        .map(|item| (item.item_id(), item.reconnect_state_fingerprint(cx)))
+                        .collect(),
                 }
-                let default_docks = (paths.is_empty()
-                    && location == SerializedWorkspaceLocation::Local)
-                    .then(|| docks.clone());
-                let window_bounds = Some(SerializedWindowBounds(window.window_bounds()));
-                let identity_paths_hint = self.project_group_key(cx).path_list().clone();
-                let recent_navigation_history = self.persisted_recent_navigation_history.clone();
-                let path_style = self.path_style(cx);
+            })
+            .collect()
+    }
 
-                let serialized_workspace = SerializedWorkspace {
-                    id: database_id,
-                    location,
-                    paths,
-                    identity_paths: Some(identity_paths_hint),
-                    center_group,
-                    window_bounds,
-                    display: Default::default(),
-                    docks,
-                    centered_layout: self.centered_layout,
-                    session_id: self.session_id.clone(),
-                    bookmarks,
-                    breakpoints,
-                    window_id: Some(window.window_handle().window_id().as_u64()),
-                    user_toolchains,
-                    recent_navigation_history,
-                    path_style,
-                };
-
-                let db = WorkspaceDb::global(cx);
-                let kvp = db::kvp::KeyValueStore::global(cx);
-                cx.background_spawn(async move {
-                    if let Some(docks) = default_docks {
-                        persistence::write_default_dock_state(&kvp, docks)
-                            .await
-                            .log_err();
-                    }
-                    db.save_workspace(serialized_workspace).await;
-                })
+    fn capture_for_reconnect(
+        &mut self,
+        workspace_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<ReconnectWorkspaceCapture> {
+        if self.serialization_revoked {
+            return Err(anyhow!("workspace was reopened in another window"));
+        }
+        let WorkspaceLocation::Location(location, paths) = self.workspace_location(cx) else {
+            return Err(anyhow!("reconnect workspace has no location"));
+        };
+        let items: Vec<_> = self.items(cx).map(|item| item.boxed_clone()).collect();
+        let mut seen = HashSet::default();
+        let mut kinds = HashMap::default();
+        let mut snapshots = ReconnectItems::default();
+        let mut fallback = Vec::new();
+        for item in &items {
+            let id = item.item_id();
+            if !seen.insert(id) {
+                return Err(anyhow!("reconnect item {id:?} appears in multiple panes"));
             }
-            WorkspaceLocation::None => {
-                // Save dock state for empty non-local workspaces
-                let docks = build_serialized_docks(self, window, cx);
-                let kvp = db::kvp::KeyValueStore::global(cx);
-                cx.background_spawn(async move {
-                    persistence::write_default_dock_state(&kvp, docks)
-                        .await
-                        .log_err();
-                })
+            match item.capture_for_reconnect(cx)? {
+                ReconnectItemCapture::Snapshot(snapshot) => {
+                    let kind = item
+                        .to_serializable_item_handle(cx)
+                        .map_or("ReconnectSnapshot", |item| item.serialized_item_kind());
+                    kinds.insert(id, Arc::from(kind));
+                    snapshots.insert(id.as_u64(), snapshot);
+                }
+                capture => {
+                    if item.is_dirty(cx) {
+                        return Err(anyhow!("cannot transfer unsaved item {id:?} across reconnect"));
+                    }
+                    if matches!(capture, ReconnectItemCapture::Fallback)
+                        && let Some(item) = item.to_serializable_item_handle(cx)
+                    {
+                        kinds.insert(id, Arc::from(item.serialized_item_kind()));
+                        fallback.push(item);
+                    }
+                }
             }
         }
+        let panes = self.reconnect_pane_items(cx);
+        let item_guard = ItemCloseGuard::new(items, window, cx);
+        let snapshot = self.capture_serialized_workspace(
+            workspace_id,
+            Some(window.window_handle().window_id().as_u64()),
+            location,
+            paths,
+            Some(&kinds),
+            window,
+            cx,
+        );
+        let fallback_writes = fallback
+            .into_iter()
+            .filter_map(|item| {
+                item.serialize(self, false, cx)
+                    .map(|task| (item.item_id(), task))
+            })
+            .collect();
+        let mut guard_snapshot = snapshot.clone();
+        guard_snapshot.window_bounds = None;
+        guard_snapshot.display = None;
+        Ok(ReconnectWorkspaceCapture {
+            snapshot,
+            items: snapshots,
+            fallback_writes,
+            origin: ReconnectOriginGuard {
+                workspace_id: self.weak_self.entity_id(),
+                active_pane_id: self.active_pane.entity_id(),
+                panes,
+                snapshot: guard_snapshot,
+                kinds,
+                item_guard,
+            },
+        })
     }
 
     fn workspace_location(&self, cx: &App) -> WorkspaceLocation {
@@ -8352,6 +8858,9 @@ impl Workspace {
         &mut self,
         item: Box<dyn SerializableItemHandle>,
     ) -> Result<()> {
+        if self.suppress_serialization || self.serialization_revoked {
+            return Ok(());
+        }
         self.serializable_items_tx
             .unbounded_send(item)
             .map_err(|err| anyhow!("failed to send serializable item over channel: {err}"))
@@ -8360,6 +8869,18 @@ impl Workspace {
     pub(crate) fn load_workspace(
         serialized_workspace: SerializedWorkspace,
         paths_to_open: Vec<Option<ProjectPath>>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Task<Result<Vec<Option<Box<dyn ItemHandle>>>>> {
+        Self::load_workspace_inner(serialized_workspace, paths_to_open, false, true, None, window, cx)
+    }
+
+    fn load_workspace_inner(
+        serialized_workspace: SerializedWorkspace,
+        paths_to_open: Vec<Option<ProjectPath>>,
+        strict_items: bool,
+        commit_persistence: bool,
+        mut reconnect_items: Option<ReconnectRestoreState>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<Result<Vec<Option<Box<dyn ItemHandle>>>>> {
@@ -8377,8 +8898,15 @@ impl Workspace {
             // Traverse the splits tree and add to things
             if let Some((group, active_pane, items)) = serialized_workspace
                 .center_group
-                .deserialize(&project, serialized_workspace.id, workspace.clone(), cx)
-                .await
+                .deserialize(
+                    &project,
+                    serialized_workspace.id,
+                    workspace.clone(),
+                    strict_items,
+                    &mut reconnect_items,
+                    cx,
+                )
+                .await?
             {
                 center_items = Some(items);
                 center_group = Some((group, active_pane))
@@ -8447,7 +8975,11 @@ impl Workspace {
 
                     if let Some(active_pane) = active_pane {
                         workspace.set_active_pane(&active_pane, window, cx);
-                        cx.focus_self(window);
+                        cx.defer_in(window, |workspace, window, cx| {
+                            if workspace.is_active_in_window() {
+                                window.focus(&workspace.focus_handle(cx), cx);
+                            }
+                        });
                     } else {
                         workspace.set_active_pane(&workspace.center.first_pane(), window, cx);
                     }
@@ -8493,7 +9025,8 @@ impl Workspace {
                         }
                     }
                     if let Some(item) = kept_item_in_use {
-                        workspace.activate_item(item.as_ref(), true, true, window, cx);
+                        let focus_item = workspace.is_active_in_window();
+                        workspace.activate_item(item.as_ref(), true, focus_item, window, cx);
                     }
                 }
 
@@ -8538,12 +9071,20 @@ impl Workspace {
                 workspace.restoring_from.borrow_mut().take();
             })?;
 
+            // Reconnect must not delete the only persisted copy if a later flush fails.
+            if !commit_persistence {
+                return Ok(opened_items);
+            }
+
             // Clean up all the items that have _not_ been loaded. Our ItemIds aren't stable. That means
             // after loading the items, we might have different items and in order to avoid
             // the database filling up, we delete items that haven't been loaded now.
             //
             // The items that have been loaded, have been saved after they've been added to the workspace.
-            let clean_up_tasks = workspace.update_in(cx, |_, window, cx| {
+            let clean_up_tasks = workspace.update_in(cx, |workspace, window, cx| {
+                if workspace.serialization_revoked {
+                    return Vec::new();
+                }
                 item_ids_by_kind
                     .into_iter()
                     .map(|(item_kind, loaded_items)| {
@@ -9985,7 +10526,29 @@ impl Drop for StopRestoringOnDrop {
 fn open_items(
     workspace: &mut Workspace,
     serialized_workspace: Option<SerializedWorkspace>,
+    project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
+    open_items_internal(
+        workspace,
+        serialized_workspace,
+        project_paths_to_open,
+        false,
+        true,
+        None,
+        window,
+        cx,
+    )
+}
+
+fn open_items_internal(
+    workspace: &mut Workspace,
+    serialized_workspace: Option<SerializedWorkspace>,
     mut project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
+    strict_items: bool,
+    commit_persistence: bool,
+    reconnect_items: Option<ReconnectRestoreState>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
@@ -10003,16 +10566,24 @@ fn open_items(
             }
         });
     let restored_items = serialized_workspace.map(|serialized_workspace| {
-        Workspace::load_workspace(
-            serialized_workspace,
-            project_paths_to_open
-                .iter()
-                .map(|(_, project_path)| project_path)
-                .cloned()
-                .collect(),
-            window,
-            cx,
-        )
+        let paths_to_open = project_paths_to_open
+            .iter()
+            .map(|(_, project_path)| project_path)
+            .cloned()
+            .collect();
+        if commit_persistence {
+            Workspace::load_workspace(serialized_workspace, paths_to_open, window, cx)
+        } else {
+            Workspace::load_workspace_inner(
+                serialized_workspace,
+                paths_to_open,
+                strict_items,
+                false,
+                reconnect_items,
+                window,
+                cx,
+            )
+        }
     });
 
     cx.spawn_in(window, async move |workspace, cx| {
@@ -10095,6 +10666,11 @@ fn open_items(
 
         let tasks = futures::future::join_all(tasks);
         for (ix, path_open_result) in tasks.await.into_iter().flatten() {
+            let path_open_result = if strict_items {
+                Ok(path_open_result?)
+            } else {
+                path_open_result
+            };
             opened_items[ix] = Some(path_open_result);
         }
 
@@ -11176,10 +11752,15 @@ pub async fn apply_restored_multiworkspace_state(
     if !project_groups.is_empty() {
         // Resolve linked worktree paths to their main repo paths so
         // stale keys from previous sessions get normalized and deduped.
+        let mut groups = project_groups
+            .iter()
+            .cloned()
+            .map(SerializedProjectGroup::into_restored_state)
+            .collect::<Vec<_>>();
+        multi_workspace::assign_redacted_route_slots(&mut groups);
         let mut resolved_groups: Vec<SerializedProjectGroupState> = Vec::new();
-        for serialized in project_groups.iter().cloned() {
-            let SerializedProjectGroupState { key, expanded } = serialized.into_restored_state();
-            if key.path_list().paths().is_empty() {
+        for SerializedProjectGroupState { key, expanded } in groups {
+            if key.is_empty() {
                 continue;
             }
             let mut resolved_paths = Vec::new();
@@ -11195,9 +11776,15 @@ pub async fn apply_restored_multiworkspace_state(
                     resolved_paths.push(path.to_path_buf());
                 }
             }
-            let resolved =
+            let mut resolved =
                 ProjectGroupKey::new(key.host().cloned(), PathList::new(&resolved_paths));
-            if !resolved_groups.iter().any(|g| g.key == resolved) {
+            if let Some(slot) = key.redacted_route_slot() {
+                resolved = resolved.with_redacted_route_slot(slot);
+            }
+            if !resolved_groups
+                .iter()
+                .any(|g| multi_workspace::matches_restored_project_group(&g.key, &resolved))
+            {
                 resolved_groups.push(SerializedProjectGroupState {
                     key: resolved,
                     expanded,
@@ -11451,6 +12038,8 @@ async fn join_channel_internal(
 
 fn serialize_pane_handle(
     pane_handle: &Entity<Pane>,
+    fallback_active_pane: Option<&Entity<Pane>>,
+    reconnect_kinds: Option<&HashMap<EntityId, Arc<str>>>,
     window: &mut Window,
     cx: &mut App,
 ) -> SerializedPane {
@@ -11467,7 +12056,13 @@ fn serialize_pane_handle(
             .items()
             .enumerate()
             .filter_map(|(index, handle)| {
-                let Some(handle) = handle.to_serializable_item_handle(cx) else {
+                let item_id = handle.item_id();
+                let kind = match reconnect_kinds {
+                    Some(kinds) => kinds.get(&item_id).cloned(),
+                    None => handle.to_serializable_item_handle(cx)
+                        .map(|handle| Arc::from(handle.serialized_item_kind())),
+                };
+                let Some(kind) = kind else {
                     if pinned_region.contains(&index) {
                         pinned_count -= 1;
                     }
@@ -11475,15 +12070,19 @@ fn serialize_pane_handle(
                 };
 
                 Some(SerializedItem {
-                    kind: Arc::from(handle.serialized_item_kind()),
-                    item_id: handle.item_id().as_u64(),
-                    active: Some(handle.item_id()) == active_item_id,
-                    preview: pane.is_active_preview_item(handle.item_id()),
+                    kind,
+                    item_id: item_id.as_u64(),
+                    active: Some(item_id) == active_item_id,
+                    preview: pane.is_active_preview_item(item_id),
                 })
             })
             .collect::<Vec<_>>();
 
-        (items, pane.has_focus(window, cx), pinned_count)
+        (
+            items,
+            pane.has_focus(window, cx) || fallback_active_pane == Some(pane_handle),
+            pinned_count,
+        )
     };
 
     SerializedPane::new(items, active, pinned_count)
@@ -11649,8 +12248,13 @@ fn matches_remote_location(
     requested: &RemoteConnectionOptions,
 ) -> bool {
     match (connection, requested) {
-        (RemoteConnectionOptions::Ssh(_), RemoteConnectionOptions::Ssh(_)) => {
-            connection.identity() == requested.identity()
+        (
+            RemoteConnectionOptions::Ssh(active_ssh),
+            RemoteConnectionOptions::Ssh(requested_ssh),
+        ) => {
+            !active_ssh.unresolved_custom_route
+                && !requested_ssh.unresolved_custom_route
+                && connection.identity() == requested.identity()
         }
         (RemoteConnectionOptions::Wsl(connection), RemoteConnectionOptions::Wsl(requested)) => {
             // The WSL username is not consistently populated in the workspace location, so ignore it for now.
@@ -11659,7 +12263,10 @@ fn matches_remote_location(
         (
             RemoteConnectionOptions::Docker(connection),
             RemoteConnectionOptions::Docker(requested),
-        ) => connection.container_id == requested.container_id,
+        ) => {
+            connection.container_id == requested.container_id
+                && connection.use_podman == requested.use_podman
+        }
         #[cfg(any(test, feature = "test-support"))]
         (RemoteConnectionOptions::Mock(connection), RemoteConnectionOptions::Mock(requested)) => {
             connection.id == requested.id
@@ -11668,35 +12275,48 @@ fn matches_remote_location(
     }
 }
 
+/// Compares the routing options of SSH connections to the same endpoint.
+pub fn matches_ssh_route(
+    connection: &remote::SshConnectionOptions,
+    requested: &remote::SshConnectionOptions,
+) -> bool {
+    !connection.unresolved_custom_route
+        && !requested.unresolved_custom_route
+        && connection.args.as_deref().unwrap_or_default()
+        == requested.args.as_deref().unwrap_or_default()
+        && connection.port_forwards.as_deref().unwrap_or_default()
+            == requested.port_forwards.as_deref().unwrap_or_default()
+}
+
+fn matches_requested_remote_connection(
+    connection: &RemoteConnectionOptions,
+    requested: &RemoteConnectionOptions,
+) -> bool {
+    if !matches_remote_location(connection, requested) {
+        return false;
+    }
+
+    match (connection, requested) {
+        (RemoteConnectionOptions::Ssh(options), RemoteConnectionOptions::Ssh(requested_options)) => {
+            matches_ssh_route(options, requested_options)
+        }
+        (
+            RemoteConnectionOptions::Docker(options),
+            RemoteConnectionOptions::Docker(requested_options),
+        ) => {
+            options.remote_user == requested_options.remote_user
+                && options.use_podman == requested_options.use_podman
+        }
+        _ => true,
+    }
+}
+
 fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &App) -> bool {
     match requested {
         ProjectHost::Local => project.is_local(),
-        ProjectHost::Remote(requested) => {
-            let Some(connection) = project.remote_connection_options(cx) else {
-                return false;
-            };
-
-            if !matches_remote_location(connection, requested) {
-                return false;
-            }
-
-            match (connection, *requested) {
-                (
-                    RemoteConnectionOptions::Ssh(options),
-                    RemoteConnectionOptions::Ssh(requested_options),
-                ) => {
-                    // SSH arguments can override the host and user.
-                    // Normalize the args to make None == Some(vec![]) for comparison.
-                    options.args.as_deref().unwrap_or_default()
-                        == requested_options.args.as_deref().unwrap_or_default()
-                }
-                (
-                    RemoteConnectionOptions::Docker(options),
-                    RemoteConnectionOptions::Docker(requested_options),
-                ) => options.remote_user == requested_options.remote_user,
-                _ => true,
-            }
-        }
+        ProjectHost::Remote(requested) => project
+            .remote_connection_options(cx)
+            .is_some_and(|connection| matches_requested_remote_connection(connection, requested)),
     }
 }
 
@@ -11821,16 +12441,23 @@ pub fn find_existing_workspace(
                         }
 
                         let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
-                        let visibility = match open_options.workspace_matching {
-                            WorkspaceMatching::None => None,
-                            WorkspaceMatching::MatchExact => {
-                                project.visibility_for_paths(&paths, true, cx)
-                            }
-                            WorkspaceMatching::MatchSubpaths => {
-                                project.visibility_for_subpaths(&paths, cx)
-                            }
-                            WorkspaceMatching::MatchSubdirectory => {
-                                project.visibility_for_paths(&paths, false, cx)
+                        let visibility = if abs_paths.is_empty()
+                            && matches!(host, ProjectHost::Remote(_))
+                            && project.visible_worktrees(cx).next().is_none()
+                        {
+                            Some(true)
+                        } else {
+                            match open_options.workspace_matching {
+                                WorkspaceMatching::None => None,
+                                WorkspaceMatching::MatchExact => {
+                                    project.visibility_for_paths(&paths, true, cx)
+                                }
+                                WorkspaceMatching::MatchSubpaths => {
+                                    project.visibility_for_subpaths(&paths, cx)
+                                }
+                                WorkspaceMatching::MatchSubdirectory => {
+                                    project.visibility_for_paths(&paths, false, cx)
+                                }
                             }
                         };
 
@@ -12321,6 +12948,28 @@ pub fn create_and_open_local_file(
     })
 }
 
+#[derive(Clone)]
+struct ReconnectCancel(Shared<futures::future::BoxFuture<'static, ()>>);
+
+impl ReconnectCancel {
+    fn new(cancel_rx: oneshot::Receiver<()>) -> Self {
+        let wait: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+            if cancel_rx.await.is_err() {
+                futures::future::pending::<()>().await;
+            }
+        });
+        Self(wait.shared())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.clone().now_or_never().is_some()
+    }
+
+    fn wait(&self) -> Shared<futures::future::BoxFuture<'static, ()>> {
+        self.0.clone()
+    }
+}
+
 pub fn open_remote_project_with_new_connection(
     window: WindowHandle<MultiWorkspace>,
     remote_connection: Arc<dyn RemoteConnection>,
@@ -12328,27 +12977,51 @@ pub fn open_remote_project_with_new_connection(
     delegate: Arc<dyn RemoteClientDelegate>,
     app_state: Arc<AppState>,
     paths: Vec<PathBuf>,
+    reconnect_origin: Option<EntityId>,
     cx: &mut App,
 ) -> Task<Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
+        let cancel = ReconnectCancel::new(cancel_rx);
+        let (workspace_id, serialized_workspace) = if let Some(origin) = reconnect_origin {
+            let database_id = window.update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace();
+                if workspace.entity_id() != origin {
+                    return Err(anyhow!("reconnect workspace is no longer active"));
+                }
+                let workspace = workspace.read(cx);
+                if workspace.serialization_revoked {
+                    return Err(anyhow!("workspace was reopened in another window"));
+                }
+                Ok(workspace.database_id())
+            })??;
+            let workspace_id = match database_id {
+                Some(id) => id,
+                None => cx.update(|cx| WorkspaceDb::global(cx)).next_id().await?,
+            };
+            (workspace_id, None)
+        } else {
             deserialize_remote_project(remote_connection.connection_options(), paths.clone(), cx)
-                .await?;
+                .await?
+        };
 
-        let session = match cx
-            .update(|cx| {
+        let session = {
+            let (_client_cancel_tx, client_cancel_rx) = oneshot::channel();
+            let session_task = cx.update(|cx| {
                 remote::RemoteClient::new(
                     ConnectionIdentifier::Workspace(workspace_id.0),
                     remote_connection,
-                    cancel_rx,
+                    client_cancel_rx,
                     delegate,
                     cx,
                 )
-            })
-            .await?
-        {
-            Some(result) => result,
-            None => return Ok((None, Vec::new())),
+            });
+            futures::select_biased! {
+                _ = cancel.wait().fuse() => return Ok((None, Vec::new())),
+                result = session_task.fuse() => match result? {
+                    Some(result) => result,
+                    None => return Ok((None, Vec::new())),
+                },
+            }
         };
 
         let project = cx.update(|cx| {
@@ -12364,7 +13037,7 @@ pub fn open_remote_project_with_new_connection(
             )
         });
 
-        let (workspace, items) = open_remote_project_inner(
+        let opened = open_remote_project_inner(
             project,
             paths,
             workspace_id,
@@ -12373,9 +13046,16 @@ pub fn open_remote_project_with_new_connection(
             window,
             None,
             None,
+            reconnect_origin,
+            Some(cancel.clone()),
             cx,
         )
         .await?;
+        let (workspace, items) = match opened {
+            Some(opened) => opened,
+            None if cancel.is_cancelled() => return Ok((None, Vec::new())),
+            None => anyhow::bail!("reconnect workspace is no longer active"),
+        };
         Ok((Some(workspace), items))
     })
 }
@@ -12403,10 +13083,61 @@ pub fn open_remote_project_with_existing_connection(
             window,
             provisional_project_group_key,
             source_workspace,
+            None,
+            None,
             cx,
         )
-        .await
+        .await?
+        .context("unconditional remote open did not create a workspace")
     })
+}
+
+async fn abort_staged_reconnect(
+    staged_workspace: Entity<Workspace>,
+    origin_workspace_id: Option<EntityId>,
+    window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) {
+    let Some(origin_workspace_id) = origin_workspace_id else {
+        return;
+    };
+    staged_workspace.update(cx, |workspace, _| workspace.clear_serialization_for_detach());
+    let restore_origin = window
+        .update(cx, |multi_workspace, window, cx| {
+            let old_workspace = multi_workspace
+                .workspaces()
+                .find(|workspace| workspace.entity_id() == origin_workspace_id)?;
+            let items = old_workspace.read(cx).items(cx).cloned().collect::<Vec<_>>();
+            for item in items {
+                item.mark_for_reconnect_reserialize(cx);
+            }
+            Some(old_workspace.update(cx, |workspace, cx| {
+                workspace.flush_serialization(window, cx)
+            }))
+        })
+        .ok()
+        .flatten();
+    if let Some(restore_origin) = restore_origin {
+        restore_origin.await;
+    }
+}
+
+fn revoke_remote_workspace_writers(
+    app_state: &AppState,
+    workspace_id: WorkspaceId,
+    owner: &Entity<Workspace>,
+    cx: &mut App,
+) {
+    let previous_writers = app_state
+        .workspace_store
+        .read(cx)
+        .workspaces()
+        .filter_map(|workspace| workspace.upgrade())
+        .filter(|workspace| workspace != owner && workspace.read(cx).database_id() == Some(workspace_id))
+        .collect::<Vec<_>>();
+    for workspace in previous_writers {
+        workspace.update(cx, |workspace, _| workspace.revoke_serialization());
+    }
 }
 
 async fn open_remote_project_inner(
@@ -12418,17 +13149,32 @@ async fn open_remote_project_inner(
     window: WindowHandle<MultiWorkspace>,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
+    reconnect_origin: Option<EntityId>,
+    cancel: Option<ReconnectCancel>,
     cx: &mut AsyncApp,
-) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
+) -> Result<Option<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)>> {
+    let is_cancelled = || cancel.as_ref().is_some_and(ReconnectCancel::is_cancelled);
+    let wait_cancelled = |enabled| {
+        let cancel = cancel.clone();
+        async move {
+            match cancel {
+                Some(cancel) if enabled => cancel.wait().await,
+                _ => futures::future::pending::<()>().await,
+            }
+        }
+    };
+    let reconnecting = reconnect_origin.is_some();
     let mut project_paths_to_open = vec![];
     let mut project_path_errors = vec![];
 
     for path in paths {
-        let result = cx
-            .update(|cx| {
-                Workspace::project_path_for_path(project.clone(), path.as_path(), true, cx)
-            })
-            .await;
+        let task = cx.update(|cx| {
+            Workspace::project_path_for_path(project.clone(), path.as_path(), true, cx)
+        });
+        let result = futures::select_biased! {
+            _ = wait_cancelled(true).fuse() => return Ok(None),
+            result = task.fuse() => result,
+        };
         match result {
             Ok((_, project_path)) => {
                 project_paths_to_open.push((path, Some(project_path)));
@@ -12439,86 +13185,385 @@ async fn open_remote_project_inner(
         };
     }
 
-    if project_paths_to_open.is_empty() {
-        return Err(project_path_errors.pop().context("no paths given")?);
+    if (reconnect_origin.is_some() || project_paths_to_open.is_empty())
+        && let Some(error) = project_path_errors.pop()
+    {
+        return Err(error);
     }
 
-    let workspace = window.update(cx, |multi_workspace, window, cx| {
+    let staged = window.update(cx, |multi_workspace, window, cx| -> Result<_> {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let reconnect = if let Some(origin) = reconnect_origin {
+            let workspace = multi_workspace.workspace();
+            if workspace.entity_id() != origin {
+                return Ok(None);
+            }
+            Some(workspace.update(cx, |workspace, cx| {
+                workspace.capture_for_reconnect(workspace_id, window, cx)
+            })?)
+        } else {
+            None
+        };
+        let layout = reconnect
+            .as_ref()
+            .map(|capture| &capture.snapshot)
+            .or(serialized_workspace.as_ref());
+        let live_breakpoints = layout.filter(|layout| !layout.breakpoints.is_empty()).map(|_| {
+            let store = project.read(cx).breakpoint_store();
+            let store = store.read(cx);
+            let positions = store.all_breakpoints();
+            let rows = store.all_source_breakpoints(cx);
+            positions.into_iter().filter_map(|(path, points)| {
+                let rows = rows.get(&path)?;
+                (points.len() == rows.len()).then(|| {
+                    (path, points.into_iter().zip(rows.iter().cloned()).collect::<Vec<_>>())
+                })
+            }).collect()
+        });
         let new_workspace = cx.new(|cx| {
-            let mut workspace = Workspace::new(
+            let mut workspace = Workspace::new_inner(
                 Some(workspace_id),
                 project.clone(),
                 app_state.clone(),
+                reconnect_origin.is_some(),
                 window,
                 cx,
             );
             workspace.update_history(cx);
 
-            if let Some(ref serialized) = serialized_workspace {
-                workspace.centered_layout = serialized.centered_layout;
+            if let Some(layout) = layout {
+                workspace.centered_layout = layout.centered_layout;
+                if let Some(live_breakpoints) = live_breakpoints {
+                    // Preserve saved rows without claiming the server installed these points.
+                    workspace.preserved_remote_breakpoints = Some(layout.breakpoints.clone());
+                    workspace.observed_remote_breakpoints = live_breakpoints;
+                }
             }
 
             workspace
         });
 
-        if let Some(project_group_key) = provisional_project_group_key.clone() {
-            multi_workspace.activate_provisional_workspace(
-                new_workspace.clone(),
-                project_group_key,
-                window,
-                cx,
-            );
-        } else {
-            multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
-        }
-        new_workspace
-    })?;
-
-    let db = cx.update(|cx| WorkspaceDb::global(cx));
-    let toolchains = db.toolchains(workspace_id).await?;
-    for (toolchain, worktree_path, path) in toolchains {
-        project
-            .update(cx, |this, cx| {
-                let Some(worktree_id) =
-                    this.find_worktree(&worktree_path, cx)
-                        .and_then(|(worktree, rel_path)| {
-                            if rel_path.is_empty() {
-                                Some(worktree.read(cx).id())
-                            } else {
-                                None
-                            }
-                        })
-                else {
-                    return Task::ready(None);
-                };
-
-                this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
-            })
-            .await;
-    }
-
-    let items = window
-        .update(cx, |_, window, cx| {
-            window.activate_window();
-            workspace.update(cx, |workspace, cx| {
-                open_items(
-                    workspace,
-                    serialized_workspace,
-                    project_paths_to_open,
+        if reconnect_origin.is_none() {
+            revoke_remote_workspace_writers(&app_state, workspace_id, &new_workspace, cx);
+            if let Some(project_group_key) = provisional_project_group_key.clone() {
+                multi_workspace.activate_provisional_workspace(
+                    new_workspace.clone(),
+                    project_group_key,
                     window,
                     cx,
-                )
-            })
-        })?
-        .await?;
+                );
+            } else {
+                multi_workspace.activate(new_workspace.clone(), source_workspace.clone(), window, cx);
+            }
+        }
+        Ok(Some((new_workspace, reconnect)))
+    })??;
+    let Some((workspace, reconnect)) = staged else {
+        return Ok(None);
+    };
 
-    if project_path_errors.is_empty()
+    let (serialized_workspace, reconnect_items, origin_guard) = if let Some(reconnect) = reconnect {
+        let writes = futures::future::join_all(
+            reconnect.fallback_writes.into_iter().map(|(id, task)| async move { (id, task.await) }),
+        );
+        let written = writes.await;
+        if is_cancelled() {
+            abort_staged_reconnect(
+                workspace.clone(),
+                reconnect_origin,
+                window.clone(),
+                cx,
+            )
+            .await;
+            return Ok(None);
+        }
+        for (id, result) in written {
+            if let Err(error) = result.with_context(|| format!("serializing reconnect item {id:?}")) {
+                abort_staged_reconnect(
+                    workspace.clone(),
+                    reconnect_origin,
+                    window.clone(),
+                    cx,
+                )
+                .await;
+                return Err(error);
+            }
+        }
+        project.update(cx, |project, cx| {
+            for (scope, toolchains) in &reconnect.snapshot.user_toolchains {
+                for toolchain in toolchains {
+                    project.add_toolchain(toolchain.clone(), scope.clone(), cx);
+                }
+            }
+        });
+        (
+            Some(reconnect.snapshot),
+            Some(ReconnectRestoreState {
+                items: reconnect.items,
+                context: ReconnectRestoreContext::default(),
+            }),
+            Some(reconnect.origin),
+        )
+    } else {
+        (serialized_workspace, None, None)
+    };
+
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let toolchains = futures::select_biased! {
+        _ = wait_cancelled(reconnecting).fuse() => {
+            abort_staged_reconnect(
+                workspace.clone(),
+                reconnect_origin,
+                window.clone(),
+                cx,
+            )
+            .await;
+            return Ok(None);
+        },
+        toolchains = db.toolchains(workspace_id).fuse() => match toolchains {
+            Ok(toolchains) => toolchains,
+            Err(error) => {
+                abort_staged_reconnect(
+                    workspace.clone(),
+                    reconnect_origin,
+                    window.clone(),
+                    cx,
+                )
+                .await;
+                return Err(error);
+            }
+        },
+    };
+    for (toolchain, worktree_path, path) in toolchains {
+        let activation = project.update(cx, |this, cx| {
+            let Some(worktree_id) =
+                this.find_worktree(&worktree_path, cx)
+                    .and_then(|(worktree, rel_path)| {
+                        if rel_path.is_empty() {
+                            Some(worktree.read(cx).id())
+                        } else {
+                            None
+                        }
+                    })
+            else {
+                return Task::ready(None);
+            };
+
+            this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
+        });
+        futures::select_biased! {
+            _ = wait_cancelled(reconnecting).fuse() => {
+                abort_staged_reconnect(
+                    workspace.clone(),
+                    reconnect_origin,
+                    window.clone(),
+                    cx,
+                )
+                .await;
+                return Ok(None);
+            },
+            _ = activation.fuse() => {},
+        }
+    }
+
+    let open_task = match window.update(cx, |multi_workspace, window, cx| {
+        if !reconnecting && multi_workspace.workspace() == &workspace {
+            window.activate_window();
+        }
+        workspace.update(cx, |workspace, cx| {
+            open_items_internal(
+                workspace,
+                serialized_workspace,
+                project_paths_to_open,
+                reconnecting,
+                !reconnecting,
+                reconnect_items,
+                window,
+                cx,
+            )
+        })
+    }) {
+        Ok(open_task) => open_task,
+        Err(error) => {
+            abort_staged_reconnect(
+                workspace.clone(),
+                reconnect_origin,
+                window.clone(),
+                cx,
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    let opened = futures::select_biased! {
+        _ = wait_cancelled(reconnecting).fuse() => {
+            abort_staged_reconnect(
+                workspace.clone(),
+                reconnect_origin,
+                window.clone(),
+                cx,
+            )
+            .await;
+            return Ok(None);
+        },
+        opened = open_task.fuse() => opened,
+    };
+    let items = match opened {
+        Ok(items) => items,
+        Err(error) => {
+            abort_staged_reconnect(
+                workspace.clone(),
+                reconnect_origin,
+                window.clone(),
+                cx,
+            )
+            .await;
+            return Err(error);
+        }
+    };
+
+    if !reconnecting
+        && project_path_errors.is_empty()
         && items.iter().all(Option::is_none)
         && let Ok(task) = window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| workspace.open_readme(window, cx))
         })
     {
         task.await;
+    }
+
+    if let Some(origin) = origin_guard {
+        let origin_workspace_id = origin.workspace_id;
+        let flush_task = match window.update(cx, |multi_workspace, window, cx| {
+            if is_cancelled() {
+                workspace.update(cx, |workspace, _| workspace.clear_serialization_for_detach());
+                return Ok(None);
+            }
+            match origin.unchanged(multi_workspace, window, cx) {
+                Ok(true) => Ok(Some(workspace.update(cx, |workspace, cx| {
+                    workspace.flush_serialization_fallible(true, window, cx)
+                }))),
+                unchanged => {
+                    workspace.update(cx, |workspace, _| workspace.clear_serialization_for_detach());
+                    unchanged.map(|_| None)
+                }
+            }
+        }) {
+            Ok(result) => match result {
+                Ok(flush_task) => flush_task,
+                Err(error) => {
+                    abort_staged_reconnect(
+                        workspace.clone(),
+                        Some(origin_workspace_id),
+                        window.clone(),
+                        cx,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            },
+            Err(error) => {
+                abort_staged_reconnect(
+                    workspace.clone(),
+                    Some(origin_workspace_id),
+                    window.clone(),
+                    cx,
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let Some(flush_task) = flush_task else {
+            abort_staged_reconnect(
+                workspace.clone(),
+                Some(origin_workspace_id),
+                window.clone(),
+                cx,
+            )
+            .await;
+            return Ok(None);
+        };
+        // Drain the staged writes before restoring the origin's shared database row.
+        let flush_result = flush_task.await;
+        let (finished, restore_origin) = window.update(cx, |multi_workspace, window, cx| {
+            let should_replace = if is_cancelled() {
+                Ok(false)
+            } else {
+                flush_result.and_then(|()| origin.unchanged(multi_workspace, window, cx))
+            };
+            if !matches!(&should_replace, Ok(true)) {
+                workspace.update(cx, |workspace, _| workspace.clear_serialization_for_detach());
+                let restore_origin = multi_workspace
+                    .workspaces()
+                    .find(|workspace| workspace.entity_id() == origin.workspace_id)
+                    .map(|old_workspace| {
+                        let items = old_workspace.read(cx).items(cx).cloned().collect::<Vec<_>>();
+                        for item in items {
+                            item.mark_for_reconnect_reserialize(cx);
+                        }
+                        old_workspace.update(cx, |workspace, cx| {
+                            workspace.flush_serialization(window, cx)
+                        })
+                    });
+                return (should_replace.map(|_| None), restore_origin);
+            }
+            revoke_remote_workspace_writers(&app_state, workspace_id, &workspace, cx);
+            workspace.update(cx, |workspace, _| workspace.suppress_serialization = false);
+            multi_workspace.replace_active_workspace(workspace.clone(), source_workspace, window, cx);
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| workspace.update_window_edited(window, cx));
+
+            let active_item = workspace.read(cx).active_item(cx);
+            let active_item_id = active_item.as_ref().map(|item| item.item_id());
+            let items = workspace.read(cx).items(cx).cloned().collect::<Vec<_>>();
+            let mut commit_futures = Vec::new();
+            for item in items {
+                if Some(item.item_id()) != active_item_id
+                    && let Some(future) = item.commit_reconnect_state(workspace_id, window, cx)
+                {
+                    commit_futures.push(future);
+                }
+            }
+            if let Some(active_item) = active_item
+                && let Some(future) = active_item.commit_reconnect_state(workspace_id, window, cx)
+            {
+                commit_futures.push(future);
+            }
+
+            let mut alive_items = HashMap::<_, Vec<_>>::default();
+            for item in workspace.read(cx).items(cx) {
+                if let Some(item) = item.to_serializable_item_handle(cx) {
+                    alive_items
+                        .entry(item.serialized_item_kind())
+                        .or_default()
+                        .push(item.item_id().as_u64());
+                }
+            }
+            let mut tasks = alive_items
+                .into_iter()
+                .map(|(kind, ids)| SerializableItemRegistry::cleanup(kind, workspace_id, ids, window, cx))
+                .collect::<Vec<_>>();
+            if !commit_futures.is_empty() {
+                tasks.push(cx.background_spawn(async move {
+                    for future in commit_futures {
+                        future.await.log_err();
+                    }
+                    Ok(())
+                }));
+            }
+            (Ok(Some(tasks)), None)
+        })?;
+        if let Some(restore_origin) = restore_origin {
+            restore_origin.await;
+        }
+        let Some(cleanup_tasks) = finished? else {
+            return Ok(None);
+        };
+        for result in futures::future::join_all(cleanup_tasks).await {
+            result.log_err();
+        }
     }
 
     workspace.update(cx, |workspace, cx| {
@@ -12533,10 +13578,10 @@ async fn open_remote_project_inner(
         }
     });
 
-    Ok((
+    Ok(Some((
         workspace,
         items.into_iter().map(|item| item?.ok()).collect(),
-    ))
+    )))
 }
 
 fn deserialize_remote_project(
@@ -12546,11 +13591,9 @@ fn deserialize_remote_project(
 ) -> Task<Result<(WorkspaceId, Option<SerializedWorkspace>)>> {
     let db = cx.update(|cx| WorkspaceDb::global(cx));
     cx.background_spawn(async move {
-        let remote_connection_id = db
-            .get_or_create_remote_connection(connection_options)
+        let serialized_workspace = db
+            .remote_workspace_for_connection(&paths, connection_options)
             .await?;
-
-        let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
 
         let workspace_id = if let Some(workspace_id) =
             serialized_workspace.as_ref().map(|workspace| workspace.id)
@@ -13305,11 +14348,10 @@ pub fn remote_workspace_position_from_db(
     let kvp = db::kvp::KeyValueStore::global(cx);
 
     cx.background_spawn(async move {
-        let remote_connection_id = db
-            .get_or_create_remote_connection(connection_options)
+        let serialized_workspace = db
+            .remote_workspace_for_connection(&paths, connection_options)
             .await
             .context("fetching serialized ssh project")?;
-        let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
 
         let (window_bounds, display) = if let Some(bounds) = window_bounds_env_override() {
             (Some(WindowBounds::Windowed(bounds)), None)
@@ -13447,6 +14489,602 @@ mod tests {
     use settings::{SettingsStore, SplicingVec};
     use util::path;
     use util::rel_path::rel_path;
+
+    struct TestFileOpenGate {
+        started: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    impl Global for TestFileOpenGate {}
+
+    fn pause_next_test_file_open(cx: &mut App) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, opening) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        cx.set_global(TestFileOpenGate { started, resume });
+        cx.default_global::<ProjectItemRegistry>()
+            .build_project_item_for_path_fns
+            .push(|_, _, window, cx| {
+                cx.try_global::<TestFileOpenGate>()?;
+                let TestFileOpenGate { started, resume } = cx.remove_global();
+                started.send(()).unwrap();
+                Some(window.spawn(cx, async move |_| {
+                    resume.await?;
+                    let build_item: WorkspaceItemBuilder =
+                        Box::new(|_, _, cx| Box::new(cx.new(TestItem::new)));
+                    Ok((None, build_item))
+                }))
+            });
+        (opening, release)
+    }
+
+    #[gpui::test]
+    async fn test_reconnect_restoration_preserves_new_workspace_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(register_serializable_item::<TestItem>);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        let file = root.join("explicit.txt");
+        fs.insert_tree(root, json!({ "explicit.txt": "" })).await;
+        let project = Project::test(fs.clone(), [root], cx).await;
+        let other_root = Path::new(path!("/other-project"));
+        fs.insert_tree(other_root, json!({})).await;
+        let other_project = Project::test(fs, [other_root], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace_id = cx.update(|cx| WorkspaceDb::global(cx)).next_id().await.unwrap();
+        let serialized = SerializedWorkspace {
+            id: workspace_id,
+            location: SerializedWorkspaceLocation::Local,
+            paths: PathList::new(&[root]),
+            identity_paths: None,
+            center_group: SerializedPaneGroup::Pane(SerializedPane::new(
+                vec![SerializedItem::new("TestItem", 1, true, false)],
+                true,
+                0,
+            )),
+            window_bounds: None,
+            centered_layout: false,
+            display: None,
+            docks: Default::default(),
+            session_id: None,
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Vec::new(),
+            window_id: None,
+            path_style: PathStyle::local(),
+        };
+        let (restoring, replacement, selected, selected_focus) = window
+            .update(cx, |multi_workspace, window, cx| {
+                let replacement = multi_workspace.workspace().clone();
+                multi_workspace.retain_active_workspace(cx);
+                let restoring = replacement.update(cx, |workspace, cx| {
+                    open_items(workspace, Some(serialized), Vec::new(), window, cx)
+                });
+                let selected = multi_workspace.test_add_workspace(other_project, window, cx);
+                multi_workspace.retain_active_workspace(cx);
+                let selected_focus = selected.read(cx).focus_handle(cx);
+                (restoring, replacement, selected, selected_focus)
+            })
+            .unwrap();
+        restoring.await.unwrap();
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                assert_eq!(multi_workspace.workspace(), &selected);
+                assert_eq!(window.focused(cx).as_ref(), Some(&selected_focus));
+                let replacement = replacement.read(cx);
+                let restored = replacement.active_item(cx).unwrap();
+                let restored = restored.downcast::<TestItem>().unwrap();
+                assert_eq!(restored.read(cx).workspace_id, Some(workspace_id));
+            })
+            .unwrap();
+
+        let (opening, release) = cx.update(pause_next_test_file_open);
+        let opening_items = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(replacement.clone(), None, window, cx);
+                replacement.update(cx, |workspace, cx| {
+                    let worktree = workspace.project().read(cx).worktrees(cx).next().unwrap();
+                    let path = ProjectPath {
+                        worktree_id: worktree.read(cx).id(),
+                        path: rel_path("explicit.txt").into(),
+                    };
+                    open_items(workspace, None, vec![(file, Some(path))], window, cx)
+                })
+            })
+            .unwrap();
+        opening.await.unwrap();
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(selected.clone(), None, window, cx);
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        let mut opened = opening_items.await.unwrap();
+        let opened = opened.pop().unwrap().unwrap().unwrap();
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                assert_eq!(multi_workspace.workspace(), &selected);
+                assert_eq!(window.focused(cx).as_ref(), Some(&selected_focus));
+                let active = replacement.read(cx).active_item(cx).unwrap();
+                assert_eq!(active.item_id(), opened.item_id());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_local_fallback_preserves_new_platform_window_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(root, json!({ "file.txt": "" })).await;
+        let initial_project = Project::test(fs, [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(initial_project, window, cx));
+        let other = cx.add_window(|_, _| Empty);
+        let (opening, release) = cx.update(pause_next_test_file_open);
+        let initial = window
+            .update(cx, |multi_workspace, window, _| {
+                window.activate_window();
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let app_state = cx.read(|cx| initial.read(cx).app_state().clone());
+        let fallback = cx.update(|cx| {
+            Workspace::activate_local_if(
+                vec![root.to_path_buf(), root.join("file.txt")],
+                app_state.clone(),
+                window,
+                |_, _, _| true,
+                cx,
+            )
+        });
+        opening.await.unwrap();
+        let replacement = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        assert_ne!(replacement, initial);
+        other.update(cx, |_, window, _| window.activate_window()).unwrap();
+        release.send(()).unwrap();
+        fallback.await.unwrap();
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(other.into()));
+        assert!(cx.read(|cx| replacement.read(cx).active_item(cx).is_some()));
+
+        let explicit = cx.update(|cx| {
+            Workspace::new_local(
+                Vec::new(),
+                app_state,
+                Some(window),
+                None,
+                None,
+                OpenMode::Activate,
+                cx,
+            )
+        });
+        explicit.await.unwrap();
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(window.into()));
+    }
+
+    #[gpui::test]
+    async fn test_restore_preserves_rootless_remote_project_groups(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let remote_key = |host: &str| {
+            ProjectGroupKey::new(
+                Some(remote::RemoteConnectionOptions::Ssh(
+                    remote::SshConnectionOptions {
+                        host: host.into(),
+                        ..Default::default()
+                    },
+                )),
+                PathList::default(),
+            )
+        };
+        let first = remote_key("first-host");
+        let second = remote_key("second-host");
+        let docker_key = |name: &str| {
+            ProjectGroupKey::new(
+                Some(remote::RemoteConnectionOptions::Docker(
+                    remote::DockerConnectionOptions {
+                        name: name.into(),
+                        remote_user: "user".into(),
+                        container_id: "container-id".into(),
+                        upload_binary_over_docker_exec: false,
+                        use_podman: false,
+                        remote_env: Default::default(),
+                    },
+                )),
+                PathList::default(),
+            )
+        };
+        let first_container = docker_key("first-container");
+        let second_container = docker_key("second-container");
+        assert!(first_container.matches_identity(&second_container));
+        let state = MultiWorkspaceState {
+            project_groups: vec![
+                SerializedProjectGroup::from_group(&first, false, false),
+                SerializedProjectGroup::from_group(&ProjectGroupKey::default(), true, false),
+                SerializedProjectGroup::from_group(&second, true, false),
+                SerializedProjectGroup::from_group(&first, true, false),
+                SerializedProjectGroup::from_group(&first_container, true, false),
+                SerializedProjectGroup::from_group(&second_container, false, false),
+            ],
+            ..MultiWorkspaceState::default()
+        };
+        apply_restored_multiworkspace_state(window, &state, fs, &mut cx.to_async()).await;
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let groups = multi_workspace.project_groups(cx);
+                assert_eq!(
+                    groups.iter().map(|group| &group.key).collect::<Vec<_>>(),
+                    vec![&first, &second, &first_container, &second_container]
+                );
+                assert!(!groups[0].expanded);
+                assert!(groups[1].expanded);
+                assert!(groups[2].expanded);
+                assert!(!groups[3].expanded);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_project_group_serialization_excludes_connection_secrets() {
+        let ssh = remote::RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "host".into(),
+            username: Some("user".into()),
+            port: Some(2222),
+            connection_timeout: Some(17),
+            password: Some("fixture_ssh_credential".into()),
+            args: Some(vec!["fixture_proxy_credential".into()]),
+            nickname: Some("label".into()),
+            ..Default::default()
+        });
+        let docker = remote::RemoteConnectionOptions::Docker(remote::DockerConnectionOptions {
+            name: "container".into(),
+            container_id: "container-id".into(),
+            remote_user: "user".into(),
+            use_podman: true,
+            upload_binary_over_docker_exec: true,
+            remote_env: std::collections::BTreeMap::from([(
+                "ACCESS_TOKEN".into(),
+                "fixture_docker_credential".into(),
+            )]),
+        });
+        for host in [ssh, docker] {
+            let key = ProjectGroupKey::new(Some(host.clone()), PathList::default());
+            let regular = SerializedProjectGroup::from_group(&key, false, true);
+            let legacy = SerializedProjectGroup {
+                path_list: PathList::default().serialize(),
+                location: SerializedWorkspaceLocation::Remote(host),
+                expanded: false,
+            };
+            for group in [regular, legacy] {
+                let encoded = serde_json::to_string(&group).unwrap();
+                for value in [
+                    "fixture_ssh_credential",
+                    "fixture_proxy_credential",
+                    "fixture_docker_credential",
+                ] {
+                    assert!(!encoded.contains(value));
+                }
+                let restored = serde_json::from_str::<SerializedProjectGroup>(&encoded)
+                    .unwrap()
+                    .into_restored_state();
+                assert_eq!(restored.key, group.into_restored_state().key);
+                assert!(!restored.expanded);
+                assert!(restored.key.matches_identity(&key));
+                match restored.key.host().unwrap() {
+                    remote::RemoteConnectionOptions::Ssh(options) => {
+                        assert!(options.password.is_none());
+                        assert!(options.args.is_none());
+                        assert_eq!(options.username.as_deref(), Some("user"));
+                        assert_eq!(options.port, Some(2222));
+                        assert_eq!(options.connection_timeout, Some(17));
+                    }
+                    remote::RemoteConnectionOptions::Docker(options) => {
+                        assert!(options.remote_env.is_empty());
+                        assert!(options.use_podman);
+                        assert_eq!(options.container_id, "container-id");
+                    }
+                    _ => panic!("fixture must remain the same connection kind"),
+                }
+            }
+            assert_eq!(key.host().is_some(), true);
+        }
+
+        let direct = ProjectGroupKey::new(
+            Some(RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                host: "direct".into(),
+                ..Default::default()
+            })),
+            PathList::default(),
+        );
+        for (live, direct_route) in [(true, true), (false, false)] {
+            let saved = SerializedProjectGroup::from_group(&direct, false, live);
+            let encoded = serde_json::to_string(&saved).unwrap();
+            let restored = serde_json::from_str::<SerializedProjectGroup>(&encoded)
+                .unwrap()
+                .into_restored_state();
+            let Some(RemoteConnectionOptions::Ssh(options)) = restored.key.host() else {
+                panic!("fixture must stay an SSH connection");
+            };
+            assert_eq!(
+                options.args.as_deref(),
+                direct_route.then_some(&[] as &[String]),
+            );
+        }
+    }
+
+    #[test]
+    fn test_ssh_route_matching_includes_port_forwards() {
+        let route = remote::SshConnectionOptions {
+            args: Some(vec!["-J".into(), "jump-host".into()]),
+            ..Default::default()
+        };
+        let forwarded = remote::SshConnectionOptions {
+            port_forwards: Some(vec![remote::SshPortForwardOption {
+                local_host: None,
+                local_port: 8000,
+                remote_host: None,
+                remote_port: 8080,
+            }]),
+            ..route.clone()
+        };
+        let empty_forwards = remote::SshConnectionOptions {
+            port_forwards: Some(Vec::new()),
+            ..route.clone()
+        };
+        let unresolved = remote::SshConnectionOptions {
+            unresolved_custom_route: true,
+            ..route.clone()
+        };
+
+        assert!(matches_ssh_route(&route, &route));
+        assert!(!matches_ssh_route(&route, &forwarded));
+        assert!(matches_ssh_route(&route, &empty_forwards));
+        assert!(!matches_ssh_route(&route, &unresolved));
+        assert!(!matches_ssh_route(&unresolved, &route));
+    }
+
+    #[gpui::test]
+    async fn test_docker_and_podman_workspace_routes_stay_distinct(cx: &mut TestAppContext) {
+        let docker = remote::DockerConnectionOptions {
+            name: "dev".into(),
+            remote_user: "user".into(),
+            container_id: "container-id".into(),
+            upload_binary_over_docker_exec: false,
+            use_podman: false,
+            remote_env: Default::default(),
+        };
+        let docker_route = RemoteConnectionOptions::Docker(docker.clone());
+        let podman_route = RemoteConnectionOptions::Docker(remote::DockerConnectionOptions {
+            use_podman: true,
+            ..docker.clone()
+        });
+        let other_user_docker = RemoteConnectionOptions::Docker(remote::DockerConnectionOptions {
+            remote_user: "root".into(),
+            ..docker
+        });
+        assert!(matches_remote_location(&docker_route, &docker_route));
+        assert!(!matches_remote_location(&docker_route, &podman_route));
+        assert!(matches_requested_remote_connection(&docker_route, &docker_route));
+        assert!(!matches_requested_remote_connection(&docker_route, &podman_route));
+        assert!(!matches_requested_remote_connection(&docker_route, &other_user_docker));
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let docker_key = ProjectGroupKey::new(Some(docker_route), PathList::default());
+        let podman_key = ProjectGroupKey::new(Some(podman_route), PathList::default());
+        assert!(docker_key.matches_identity(&podman_key));
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.restore_project_groups(
+                    vec![SerializedProjectGroupState {
+                        key: docker_key.clone(),
+                        expanded: true,
+                    }],
+                    cx,
+                );
+            })
+            .unwrap();
+
+        let state = MultiWorkspaceState {
+            project_groups: vec![
+                SerializedProjectGroup::from_group(&docker_key, false, false),
+                SerializedProjectGroup::from_group(&podman_key, true, false),
+            ],
+            ..MultiWorkspaceState::default()
+        };
+        apply_restored_multiworkspace_state(window, &state, fs, &mut cx.to_async()).await;
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let groups = multi_workspace.project_groups(cx);
+                assert_eq!(
+                    groups.iter().map(|group| (&group.key, group.expanded)).collect::<Vec<_>>(),
+                    vec![(&docker_key, false), (&podman_key, true)],
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_restored_remote_groups_keep_live_identity_options(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let key = |nickname: &str, argument: &str, upload| {
+            ProjectGroupKey::new(
+                Some(remote::RemoteConnectionOptions::Ssh(
+                    remote::SshConnectionOptions {
+                        host: "host".into(),
+                        username: Some("user".into()),
+                        port: Some(22),
+                        nickname: Some(nickname.into()),
+                        args: Some(vec![argument.into()]),
+                        upload_binary_over_ssh: upload,
+                        ..Default::default()
+                    },
+                )),
+                PathList::default(),
+            )
+        };
+        let previous = key("old-label", "old-routing", false);
+        let current = key("current-label", "current-routing", true);
+        assert!(previous.matches_identity(&current));
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.restore_project_groups(
+                    vec![SerializedProjectGroupState {
+                        key: current.clone(),
+                        expanded: true,
+                    }],
+                    cx,
+                )
+            })
+            .unwrap();
+        let state = MultiWorkspaceState {
+            project_groups: vec![SerializedProjectGroup::from_group(&previous, false, false)],
+            ..MultiWorkspaceState::default()
+        };
+        apply_restored_multiworkspace_state(window, &state, fs.clone(), &mut cx.to_async()).await;
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let groups = multi_workspace.project_groups(cx);
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].key, current);
+                assert!(!groups[0].expanded);
+            })
+            .unwrap();
+
+        let project = Project::test(fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let paths = PathList::new(&[PathBuf::from(path!("/repo"))]);
+        let route_a = ProjectGroupKey::new(key("bastion-a", "bastion-a", true).host().cloned(), paths.clone());
+        let route_b = ProjectGroupKey::new(key("bastion-b", "bastion-b", false).host().cloned(), paths);
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.restore_project_groups(
+                    vec![SerializedProjectGroupState { key: route_a.clone(), expanded: true }],
+                    cx,
+                );
+            })
+            .unwrap();
+        let state = MultiWorkspaceState {
+            project_groups: vec![
+                SerializedProjectGroup::from_group(&route_a, false, true),
+                SerializedProjectGroup::from_group(&route_b, true, true),
+            ],
+            ..MultiWorkspaceState::default()
+        };
+        apply_restored_multiworkspace_state(window, &state, fs.clone(), &mut cx.to_async()).await;
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let groups = multi_workspace.project_groups(cx);
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0].key, route_a);
+                assert!(!groups[0].expanded);
+                assert!(groups[1].key.matches_persisted_route(&route_b));
+                assert!(groups[1].expanded);
+            })
+            .unwrap();
+
+        let paths = PathList::new(&[PathBuf::from(path!("/repo"))]);
+        let direct_options = remote::SshConnectionOptions {
+            host: "host".into(),
+            username: Some("user".into()),
+            port: Some(22),
+            args: Some(Vec::new()),
+            ..Default::default()
+        };
+        let direct = ProjectGroupKey::new(
+            Some(RemoteConnectionOptions::Ssh(direct_options.clone())),
+            paths.clone(),
+        );
+        for (nickname, args) in [
+            (Some("bastion".to_owned()), Vec::new()),
+            (None, vec!["-J".to_owned(), "jump".to_owned()]),
+        ] {
+            let route = ProjectGroupKey::new(
+                Some(RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                    nickname,
+                    args: Some(args),
+                    ..direct_options.clone()
+                })),
+                paths.clone(),
+            );
+            assert!(direct.matches_identity(&route));
+            let project = Project::test(fs.clone(), [], cx).await;
+            let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+            window
+                .update(cx, |multi_workspace, _, cx| {
+                    multi_workspace.restore_project_groups(
+                        vec![SerializedProjectGroupState { key: route.clone(), expanded: true }],
+                        cx,
+                    );
+                    let saved = SerializedProjectGroup::from_group(&direct, false, true);
+                    multi_workspace.restore_project_groups(vec![saved.into_restored_state()], cx);
+                    let groups = multi_workspace.project_groups(cx);
+                    assert_eq!(groups.len(), 2);
+                    assert!(groups[0].key.matches_persisted_route(&direct));
+                    assert!(!groups[0].expanded);
+                    assert_eq!(groups[1].key, route);
+                    assert!(groups[1].expanded);
+                })
+                .unwrap();
+        }
+
+        let custom_options = [
+            remote::SshConnectionOptions {
+                args: Some(vec!["-J".into(), "fixture-jump-host".into()]),
+                ..direct_options.clone()
+            },
+            remote::SshConnectionOptions {
+                args: None,
+                port_forwards: Some(vec![remote::SshPortForwardOption {
+                    local_host: None,
+                    local_port: 9000,
+                    remote_host: None,
+                    remote_port: 9100,
+                }]),
+                ..direct_options.clone()
+            },
+        ];
+        let groups = custom_options.into_iter().enumerate().map(|(index, options)| {
+            let key = ProjectGroupKey::new(Some(RemoteConnectionOptions::Ssh(options)), paths.clone());
+            SerializedProjectGroup::from_group(&key, index != 0, true)
+        });
+        let state = MultiWorkspaceState {
+            project_groups: groups.collect(),
+            ..MultiWorkspaceState::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains("fixture-jump-host"));
+        assert!(!json.contains("9100"));
+        let state: MultiWorkspaceState = serde_json::from_str(&json).unwrap();
+        let project = Project::test(fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let unresolved = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            args: None,
+            unresolved_custom_route: true,
+            ..direct_options
+        });
+        for _ in 0..2 {
+            apply_restored_multiworkspace_state(window, &state, fs.clone(), &mut cx.to_async()).await;
+            window.read_with(cx, |multi_workspace, cx| {
+                let groups = multi_workspace.project_groups(cx);
+                assert_eq!(groups.len(), 2);
+                assert_ne!(groups[0].key, groups[1].key);
+                for (index, group) in groups.iter().enumerate() {
+                    assert_eq!(group.key.host(), Some(&unresolved));
+                    assert_eq!(group.key.redacted_route_slot(), Some(index));
+                    assert_eq!(group.expanded, index != 0);
+                }
+            }).unwrap();
+        }
+    }
 
     #[test]
     fn test_render_window_title_format_omits_empty_segments() {
@@ -19812,7 +21450,7 @@ mod tests {
                 }
                 pane.set_pinned_count(pinned_count);
             });
-            serialize_pane_handle(&pane, window, cx)
+            serialize_pane_handle(&pane, None, None, window, cx)
         })
     }
 
@@ -19833,6 +21471,8 @@ mod tests {
                         &weak_pane,
                         WorkspaceId::from_i64(1),
                         workspace,
+                        false,
+                        &mut None,
                         cx,
                     )
                     .await
