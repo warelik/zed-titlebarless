@@ -280,6 +280,10 @@ impl ModalLayer {
     pub fn has_active_modal(&self) -> bool {
         self.active_modal.is_some()
     }
+
+    pub fn active_modal_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.active_modal.as_ref()?.modal.focus_handle(cx))
+    }
 }
 
 impl Render for ModalLayer {
