@@ -5,7 +5,8 @@ use crate::{
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
     item::{
-        ActivateOnClose, ClosePosition, Item, ItemBufferKind, ItemHandle, ItemSettings,
+        ActivateOnClose, ClosePosition, Item, ItemBufferKind, ItemCloseGuard, ItemHandle,
+        ItemSettings,
         PreviewTabsSettings, ProjectItemKind, SaveOptions, ShowCloseButton, ShowDiagnostics,
         TabContentParams, TabTooltipContent, WeakItemHandle,
     },
@@ -36,9 +37,10 @@ use serde::Deserialize;
 use settings::{Settings, SettingsStore};
 use std::{
     any::Any,
+    cell::Cell,
     cmp, fmt, mem,
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -103,6 +105,17 @@ pub enum SaveIntent {
     /// skip all save-related behavior
     Skip,
 }
+
+pub struct DeletedTabClose {
+    pub pane_id: EntityId,
+    pub item_id: EntityId,
+}
+#[derive(Default)]
+pub(crate) struct CloseSaveReceipts {
+    pub deleted_tabs: Vec<DeletedTabClose>,
+    pub save_as_roots: Vec<(WorktreeId, Arc<Path>)>,
+}
+
 
 /// Activates a specific item in the pane by its index.
 #[derive(Clone, PartialEq, Debug, Deserialize, JsonSchema, Default, Action)]
@@ -2274,6 +2287,30 @@ impl Pane {
         save_intent: SaveIntent,
         cx: &mut AsyncWindowContext,
     ) -> Result<bool> {
+        Self::save_item_with_deleted_close_receipt(project, pane, item, save_intent, None, cx).await
+    }
+
+    pub async fn save_item_with_deleted_close_receipt(
+        project: Entity<Project>,
+        pane: Entity<Pane>,
+        item: &dyn ItemHandle,
+        save_intent: SaveIntent,
+        receipts: Option<&mut Vec<DeletedTabClose>>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<bool> {
+        Self::save_item_with_close_receipts(project, pane, item, save_intent, receipts, None, cx)
+            .await
+    }
+
+    pub(crate) async fn save_item_with_close_receipts(
+        project: Entity<Project>,
+        pane: Entity<Pane>,
+        item: &dyn ItemHandle,
+        save_intent: SaveIntent,
+        deleted_tabs: Option<&mut Vec<DeletedTabClose>>,
+        save_as_roots: Option<&mut Vec<(WorktreeId, Arc<Path>)>>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<bool> {
         const CONFLICT_MESSAGE: &str = "This file has changed on disk since you started editing it. Do you want to overwrite it?";
 
         const DELETED_MESSAGE: &str = "This file has been deleted on disk since you started editing it. Do you want to recreate it?";
@@ -2343,15 +2380,30 @@ impl Pane {
 
         if has_conflict && can_save {
             if has_deleted_file && is_singleton {
-                let answer = pane.update_in(cx, |pane, window, cx| {
+                let item_id = item.item_id();
+                let (answer, watch) = pane.update_in(cx, |pane, window, cx| {
+                    let watch = deleted_tabs.is_some().then(|| {
+                        let changed = Rc::new(Cell::new(false));
+                        let membership_changed = changed.clone();
+                        let membership = cx.subscribe_self(move |_, event: &Event, _| {
+                            if matches!(event, Event::AddItem { item } | Event::RemovedItem { item }
+                                if item.item_id() == item_id)
+                            {
+                                membership_changed.set(true);
+                            }
+                        });
+                        let edits = ItemCloseGuard::new(vec![item.boxed_clone()], window, cx);
+                        (changed, membership, edits)
+                    });
                     pane.activate_item(item_ix, true, true, window, cx);
-                    window.prompt(
+                    let answer = window.prompt(
                         PromptLevel::Warning,
                         DELETED_MESSAGE,
                         None,
                         &["Save", "Close", "Cancel"],
                         cx,
-                    )
+                    );
+                    (answer, watch)
                 })?;
                 match answer.await {
                     Ok(0) => {
@@ -2370,9 +2422,27 @@ impl Pane {
                         .await?
                     }
                     Ok(1) => {
-                        pane.update_in(cx, |pane, window, cx| {
-                            pane.remove_item(item.item_id(), false, true, window, cx)
+                        let removed = pane.update_in(cx, |pane, window, cx| {
+                            // A stale answer must not close a tab moved, replaced, or edited during the prompt.
+                            if let Some((changed, _, edits)) = &watch
+                                && (changed.get()
+                                    || edits.changed(cx)
+                                    || pane.index_for_item_id(item_id).is_none())
+                            {
+                                return false;
+                            }
+                            pane.remove_item(item_id, false, true, window, cx);
+                            true
                         })?;
+                        if !removed {
+                            return Ok(false);
+                        }
+                        if let Some(receipts) = deleted_tabs {
+                            receipts.push(DeletedTabClose {
+                                pane_id: pane.entity_id(),
+                                item_id,
+                            });
+                        }
                     }
                     _ => return Ok(false),
                 }
@@ -2507,30 +2577,32 @@ impl Pane {
                     return Ok(false);
                 };
 
-                let project_path = pane.update(cx, |pane, cx| {
-                    pane.project
-                        .update(cx, |project, cx| {
-                            project.find_or_create_worktree(new_path, true, cx)
-                        })
-                        .ok()
-                });
-                let save_task = if let Some(project_path) = project_path {
-                    let (worktree, path) = project_path.await?;
-                    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-                    let new_path = ProjectPath { worktree_id, path };
-
-                    pane.update_in(cx, |pane, window, cx| {
-                        if let Some(item) = pane.item_for_path(new_path.clone(), cx) {
-                            pane.remove_item(item.item_id(), false, false, window, cx);
-                        }
-
-                        item.save_as(project.clone(), new_path, window, cx)
-                    })?
-                } else {
+                let Ok((project_path, new_root)) = pane.update(cx, |pane, cx| {
+                    pane.project.update(cx, |project, cx| {
+                        let new_root = save_as_roots.is_some()
+                            && project.find_worktree(&new_path, cx).is_none();
+                        (project.find_or_create_worktree(new_path, true, cx), new_root)
+                    })
+                }) else {
                     return Ok(false);
                 };
-
-                save_task.await?;
+                let (worktree, path) = project_path.await?;
+                let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+                let new_path = ProjectPath { worktree_id, path };
+                pane.update_in(cx, |pane, window, cx| {
+                    if let Some(item) = pane.item_for_path(new_path.clone(), cx) {
+                        pane.remove_item(item.item_id(), false, false, window, cx);
+                    }
+                    item.save_as(project.clone(), new_path, window, cx)
+                })?
+                .await?;
+                if new_root && let Some(receipts) = save_as_roots {
+                    worktree.read_with(cx, |worktree, _| {
+                        if worktree.is_visible() && worktree.is_single_file() {
+                            receipts.push((worktree_id, worktree.abs_path()));
+                        }
+                    });
+                }
                 if should_format {
                     pane.update_in(cx, |pane, window, cx| {
                         pane.unpreview_item_if_preview(item.item_id());
