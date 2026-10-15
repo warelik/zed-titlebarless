@@ -185,7 +185,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                     && !self
                         .window_project_groups
                         .iter()
-                        .any(|key| key.matches_identity(&workspace.project_group_key()))
+                        .any(|key| key.matches_persisted_route(&workspace.project_group_key()))
             })
             .map(|(id, workspace)| {
                 let combined_string = workspace

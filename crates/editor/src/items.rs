@@ -1,7 +1,7 @@
 use crate::{
     ActiveDebugLine, Anchor, Autoscroll, BufferSerialization, Capability, Editor, EditorEvent,
     EditorSettings, ExcerptRange, FormatTarget, MultiBuffer, MultiBufferSnapshot, NavigationData,
-    ReportEditorEvent, RowExt as _, SelectionEffects, ToPoint as _,
+    ReportEditorEvent, RowExt as _, SelectionEffects, SelectionHistoryMode, ToPoint as _,
     display_map::{HighlightKey, ToDisplayPoint},
     editor_settings::SeedQuerySetting,
     persistence::{EditorDb, SerializedEditor},
@@ -11,7 +11,11 @@ use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use file_icons::FileIcons;
 use fs::MTime;
-use futures::{channel::oneshot, future::try_join_all};
+use futures::{
+    FutureExt as _,
+    channel::oneshot,
+    future::{BoxFuture, try_join_all},
+};
 use git::status::GitSummary;
 use gpui::{
     AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font,
@@ -24,7 +28,7 @@ use language::{
     proto::serialize_anchor as serialize_text_anchor,
 };
 use lsp::DiagnosticSeverity;
-use multi_buffer::{BufferOffset, MultiBufferOffset, MultiBufferRow, PathKey};
+use multi_buffer::{BufferOffset, MultiBufferOffset, MultiBufferRow, PathKey, ToOffset};
 use project::{
     File, Project, ProjectItem as _, ProjectPath,
     git_store::GitStore,
@@ -39,6 +43,7 @@ use std::{
     any::{Any, TypeId},
     borrow::Cow,
     cmp::{self, Ordering},
+    hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU32,
     ops::Range,
     path::{Path, PathBuf},
@@ -51,7 +56,10 @@ use util::{
     paths::{PathExt, UrlExt as _},
     rel_path::RelPath,
 };
-use workspace::item::{Dedup, ItemSettings, SerializableItem, TabContentParams};
+use workspace::item::{
+    Dedup, ItemHandle, ItemSettings, ReconnectItemCapture, ReconnectItemRestore,
+    ReconnectRestoreContext, SerializableItem, TabContentParams,
+};
 use workspace::{
     CollaboratorId, ItemId, ItemNavHistory, OpenOptions, OpenVisible, ToolbarItemLocation, ViewId,
     Workspace, WorkspaceId,
@@ -63,7 +71,7 @@ use workspace::{
     },
 };
 use workspace::{
-    Pane, TabBarSettings, WorkspaceSettings,
+    Pane, RestoreOnStartupBehavior, TabBarSettings, WorkspaceSettings,
     item::{FollowEvent, ProjectItemKind},
     searchable::SearchOptions,
 };
@@ -632,6 +640,25 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
     }
 }
 
+fn editor_reconnect_abs_path(
+    project: Option<&Entity<Project>>,
+    file: &Arc<dyn language::File>,
+    cx: &App,
+) -> Option<PathBuf> {
+    project
+        .and_then(|project| {
+            let project = project.read(cx);
+            project
+                .worktree_for_id(file.worktree_id(cx), cx)
+                .map(|worktree| worktree.read(cx).absolutize(file.path()))
+                .or_else(|| {
+                    let path = project.find_project_path(&file.full_path(cx), cx)?;
+                    project.absolute_path(&path, cx)
+                })
+        })
+        .or_else(|| File::from_dyn(Some(file)).map(|file| file.abs_path(cx)))
+}
+
 impl Item for Editor {
     type Event = EditorEvent;
 
@@ -915,6 +942,201 @@ impl Item for Editor {
         self.buffer().read(cx).read(cx).is_dirty()
     }
 
+    fn commit_reconnect_state(
+        &self,
+        workspace_id: WorkspaceId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<BoxFuture<'static, Result<()>>> {
+        if !self.should_serialize_buffer()
+            || self.mode.is_minimap()
+            || WorkspaceSettings::get(None, cx).restore_on_startup == RestoreOnStartupBehavior::EmptyTab
+        {
+            return None;
+        }
+        let multi_buffer = self.buffer.read(cx);
+        let buffer = multi_buffer.as_singleton()?;
+        let multi_snapshot = multi_buffer.snapshot(cx);
+        let item_id = cx.entity().entity_id().as_u64() as ItemId;
+        let anchor = self.scroll_manager.shared_scroll_anchor(cx).scroll_anchor;
+        let top_row = anchor.top_row(&multi_snapshot);
+        let scroll = anchor.offset;
+        let selections = self
+            .selections
+            .disjoint_anchors_arc()
+            .iter()
+            .map(|selection| {
+                (
+                    selection.start.to_offset(&multi_snapshot).0,
+                    selection.end.to_offset(&multi_snapshot).0,
+                )
+            })
+            .collect();
+        let folds = File::from_dyn(buffer.read(cx).file()).map(|file| {
+            let path = Arc::<Path>::from(file.abs_path(cx));
+            let snapshot = buffer.read(cx).snapshot();
+            let folds = self
+                .display_map
+                .read(cx)
+                .live_folded_offset_ranges(&multi_snapshot)
+                .into_iter()
+                .filter_map(|(start, end)| {
+                    capture_fold_boundary_fingerprints(&snapshot, start, end)
+                })
+                .collect::<Vec<_>>();
+            (path, folds)
+        });
+        let db = EditorDb::global(cx);
+        Some(
+            async move {
+                db.save_scroll_position(item_id, workspace_id, top_row, scroll.x, scroll.y)
+                    .await?;
+                db.save_editor_selections(item_id, workspace_id, selections)
+                    .await?;
+                if let Some((path, folds)) = folds {
+                    if folds.is_empty() {
+                        db.delete_file_folds(workspace_id, path).await?;
+                    } else {
+                        db.save_file_folds(workspace_id, path, folds).await?;
+                    }
+                }
+                Ok(())
+            }
+            .boxed(),
+        )
+    }
+
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut state = DefaultHasher::new();
+        let multi_buffer = self.buffer.read(cx);
+        let snapshot = multi_buffer.snapshot(cx);
+        if let Some(buffer) = multi_buffer.as_singleton() {
+            true.hash(&mut state);
+            buffer.entity_id().hash(&mut state);
+            let buffer = buffer.read(cx);
+            buffer.version().hash(&mut state);
+            buffer.is_dirty().hash(&mut state);
+            buffer.non_text_state_update_count().hash(&mut state);
+            buffer.saved_mtime().hash(&mut state);
+            buffer
+                .file()
+                .map(|file| {
+                    (
+                        file.worktree_id(cx),
+                        file.path(),
+                        file.full_path(cx),
+                        editor_reconnect_abs_path(self.project.as_ref(), file, cx),
+                    )
+                })
+                .hash(&mut state);
+            buffer.content_language_detection_enabled().hash(&mut state);
+            buffer.has_user_read_only_override().hash(&mut state);
+            match buffer.capability() {
+                Capability::ReadWrite => 0u8,
+                Capability::Read => 1,
+                Capability::ReadOnly => 2,
+            }
+            .hash(&mut state);
+            buffer.language().map(|language| language.name()).hash(&mut state);
+        } else {
+            false.hash(&mut state);
+            multi_buffer.is_dirty(cx).hash(&mut state);
+            snapshot.non_text_state_update_count().hash(&mut state);
+        }
+        self.should_serialize_buffer().hash(&mut state);
+        self.read_only.hash(&mut state);
+        self.display_map
+            .read(cx)
+            .live_folded_offset_ranges(&snapshot)
+            .hash(&mut state);
+        for selection in self.selections.disjoint_anchors_arc().iter() {
+            selection.start.to_offset(&snapshot).0.hash(&mut state);
+            selection.end.to_offset(&snapshot).0.hash(&mut state);
+            selection.reversed.hash(&mut state);
+        }
+        let scroll = self.scroll_manager.shared_scroll_anchor(cx).scroll_anchor;
+        scroll.top_row(&snapshot).hash(&mut state);
+        scroll.offset.x.to_bits().hash(&mut state);
+        scroll.offset.y.to_bits().hash(&mut state);
+        state.finish()
+    }
+
+    fn capture_for_reconnect(&self, cx: &App) -> Result<ReconnectItemCapture> {
+        let Some(buffer) = self.buffer.read(cx).as_singleton() else {
+            return if self.is_dirty(cx) {
+                Err(anyhow!("cannot transfer unsaved multibuffer editor across reconnect"))
+            } else {
+                Ok(ReconnectItemCapture::Skip)
+            };
+        };
+        let buffer_read = buffer.read(cx);
+        let abs_path = buffer_read
+            .file()
+            .map(|file| {
+                editor_reconnect_abs_path(self.project.as_ref(), file, cx)
+                    .context("cannot identify file-backed editor during reconnect")
+            })
+            .transpose()?;
+        let is_dirty = buffer_read.is_dirty();
+        let mtime = buffer_read.saved_mtime();
+        let content_language_detection_enabled = buffer_read.content_language_detection_enabled();
+        let buffer_toggled_read_only = buffer_read.has_user_read_only_override();
+        let editor_read_only = self.read_only;
+        let snapshot = buffer_read.snapshot();
+        let language = snapshot.language().and_then(|language| {
+            if content_language_detection_enabled && *language == *PLAIN_TEXT {
+                None
+            } else {
+                Some(language.name().to_string())
+            }
+        });
+        let contents = (is_dirty || abs_path.is_none()).then(|| snapshot.text());
+        let multi_snapshot = self.buffer.read(cx).snapshot(cx);
+        let selections = self
+            .selections
+            .disjoint_anchors_arc()
+            .iter()
+            .map(|selection| {
+                (
+                    selection.start.to_offset(&multi_snapshot).0,
+                    selection.end.to_offset(&multi_snapshot).0,
+                    selection.reversed,
+                )
+            })
+            .collect();
+        let scroll = self.scroll_manager.shared_scroll_anchor(cx).scroll_anchor;
+        let scroll_position = (scroll.top_row(&multi_snapshot), scroll.offset);
+        let folded_ranges = if self.mode.is_minimap() {
+            Vec::new()
+        } else {
+            self.display_map
+                .read(cx)
+                .live_folded_offset_ranges(&multi_snapshot)
+                .into_iter()
+                .filter_map(|(start, end)| {
+                    capture_fold_boundary_fingerprints(&snapshot, start, end)
+                })
+                .collect()
+        };
+        Ok(ReconnectItemCapture::Snapshot(Box::new(
+            EditorReconnectSnapshot {
+                origin_buffer_id: buffer.entity_id(),
+                abs_path,
+                contents,
+                language,
+                mtime,
+                content_language_detection_enabled,
+                buffer_toggled_read_only,
+                editor_read_only,
+                is_dirty,
+                should_serialize: self.should_serialize_buffer(),
+                selections,
+                folded_ranges,
+                scroll_position,
+            },
+        )))
+    }
+
     fn capability(&self, cx: &App) -> Capability {
         self.capability(cx)
     }
@@ -1119,7 +1341,7 @@ impl Item for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.workspace = Some((workspace.weak_handle(), workspace.database_id()));
+        self.workspace = Some((workspace.weak_handle(), workspace.database_id_handle()));
         if let Some(workspace_entity) = &workspace.weak_handle().upgrade() {
             cx.subscribe(
                 workspace_entity,
@@ -1250,6 +1472,293 @@ impl Item for Editor {
     }
 }
 
+fn capture_fold_boundary_fingerprints(
+    snapshot: &BufferSnapshot,
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize, String, String)> {
+    const FINGERPRINT_LEN: usize = 32;
+    let start = snapshot.clip_offset(start, Bias::Left);
+    let end = snapshot.clip_offset(end, Bias::Right);
+    if end <= start {
+        return None;
+    }
+    let start_fp_end = snapshot.clip_offset(
+        start.saturating_add(FINGERPRINT_LEN.min(end - start)),
+        Bias::Left,
+    );
+    let end_fp_start = snapshot.clip_offset(
+        end.saturating_sub(FINGERPRINT_LEN).max(start),
+        Bias::Right,
+    );
+    Some((
+        start,
+        end,
+        snapshot.text_for_range(start..start_fp_end).collect(),
+        snapshot.text_for_range(end_fp_start..end).collect(),
+    ))
+}
+
+fn resolve_reconnect_folded_ranges(
+    snapshot: &MultiBufferSnapshot,
+    folded_ranges: Vec<(usize, usize, String, String)>,
+) -> Vec<Range<MultiBufferOffset>> {
+    let snapshot_len = snapshot.len().0;
+    folded_ranges
+        .into_iter()
+        .filter_map(|(stored_start, stored_end, start_fp, end_fp)| {
+            if stored_end <= stored_start || start_fp.is_empty() || end_fp.is_empty() {
+                return None;
+            }
+            let end_fp_len = end_fp.len();
+            let unchanged = stored_end <= snapshot_len
+                && stored_start < snapshot_len
+                && stored_end >= end_fp_len
+                && stored_end - end_fp_len >= stored_start
+                && snapshot.contains_str_at(MultiBufferOffset(stored_start), &start_fp)
+                && snapshot.contains_str_at(MultiBufferOffset(stored_end - end_fp_len), &end_fp);
+            let (new_start, new_end) = if unchanged {
+                (stored_start, stored_end)
+            } else {
+                let fold_len = stored_end - stored_start;
+                if fold_len <= start_fp.len() + end_fp_len {
+                    let max_start = snapshot_len.checked_sub(fold_len)?;
+                    let mut matched_start = None;
+                    let mut byte_offset = 0usize;
+                    for ch in snapshot.chars_at(MultiBufferOffset(0)) {
+                        if byte_offset > max_start {
+                            break;
+                        }
+                        if snapshot.contains_str_at(MultiBufferOffset(byte_offset), &start_fp)
+                            && snapshot.contains_str_at(
+                                MultiBufferOffset(byte_offset + fold_len - end_fp_len),
+                                &end_fp,
+                            )
+                        {
+                            if matched_start.replace(byte_offset).is_some() {
+                                return None;
+                            }
+                        }
+                        byte_offset += ch.len_utf8();
+                    }
+                    let new_start = matched_start?;
+                    (new_start, new_start + fold_len)
+                } else {
+                    let max_s = snapshot_len.checked_sub(start_fp.len())?;
+                    let max_e = snapshot_len.checked_sub(end_fp_len)?;
+                    let mut matched_start = None;
+                    let mut matched_end_fp = None;
+                    let mut byte_offset = 0usize;
+                    for ch in snapshot.chars_at(MultiBufferOffset(0)) {
+                        if byte_offset > max_s && byte_offset > max_e {
+                            break;
+                        }
+                        if byte_offset <= max_s
+                            && snapshot.contains_str_at(MultiBufferOffset(byte_offset), &start_fp)
+                        {
+                            if matched_start.replace(byte_offset).is_some() {
+                                return None;
+                            }
+                        }
+                        if let Some(s) = matched_start
+                            && byte_offset >= s + start_fp.len()
+                            && byte_offset <= max_e
+                            && snapshot.contains_str_at(MultiBufferOffset(byte_offset), &end_fp)
+                        {
+                            if matched_end_fp.replace(byte_offset).is_some() {
+                                return None;
+                            }
+                        }
+                        byte_offset += ch.len_utf8();
+                    }
+                    let new_start = matched_start?;
+                    let end_fp_pos = matched_end_fp?;
+                    (new_start, end_fp_pos + end_fp_len)
+                }
+            };
+            (new_end > new_start).then(|| {
+                snapshot.clip_offset(MultiBufferOffset(new_start), Bias::Left)
+                    ..snapshot.clip_offset(MultiBufferOffset(new_end), Bias::Right)
+            })
+        })
+        .collect()
+}
+
+struct EditorReconnectSnapshot {
+    origin_buffer_id: EntityId,
+    abs_path: Option<PathBuf>,
+    contents: Option<String>,
+    language: Option<String>,
+    mtime: Option<MTime>,
+    content_language_detection_enabled: bool,
+    buffer_toggled_read_only: bool,
+    editor_read_only: bool,
+    is_dirty: bool,
+    should_serialize: bool,
+    selections: Vec<(usize, usize, bool)>,
+    folded_ranges: Vec<(usize, usize, String, String)>,
+    scroll_position: (u32, gpui::Point<ScrollOffset>),
+}
+
+impl ReconnectItemRestore for EditorReconnectSnapshot {
+    fn restore(
+        self: Box<Self>,
+        reconnect_cx: &ReconnectRestoreContext,
+        project: Entity<Project>,
+        _workspace: WeakEntity<Workspace>,
+        _workspace_id: WorkspaceId,
+        _item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Box<dyn ItemHandle>>> {
+        let Self {
+            origin_buffer_id,
+            abs_path,
+            contents,
+            language,
+            mtime,
+            content_language_detection_enabled,
+            buffer_toggled_read_only,
+            editor_read_only,
+            is_dirty,
+            should_serialize,
+            selections,
+            folded_ranges,
+            scroll_position,
+        } = *self;
+        let buffer_task = reconnect_cx.get_or_create_buffer(
+            origin_buffer_id,
+            {
+                let project = project.clone();
+                move |cx| {
+                    cx.spawn(async move |cx| {
+                        let buffer = if let Some(abs_path) = abs_path {
+                            let opened = project.update(cx, |project, cx| {
+                                let (worktree, path) = project.find_worktree(&abs_path, cx)?;
+                                let project_path = ProjectPath {
+                                    worktree_id: worktree.read(cx).id(),
+                                    path,
+                                };
+                                Some(project.open_path(project_path, cx))
+                            });
+                            let buffer = if let Some(opened) = opened {
+                                opened.await.context("failed to reopen editor buffer")?.1
+                            } else {
+                                project
+                                    .update(cx, |project, cx| project.open_local_buffer(&abs_path, cx))
+                                    .await
+                                    .with_context(|| format!("failed to reopen buffer for {abs_path:?}"))?
+                            };
+                            if let Some(contents) = contents {
+                                buffer.update(cx, |buffer, cx| {
+                                    restore_serialized_buffer_contents(buffer, contents, mtime, cx);
+                                });
+                            }
+                            if let Some(language_name) = language.as_deref()
+                                && !buffer.read_with(cx, |buffer, _| {
+                                    buffer
+                                        .language()
+                                        .is_some_and(|language| language.name().as_ref() == language_name)
+                                })
+                            {
+                                let registry = project.read_with(cx, |project, _| project.languages().clone());
+                                if let Ok(language) = registry.language_for_name(language_name).await {
+                                    project.update(cx, |project, cx| {
+                                        project.set_language_for_buffer(&buffer, language, cx);
+                                    });
+                                }
+                            }
+                            buffer.update(cx, |buffer, _| {
+                                buffer.set_content_language_detection_enabled(
+                                    content_language_detection_enabled,
+                                );
+                            });
+                            buffer
+                        } else {
+                            let registry = project.read_with(cx, |project, _| project.languages().clone());
+                            let language = if let Some(language) = language {
+                                registry.language_for_name(&language).await.ok()
+                            } else {
+                                None
+                            };
+                            let buffer = project
+                                .update(cx, |project, cx| project.create_buffer(language, true, cx))
+                                .await
+                                .context("failed to recreate untitled editor buffer")?;
+                            buffer.update(cx, |buffer, cx| {
+                                buffer.set_content_language_detection_enabled(content_language_detection_enabled);
+                                buffer.set_language_registry(registry);
+                                let contents = contents.unwrap_or_default();
+                                if !contents.is_empty() {
+                                    restore_serialized_buffer_contents(buffer, contents, None, cx);
+                                } else if is_dirty {
+                                    // A dirty untitled buffer can be empty after deleting all its text.
+                                    restore_serialized_buffer_contents(buffer, " ".into(), None, cx);
+                                    restore_serialized_buffer_contents(buffer, String::new(), None, cx);
+                                }
+                            });
+                            buffer
+                        };
+                        if buffer_toggled_read_only {
+                            buffer.update(cx, |buffer, cx| {
+                                buffer.apply_user_read_only_override(cx);
+                            });
+                        }
+                        Ok(buffer)
+                    })
+                }
+            },
+            cx,
+        );
+        window.spawn(cx, async move |cx| {
+            let buffer = buffer_task.await?;
+
+            cx.update(|window, cx| {
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+                    if editor_read_only {
+                        editor.set_read_only(true);
+                    }
+                    if !should_serialize {
+                        editor.set_should_serialize(false, cx);
+                    }
+                    let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+                    let folded_ranges =
+                        resolve_reconnect_folded_ranges(&buffer_snapshot, folded_ranges);
+                    if !folded_ranges.is_empty() {
+                        editor.fold_ranges(folded_ranges, false, window, cx);
+                    }
+                    if !selections.is_empty() {
+                        editor.set_selection_history_mode(SelectionHistoryMode::Skipping);
+                        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                            s.select_ranges(selections.into_iter().map(|(start, end, reversed)| {
+                                let start =
+                                    buffer_snapshot.clip_offset(MultiBufferOffset(start), Bias::Left);
+                                let end =
+                                    buffer_snapshot.clip_offset(MultiBufferOffset(end), Bias::Right);
+                                if reversed { end..start } else { start..end }
+                            }));
+                        });
+                        editor.set_selection_history_mode(SelectionHistoryMode::Normal);
+                    }
+                    let (row, offset) = scroll_position;
+                    let point = buffer_snapshot.clip_point(Point::new(row, 0), Bias::Left);
+                    editor.set_scroll_anchor(
+                        ScrollAnchor {
+                            anchor: buffer_snapshot.anchor_before(point),
+                            offset,
+                        },
+                        window,
+                        cx,
+                    );
+                    editor
+                });
+                Box::new(editor) as Box<dyn ItemHandle>
+            })
+        })
+    }
+}
+
 impl SerializableItem for Editor {
     fn serialized_item_kind() -> &'static str {
         "Editor"
@@ -1272,12 +1781,15 @@ impl SerializableItem for Editor {
 
     fn deserialize(
         project: Entity<Project>,
-        _workspace: WeakEntity<Workspace>,
+        workspace: WeakEntity<Workspace>,
         workspace_id: workspace::WorkspaceId,
         item_id: ItemId,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
+        let live_workspace_id = workspace
+            .read_with(cx, |workspace, _| workspace.database_id_handle())
+            .unwrap_or_default();
         let serialized_editor = match EditorDb::global(cx)
             .get_serialized_editor(item_id, workspace_id)
             .context("Failed to query editor state")
@@ -1356,7 +1868,9 @@ impl SerializableItem for Editor {
                         cx.new(|cx| {
                             let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
 
-                            editor.read_metadata_from_db(item_id, workspace_id, window, cx);
+                            editor.read_metadata_from_db(
+                                item_id, workspace_id, live_workspace_id, window, cx,
+                            );
                             editor
                         })
                     })
@@ -1394,7 +1908,9 @@ impl SerializableItem for Editor {
                                 let mut editor =
                                     Editor::for_buffer(buffer, Some(project), window, cx);
 
-                                editor.read_metadata_from_db(item_id, workspace_id, window, cx);
+                                editor.read_metadata_from_db(
+                                    item_id, workspace_id, live_workspace_id, window, cx,
+                                );
                                 editor
                             })
                         })
@@ -1423,7 +1939,9 @@ impl SerializableItem for Editor {
                                 cx.new(|cx| {
                                     let mut editor =
                                         Editor::for_buffer(buffer, Some(project), window, cx);
-                                    editor.read_metadata_from_db(item_id, workspace_id, window, cx);
+                                    editor.read_metadata_from_db(
+                                        item_id, workspace_id, live_workspace_id, window, cx,
+                                    );
                                     editor
                                 })
                             })
@@ -1451,7 +1969,9 @@ impl SerializableItem for Editor {
                     cx.new(|cx| {
                         let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
 
-                        editor.read_metadata_from_db(item_id, workspace_id, window, cx);
+                        editor.read_metadata_from_db(
+                            item_id, workspace_id, live_workspace_id, window, cx,
+                        );
                         editor
                     })
                 })
@@ -2870,22 +3390,12 @@ mod tests {
         project: Entity<Project>,
         cx: &mut VisualTestContext,
     ) -> Entity<Editor> {
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                let pane = workspace.active_pane();
-                pane.update(cx, |_, cx| {
-                    Editor::deserialize(
-                        project.clone(),
-                        workspace.weak_handle(),
-                        workspace_id,
-                        item_id,
-                        window,
-                        cx,
-                    )
-                })
-            })
-            .await
-            .unwrap()
+        let workspace = workspace.downgrade();
+        cx.update(|window, cx| {
+            Editor::deserialize(project, workspace, workspace_id, item_id, window, cx)
+        })
+        .await
+        .unwrap()
     }
 
     #[gpui::test]
