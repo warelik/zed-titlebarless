@@ -29,6 +29,7 @@ use project::{
 use settings::{GitDiffBaseSetting, Settings};
 use std::{
     any::{Any, TypeId},
+    hash::{Hash, Hasher},
     sync::Arc,
 };
 use ui::{DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
@@ -441,6 +442,16 @@ impl Focusable for BranchDiff {
 
 impl Item for BranchDiff {
     type Event = EditorEvent;
+
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut state = std::hash::DefaultHasher::new();
+        if let DiffBase::Merge { base_ref } = self.diff_base(cx) {
+            Some(base_ref.as_ref()).hash(&mut state);
+        } else {
+            None::<&str>.hash(&mut state);
+        }
+        state.finish()
+    }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::GitBranch).color(Color::Muted))

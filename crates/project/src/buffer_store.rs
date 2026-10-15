@@ -1147,9 +1147,7 @@ impl BufferStore {
         }
 
         for buffer in self.buffers() {
-            buffer.update(cx, |buffer, cx| {
-                buffer.set_capability(Capability::ReadOnly, cx)
-            });
+            buffer.update(cx, |buffer, cx| buffer.disconnect_from_host(cx));
         }
 
         if let Some(remote) = self.as_remote_mut() {

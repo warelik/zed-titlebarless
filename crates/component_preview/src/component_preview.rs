@@ -11,7 +11,7 @@ use language::LanguageRegistry;
 use notifications::status_toast::StatusToast;
 use persistence::ComponentPreviewDb;
 use project::Project;
-use std::{iter::Iterator, ops::Range, sync::Arc};
+use std::{hash::{Hash, Hasher}, iter::Iterator, ops::Range, sync::Arc};
 use ui::{
     ButtonLike, Divider, HighlightedLabel, ListItem, ListSubHeader, Scrollbars, Tooltip,
     WithScrollbar, prelude::*,
@@ -106,7 +106,6 @@ pub struct ComponentPreview {
     project: Entity<Project>,
     user_store: Entity<UserStore>,
     workspace: WeakEntity<Workspace>,
-    workspace_id: Option<WorkspaceId>,
     _view_scroll_handle: ScrollHandle,
 }
 
@@ -149,7 +148,6 @@ impl ComponentPreview {
             project,
             user_store,
             workspace,
-            workspace_id: None,
             _view_scroll_handle: ScrollHandle::new(),
         };
 
@@ -709,6 +707,12 @@ impl From<ComponentId> for ActivePageId {
 impl Item for ComponentPreview {
     type Event = ItemEvent;
 
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut state = std::hash::DefaultHasher::new();
+        self.active_page_id(cx).0.hash(&mut state);
+        state.finish()
+    }
+
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         "Component Preview".into()
     }
@@ -767,12 +771,10 @@ impl Item for ComponentPreview {
 
     fn added_to_workspace(
         &mut self,
-        workspace: &mut Workspace,
+        _workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.workspace_id = workspace.database_id();
-
         let focus_handle = self.filter_editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
     }
@@ -860,13 +862,13 @@ impl SerializableItem for ComponentPreview {
 
     fn serialize(
         &mut self,
-        _workspace: &mut Workspace,
+        workspace: &mut Workspace,
         item_id: ItemId,
         _closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<anyhow::Result<()>>> {
         let active_page = self.active_page_id(cx);
-        let workspace_id = self.workspace_id?;
+        let workspace_id = workspace.database_id()?;
         let db = ComponentPreviewDb::global(cx);
         Some(cx.background_spawn(async move {
             db.save_active_page(item_id, workspace_id, active_page.0)

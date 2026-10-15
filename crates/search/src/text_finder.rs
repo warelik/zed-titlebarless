@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::atomic::Ordering};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::atomic::Ordering};
 
 use db::{
     query,
@@ -33,7 +33,7 @@ actions!(text_finder, [ToProjectSearch, Fold, Unfold, ToggleFoldAll]);
 
 pub struct TextFinder {
     picker: Entity<Picker<Delegate>>,
-    workspace_id: Option<WorkspaceId>,
+    workspace_id: Rc<Cell<Option<WorkspaceId>>>,
     _subscription: Subscription,
 }
 
@@ -157,7 +157,7 @@ impl TextFinder {
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     remove_project_search_tab(project_search_item_id, workspace, window, cx);
-                    let workspace_id = workspace.database_id();
+                    let workspace_id = workspace.database_id_handle();
                     workspace.toggle_modal(window, cx, |window, cx| {
                         Self::new(delegate, None, workspace_id, window, cx)
                     });
@@ -405,7 +405,7 @@ impl TextFinder {
             let delegate = delegate_task.await;
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    let workspace_id = workspace.database_id();
+                    let workspace_id = workspace.database_id_handle();
                     workspace.toggle_modal(window, cx, |window, cx| {
                         Self::new(delegate, seed_query, workspace_id, window, cx)
                     });
@@ -417,7 +417,7 @@ impl TextFinder {
     fn new(
         delegate: Delegate,
         seed_query: Option<SearchSeed>,
-        workspace_id: Option<WorkspaceId>,
+        workspace_id: Rc<Cell<Option<WorkspaceId>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -508,7 +508,7 @@ impl ModalView for TextFinder {
         let picker = self.picker.read(cx);
         let query = picker.query(cx);
         let options = picker.delegate.search_options;
-        store_last_search(self.workspace_id, query, options, cx);
+        store_last_search(self.workspace_id.get(), query, options, cx);
         DismissDecision::Dismiss(true)
     }
 }

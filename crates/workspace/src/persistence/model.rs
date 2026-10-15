@@ -1,6 +1,7 @@
 use super::{SerializedAxis, SerializedWindowBounds};
 use crate::{
-    Member, Pane, PaneAxis, SerializableItemRegistry, Workspace, WorkspaceId, item::ItemHandle,
+    Member, Pane, PaneAxis, SerializableItemRegistry, Workspace, WorkspaceId,
+    item::{ItemHandle, ReconnectRestoreState},
     multi_workspace::SerializedProjectGroupState, path_list::PathList,
 };
 use anyhow::{Context, Result};
@@ -17,7 +18,7 @@ use project::{
     Project, ProjectGroupKey, bookmark_store::SerializedBookmark,
     debugger::breakpoint_store::SourceBreakpoint,
 };
-use remote::RemoteConnectionOptions;
+use remote::{RemoteConnectionOptions, SshConnectionOptions};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -58,6 +59,7 @@ pub struct SessionWorkspace {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedProjectGroup {
     pub path_list: SerializedPathList,
+    #[serde(serialize_with = "serialize_project_group_location")]
     pub(crate) location: SerializedWorkspaceLocation,
     #[serde(default = "default_expanded")]
     pub expanded: bool,
@@ -67,12 +69,76 @@ fn default_expanded() -> bool {
     true
 }
 
+pub(crate) fn ssh_direct_marker(options: &SshConnectionOptions) -> Option<bool> {
+    if options.nickname.is_some() {
+        None
+    } else if options.unresolved_custom_route
+        || options.args.as_ref().is_some_and(|args| !args.is_empty())
+        || options
+            .port_forwards
+            .as_ref()
+            .is_some_and(|forwards| !forwards.is_empty())
+    {
+        Some(false)
+    } else {
+        (options.args.is_some() || options.port_forwards.is_some()).then_some(true)
+    }
+}
+
+fn project_group_host_for_persistence(host: RemoteConnectionOptions) -> RemoteConnectionOptions {
+    match host {
+        RemoteConnectionOptions::Ssh(options) => {
+            let direct = ssh_direct_marker(&options);
+            RemoteConnectionOptions::Ssh(SshConnectionOptions {
+                host: options.host,
+                username: options.username,
+                port: options.port,
+                nickname: options.nickname,
+                connection_timeout: options.connection_timeout,
+                args: (direct == Some(true)).then(Vec::new),
+                unresolved_custom_route: direct == Some(false),
+                ..Default::default()
+            })
+        }
+        RemoteConnectionOptions::Docker(mut options) => {
+            options.remote_env.clear();
+            RemoteConnectionOptions::Docker(options)
+        }
+        other => other,
+    }
+}
+
+fn serialize_project_group_location<S: serde::Serializer>(
+    location: &SerializedWorkspaceLocation,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match location {
+        SerializedWorkspaceLocation::Remote(host) => {
+            SerializedWorkspaceLocation::Remote(project_group_host_for_persistence(host.clone()))
+                .serialize(serializer)
+        }
+        SerializedWorkspaceLocation::Local => location.serialize(serializer),
+    }
+}
+
 impl SerializedProjectGroup {
-    pub fn from_group(key: &ProjectGroupKey, expanded: bool) -> Self {
+    pub fn from_group(key: &ProjectGroupKey, expanded: bool, live: bool) -> Self {
         Self {
             path_list: key.path_list().serialize(),
             location: match key.host().cloned() {
-                Some(host) => SerializedWorkspaceLocation::Remote(host),
+                Some(mut host) => {
+                    // Only a live connection proves that absent arguments mean a direct route.
+                    if live
+                        && let RemoteConnectionOptions::Ssh(ssh) = &mut host
+                        && ssh.nickname.is_none()
+                        && ssh.args.is_none()
+                        && !ssh.unresolved_custom_route
+                        && ssh.port_forwards.as_ref().is_none_or(Vec::is_empty)
+                    {
+                        ssh.args = Some(Vec::new());
+                    }
+                    SerializedWorkspaceLocation::Remote(project_group_host_for_persistence(host))
+                }
                 None => SerializedWorkspaceLocation::Local,
             },
             expanded,
@@ -83,7 +149,9 @@ impl SerializedProjectGroup {
         let path_list = PathList::deserialize(&self.path_list);
         let host = match self.location {
             SerializedWorkspaceLocation::Local => None,
-            SerializedWorkspaceLocation::Remote(opts) => Some(opts),
+            SerializedWorkspaceLocation::Remote(opts) => {
+                Some(project_group_host_for_persistence(opts))
+            }
         };
         SerializedProjectGroupState {
             key: ProjectGroupKey::new(host, path_list),
@@ -310,12 +378,16 @@ impl SerializedPaneGroup {
         project: &Entity<Project>,
         workspace_id: WorkspaceId,
         workspace: WeakEntity<Workspace>,
+        strict_items: bool,
+        reconnect_items: &mut Option<ReconnectRestoreState>,
         cx: &mut AsyncWindowContext,
-    ) -> Option<(
-        Member,
-        Option<Entity<Pane>>,
-        Vec<Option<Box<dyn ItemHandle>>>,
-    )> {
+    ) -> Result<
+        Option<(
+            Member,
+            Option<Entity<Pane>>,
+            Vec<Option<Box<dyn ItemHandle>>>,
+        )>,
+    > {
         match self {
             SerializedPaneGroup::Group {
                 axis,
@@ -327,8 +399,15 @@ impl SerializedPaneGroup {
                 let mut items = Vec::new();
                 for child in children {
                     if let Some((new_member, active_pane, new_items)) = child
-                        .deserialize(project, workspace_id, workspace.clone(), cx)
-                        .await
+                        .deserialize(
+                            project,
+                            workspace_id,
+                            workspace.clone(),
+                            strict_items,
+                            reconnect_items,
+                            cx,
+                        )
+                        .await?
                     {
                         members.push(new_member);
                         items.extend(new_items);
@@ -336,51 +415,52 @@ impl SerializedPaneGroup {
                     }
                 }
 
-                if members.is_empty() {
-                    return None;
+                match members.len() {
+                    0 => Ok(None),
+                    1 => Ok(Some((members.remove(0), current_active_pane, items))),
+                    _ => Ok(Some((
+                        Member::Axis(PaneAxis::load(axis.0, members, flexes)),
+                        current_active_pane,
+                        items,
+                    ))),
                 }
-
-                if members.len() == 1 {
-                    return Some((members.remove(0), current_active_pane, items));
-                }
-
-                Some((
-                    Member::Axis(PaneAxis::load(axis.0, members, flexes)),
-                    current_active_pane,
-                    items,
-                ))
             }
             SerializedPaneGroup::Pane(serialized_pane) => {
-                let pane = workspace
-                    .update_in(cx, |workspace, window, cx| {
+                let restored = async {
+                    let pane = workspace.update_in(cx, |workspace, window, cx| {
                         workspace.add_pane(window, cx).downgrade()
-                    })
-                    .log_err()?;
-                let active = serialized_pane.active;
-                let new_items = serialized_pane
-                    .deserialize_to(project, &pane, workspace_id, workspace.clone(), cx)
-                    .await
-                    .context("Could not deserialize pane)")
-                    .log_err()?;
-
-                if pane
-                    .read_with(cx, |pane, _| pane.items_len() != 0)
-                    .log_err()?
-                {
-                    let pane = pane.upgrade()?;
-                    Some((
-                        Member::Pane(pane.clone()),
-                        active.then_some(pane),
-                        new_items,
-                    ))
-                } else {
-                    let pane = pane.upgrade()?;
-                    workspace
-                        .update_in(cx, |workspace, window, cx| {
+                    })?;
+                    let active = serialized_pane.active;
+                    let new_items = serialized_pane
+                        .deserialize_to(
+                            project,
+                            &pane,
+                            workspace_id,
+                            workspace.clone(),
+                            strict_items,
+                            reconnect_items,
+                            cx,
+                        )
+                        .await
+                        .context("Could not deserialize pane")?;
+                    let has_items = pane.read_with(cx, |pane, _| pane.items_len() != 0)?;
+                    let Some(pane) = pane.upgrade() else {
+                        return Ok(None);
+                    };
+                    if has_items {
+                        Ok(Some((Member::Pane(pane.clone()), active.then_some(pane), new_items)))
+                    } else {
+                        workspace.update_in(cx, |workspace, window, cx| {
                             workspace.force_remove_pane(&pane, &None, window, cx)
-                        })
-                        .log_err()?;
-                    None
+                        })?;
+                        Ok(None)
+                    }
+                }
+                .await;
+                if strict_items {
+                    restored
+                } else {
+                    Ok(restored.log_err().flatten())
                 }
             }
         }
@@ -409,6 +489,8 @@ impl SerializedPane {
         pane: &WeakEntity<Pane>,
         workspace_id: WorkspaceId,
         workspace: WeakEntity<Workspace>,
+        strict_items: bool,
+        reconnect_items: &mut Option<ReconnectRestoreState>,
         cx: &mut AsyncWindowContext,
     ) -> Result<Vec<Option<Box<dyn ItemHandle>>>> {
         let mut item_tasks = Vec::new();
@@ -416,16 +498,34 @@ impl SerializedPane {
         let mut preview_item_index = None;
         for (index, item) in self.children.iter().enumerate() {
             let project = project.clone();
+            let restore = reconnect_items.as_mut().and_then(|state| {
+                state
+                    .items
+                    .remove(&item.item_id)
+                    .map(|restore| (restore, state.context.clone()))
+            });
             item_tasks.push(pane.update_in(cx, |_, window, cx| {
-                SerializableItemRegistry::deserialize(
-                    &item.kind,
-                    project,
-                    workspace.clone(),
-                    workspace_id,
-                    item.item_id,
-                    window,
-                    cx,
-                )
+                if let Some((restore, reconnect_cx)) = restore {
+                    restore.restore(
+                        &reconnect_cx,
+                        project,
+                        workspace.clone(),
+                        workspace_id,
+                        item.item_id,
+                        window,
+                        cx,
+                    )
+                } else {
+                    SerializableItemRegistry::deserialize(
+                        &item.kind,
+                        project,
+                        workspace.clone(),
+                        workspace_id,
+                        item.item_id,
+                        window,
+                        cx,
+                    )
+                }
             })?);
             if item.active {
                 active_item_index = Some(index);
@@ -435,11 +535,14 @@ impl SerializedPane {
             }
         }
 
-        let items = futures::future::join_all(item_tasks)
-            .await
-            .into_iter()
-            .map(|item_handle| item_handle.log_err())
-            .collect::<Vec<_>>();
+        let mut items = Vec::new();
+        for item_handle in futures::future::join_all(item_tasks).await {
+            items.push(if strict_items {
+                Some(item_handle?)
+            } else {
+                item_handle.log_err()
+            });
+        }
 
         // `items` keeps a `None` for every item that failed to deserialize, and those
         // are never added to the pane. Counting them would leave the pinned count
@@ -456,7 +559,10 @@ impl SerializedPane {
 
         for item_handle in items.iter().flatten() {
             pane.update_in(cx, |pane, window, cx| {
-                pane.add_item(item_handle.clone(), true, true, None, window, cx);
+                let focus_item = workspace
+                    .read_with(cx, |workspace, _| workspace.is_active_in_window())
+                    .unwrap_or(false);
+                pane.add_item(item_handle.clone(), true, focus_item, None, window, cx);
             })?;
         }
 

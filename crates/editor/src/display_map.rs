@@ -687,6 +687,13 @@ impl DisplayMap {
         self.crease_map.snapshot()
     }
 
+    pub(crate) fn live_folded_offset_ranges(
+        &self,
+        snapshot: &MultiBufferSnapshot,
+    ) -> Vec<(usize, usize)> {
+        self.fold_map.live_folded_offset_ranges(snapshot)
+    }
+
     #[instrument(skip_all)]
     pub fn set_state(&mut self, other: &DisplaySnapshot, cx: &mut Context<Self>) {
         self.fold(
