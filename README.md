@@ -45,9 +45,26 @@ Without any setting:
 - Single-line editors (such as the threads sidebar search) reserve one em instead of two after the text.
 - A flat light theme, Mono Light, is bundled. It only appears in the theme picker (`"theme": "Mono Light"`); the default theme is unchanged.
 - Auto-update uses this repository's immutable releases. Same-version fixes use the native GitHub `release.id` without changing Zed's upstream version; SSH remoting still downloads the official remote server. Already-installed clients learn this comparison on a one-time install or their next ordinary higher-upstream-version update.
-- Managed terminal threads created or restored in the agent panel keep their shell in a [shpool](https://github.com/shell-pool/shpool) session when `shpool` is on the host's `PATH`, so they survive restarts and dropped SSH connections; closing one with its × button removes its session. Terminal tabs dragged into the agent panel remain non-persistent and follow the terminal’s native close decision. Completed tasks retain their output according to their hide setting; ordinary interactive shells still close on a normal exit. New threads without shpool run a plain shell as before. Each managed session retains its original absolute shpool client and socket in recoverable metadata; changing project roots, PATH or XDG settings cannot retarget its destructive close. Restore and restart reuse that locator through the existing workspace/SSH connection. No terminal environment or credentials are copied into the locator. Legacy records without it require a positive session-UUID match before adoption; an absent or ambiguous session keeps its record instead of starting a duplicate or claiming termination. Probe errors are surfaced instead of silently falling back to a plain shell; probe and close commands that do not complete time out after 17 seconds. A timed-out close keeps its metadata and can be retried.
+- Managed terminal threads created or restored in the agent panel keep their shell in a [shpool](https://github.com/shell-pool/shpool) session when `shpool` is on the host's `PATH`, so they can survive restarts and dropped SSH connections. Closing one with its × button completes only once all of its managed shell generations are accounted for. Terminal tabs dragged into the agent panel remain non-persistent and follow the terminal’s native close decision. Completed tasks retain their output according to their hide setting; ordinary interactive shells still close on a normal exit. New threads without shpool run a plain shell as before. Each managed session retains its original absolute shpool client and socket in recoverable metadata; changing project roots, PATH or XDG settings cannot retarget its destructive close. When it observes an existing shell, Restore reattaches through that locator. If the shell status is uncertain, the thread keeps its record and does not automatically create a shell. An explicit Restart may create a replacement with a new session name and keeps any unresolved older locators for later cleanup. No terminal environment or credentials are copied into the locator. Legacy records without it require a positive session-UUID match before adoption; an absent or ambiguous legacy session keeps its record until it can be resolved. Probe errors are surfaced instead of silently falling back to a plain shell; probe and close commands that do not complete time out after 17 seconds. A timed-out close keeps its metadata and can be retried.
+- Archiving a local or SSH thread hides it from the active thread list and leaves linked worktrees and their files in place. Reopen the thread from history to return to the checkout at its original path. Discarding an SSH draft also leaves its worktree in place.
+- Threads archived by an older build may still have saved Git checkpoints. Reopening one can recover that checkpoint. If recovery fails, Zed keeps the archive so you can retry.
 - Manual and automatic SSH reconnect stop retrying after a password prompt is canceled or unavailable, or after an authentication failure is verified. A retry action remains available with the actual disconnect reason; transient failures continue retrying with backoff.
 - On macOS `--user-data-dir` also holds the logs, as documented, so a second instance no longer writes into the default instance's `Zed.log`.
+
+For new managed shells, shpool's `forward_env` setting controls which variables
+the shpool client passes to the shell. Terminal settings alone do not make all
+project variables available inside the session. To pass a specific variable
+already available to the client, add its name on the host running shpool (the
+SSH host for remote projects), for example `forward_env = ["MY_PROJECT_MODE"]`
+in `~/.config/shpool/config.toml` (or under `$XDG_CONFIG_HOME` when set). Shpool
+may write forwarded values to a session file; only list variables you intend
+to share this way.
+
+Zed does not auto-activate the selected Python environment in a new managed
+shpool shell or reapply it on reconnect. In a POSIX-compatible shell, activate
+an existing project `.venv` once from the project root with
+`. .venv/bin/activate`. Reconnecting to the same running shell keeps its
+activation.
 
 ### Optional density settings
 
@@ -149,6 +166,8 @@ cargo fetch --locked &&
 The Dev channel runs alongside the installed editor and does not check for updates. Use a scratch project and put any test settings in `$dev_data/config/settings.json`; the database, extensions and logs also use the custom directory. The cache and test data stay in place when you remove the source checkout. The Dev instance still uses the same macOS account and Keychain.
 
 For SSH checks, use a disposable remote account or host. A debug client normally builds and uploads a separate Dev server, which can require a cross compiler. Set `ZED_BUILD_REMOTE_SERVER=never` at launch only to reuse an already provisioned matching Dev server; the Dev channel cannot download one from a release. Use the CI workflow for release validation and packaging.
+
+For an archive check in Dev, archive a scratch thread with a linked worktree, then reopen it from history and confirm that it uses the original path with the same files and Git changes. To check old checkpoint recovery, use a scratch thread archived by an older build and keep that scratch data and Git repository available to Dev.
 
 ### Debug symbols
 

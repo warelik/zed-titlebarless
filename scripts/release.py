@@ -5680,9 +5680,15 @@ def run_regressions(app, manifest, upstream, candidate):
         if set(identities.values()) != set(packages):
             raise ValueError("A preserved regression package is missing")
         selected = set()
-        command = ["cargo", "test", "--locked", "--no-run", "--lib",
+        command = ["cargo", "test", "--locked", "--no-run",
                    "--message-format=json-render-diagnostics"]
-        for package in sorted({package for package, _ in required}):
+        # The preserved zed selector lives in the package's default binary target.
+        binary_targets = {"zed": "zed"}
+        if any(package not in binary_targets for package in packages):
+            command.append("--lib")
+        for package in packages:
+            if package in binary_targets:
+                command.extend(("--bin", binary_targets[package]))
             command.extend(("-p", package))
         artifacts = capture(command, cwd=app, env=env)
         binaries = {}
@@ -5702,7 +5708,7 @@ def run_regressions(app, manifest, upstream, candidate):
                 binaries.setdefault(package, set()).add(binary)
         group_selected = set()
         failures = []
-        for package in sorted({package for package, _ in required}):
+        for package in packages:
             available = set()
             for binary in sorted(binaries.get(package, [])):
                 try:

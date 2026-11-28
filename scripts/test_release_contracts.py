@@ -1758,6 +1758,7 @@ class RustRegressionRunnerTests(unittest.TestCase):
         selector_case=False,
         instrumentation=True,
         real_shpool_case=False,
+        zed_case=False,
         result_output="test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
         result_code=0,
         runtime_timeout=False,
@@ -1772,6 +1773,8 @@ class RustRegressionRunnerTests(unittest.TestCase):
             )
             binary.parent.mkdir(parents=True, exist_ok=True)
             binary.write_text("fake test executable")
+            zed_binary = binary.with_name("zed-test-binary")
+            zed_selector = "test_parse_ssh_url_uses_first_matching_profile"
             candidate = "c" * 40
             upstream = "b" * 40
             manifest = {
@@ -1780,6 +1783,9 @@ class RustRegressionRunnerTests(unittest.TestCase):
             }
             if real_shpool_case:
                 manifest["regression_cases"].append(["project", "test_isolated_shpool_daemon_probe_and_kill"])
+            if zed_case:
+                zed_binary.write_text("fake Zed test executable")
+                manifest["regression_cases"].append(["zed", zed_selector])
             if selector_case:
                 selector = "test_tab_width_bounds" if selector_case is True else selector_case
                 manifest["test_cases"].append(["workspace", selector])
@@ -1833,20 +1839,21 @@ class RustRegressionRunnerTests(unittest.TestCase):
                         {"id": "auto-update-id", "name": "auto_update"},
                         {"id": "workspace-id", "name": "workspace"},
                         {"id": "project-id", "name": "project"},
+                        {"id": "zed-id", "name": "zed"},
                     ]
                     return json.dumps({"packages": packages})
                 if args[:2] == ["cargo", "test"] and "--no-run" in args:
+                    packages = [("workspace", "workspace-id", binary),
+                                ("auto_update", "auto-update-id", binary),
+                                ("project", "project-id", binary)] if "--lib" in args else []
+                    if "--bin" in args and args[args.index("--bin") + 1] == "zed":
+                        packages.append(("zed", "zed-id", zed_binary))
                     return "".join(json.dumps({
                         "reason": "compiler-artifact",
                         "package_id": package_id,
                         "profile": {"test": True, "debug_assertions": instrumentation},
-                        "executable": str(binary),
-                    }) + "\n" for package, package_id in (
-                        ("workspace", "workspace-id"), ("auto_update", "auto-update-id"),
-                        ("project", "project-id"))
-                        if package in args)
-                if args[0] == str(binary) and args[1:3] == ["--list", "--format"]:
-                    return listing
+                        "executable": str(executable),
+                    }) + "\n" for package, package_id, executable in packages if package in args)
                 raise AssertionError(f"unexpected captured command: {args}")
 
             def run(args, *, cwd, env, check=False, text=False, stdout=None, stderr=None):
@@ -1858,7 +1865,9 @@ class RustRegressionRunnerTests(unittest.TestCase):
                     listing_calls.append(args)
                     if listing_timeout and len(listing_calls) == 1:
                         raise subprocess.TimeoutExpired(args, 60, output="hung listing output\n")
-                    return SimpleNamespace(returncode=0, stdout=listing)
+                    cases = (f"zed::open_listener::tests::{zed_selector}: test\n"
+                             if Path(args[0]).name == zed_binary.name else listing)
+                    return SimpleNamespace(returncode=0, stdout=cases)
                 test_runs.append((args, env.copy()))
                 if runtime_timeout:
                     raise subprocess.TimeoutExpired(args, 60, output=result_output)
@@ -1898,6 +1907,8 @@ class RustRegressionRunnerTests(unittest.TestCase):
         cargo_command = next(command for command in command_args if command[:2] == ["cargo", "test"])
         self.assertIn("-p", cargo_command)
         self.assertIn("auto_update", cargo_command)
+        self.assertIn("--lib", cargo_command)
+        self.assertNotIn("--bin", cargo_command)
         self.assertIn("--message-format=json-render-diagnostics", cargo_command)
         self.assertNotIn("--message-format=json", cargo_command)
         self.assertEqual(
@@ -1909,6 +1920,22 @@ class RustRegressionRunnerTests(unittest.TestCase):
                            if command[2] == "tests::added_without_prefix")
         self.assertEqual(nonprefixed[1:], ["--exact", "tests::added_without_prefix", "--nocapture"])
         self.assertTrue(all("--exact" in command for command in test_args))
+
+    def test_selects_zed_binary_and_library_regressions_in_one_cargo_call(self):
+        commands, test_runs = self.exercise(zed_case=True)
+        cargo = [command for command, _ in commands if command[:2] == ["cargo", "test"]]
+        self.assertEqual(cargo, [[
+            "cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
+            "--lib", "-p", "auto_update", "--bin", "zed", "-p", "zed",
+        ]])
+        self.assertIn(["--exact", "tests::test_preserved", "--nocapture"],
+                      [command[1:] for command, _ in test_runs])
+        self.assertIn(
+            ["zed-test-binary", "--exact",
+             "zed::open_listener::tests::test_parse_ssh_url_uses_first_matching_profile",
+             "--nocapture"],
+            [[Path(command[0]).name, *command[1:]] for command, _ in test_runs],
+        )
 
     def test_failed_binary_output_is_visible_and_failure_propagates(self):
         for output in (
