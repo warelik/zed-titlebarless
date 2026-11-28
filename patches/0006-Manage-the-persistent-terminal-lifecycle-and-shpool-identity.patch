@@ -1,4 +1,4 @@
-From 968b04a37339996bbdcaf3a33fdd389e19edfd1d Mon Sep 17 00:00:00 2001
+From 26a94983a1483bbcaf5eec09eb03f78f7ba30ba9 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 13:09:08 +0300
 Subject: [PATCH 06/10] Manage the persistent terminal lifecycle and shpool
@@ -70,7 +70,7 @@ index f59e6ff2c93e0651b5548e150001da1d0c4b13a3..c9cabad8d4239344baa9313978655171
  
          panel.update_in(&mut cx, |panel, window, cx| {
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a61501fb88 100644
+index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..cad8e4e6f39eb67fc12674dd67566e374166ff56 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
 @@ -10,11 +10,12 @@ use db::{
@@ -128,7 +128,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
  }
  
  impl TerminalThreadMetadata {
-@@ -160,24 +188,49 @@ pub struct TerminalThreadMetadataStore {
+@@ -160,24 +188,68 @@ pub struct TerminalThreadMetadataStore {
      terminals_by_paths: HashMap<PathList, HashSet<TerminalId>>,
      terminals_by_main_paths: HashMap<PathList, HashSet<TerminalId>>,
      reload_task: Option<Shared<Task<()>>>,
@@ -139,8 +139,9 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +    closing_terminal_ids: HashSet<TerminalId>,
 +    intentionally_closed_terminal_ids: HashSet<TerminalId>,
 +    shpool_reservations: HashMap<TerminalId, Vec<ShpoolSessionReservation>>,
-+    shpool_operations: HashMap<TerminalId, (oneshot::Sender<()>, Shared<Task<()>>)>,
-+    shpool_ledger_load_failed: bool,
++    shpool_operations: HashMap<TerminalId, ShpoolOperation>,
++    metadata_load_failed: bool,
++    damaged_terminal_ids: HashSet<TerminalId>,
 +}
 +
 +#[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +151,19 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +    pub remote_connection: Option<RemoteConnectionOptions>,
 +    pub ready: bool,
 +    pub active: bool,
++}
++
++struct ShpoolOperation {
++    done: oneshot::Sender<()>,
++    waiter: Shared<Task<()>>,
++    provisional: Option<ProvisionalShpoolReservation>,
++}
++
++#[derive(Clone, Copy)]
++struct ProvisionalShpoolReservation {
++    physical_id: TerminalId,
++    previous: Option<TerminalId>,
++    inserted_metadata: bool,
  }
  
 -#[derive(Debug, PartialEq)]
@@ -160,7 +174,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        metadata: TerminalThreadMetadata,
 +        reservation: ShpoolSessionReservation,
 +        replace: Option<TerminalId>,
-+        result: oneshot::Sender<anyhow::Result<()>>,
++        result: oneshot::Sender<anyhow::Result<bool>>,
 +    },
 +    Acknowledge {
 +        logical_id: TerminalId,
@@ -171,6 +185,11 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        logical_id: TerminalId,
 +        physical_id: TerminalId,
 +        active: bool,
++        result: oneshot::Sender<anyhow::Result<()>>,
++    },
++    Cancel {
++        logical_id: TerminalId,
++        provisional: ProvisionalShpoolReservation,
 +        result: oneshot::Sender<anyhow::Result<()>>,
 +    },
  }
@@ -187,7 +206,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
  
  impl TerminalThreadMetadataStore {
      #[cfg(not(any(test, feature = "test-support")))]
-@@ -212,16 +265,35 @@ impl TerminalThreadMetadataStore {
+@@ -212,16 +284,54 @@ impl TerminalThreadMetadataStore {
          self.terminals.get(&terminal_id)
      }
  
@@ -209,6 +228,25 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        self.load_error.as_ref()
 +    }
 +
++    pub(crate) fn ensure_terminal_metadata_available(
++        &self,
++        terminal_id: TerminalId,
++    ) -> anyhow::Result<()> {
++        anyhow::ensure!(
++            self.reload_task.is_none() && !self.metadata_load_failed,
++            "saved terminal metadata is unavailable",
++        );
++        anyhow::ensure!(
++            !self.damaged_terminal_ids.contains(&terminal_id),
++            "saved metadata for this terminal is damaged; its original record was kept",
++        );
++        Ok(())
++    }
++
++    fn terminal_metadata_is_damaged(&self, terminal_id: TerminalId) -> bool {
++        self.metadata_load_failed || self.damaged_terminal_ids.contains(&terminal_id)
++    }
++
      pub fn reload_task(&self) -> Shared<Task<()>> {
          self.reload_task
              .clone()
@@ -223,7 +261,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
      pub fn entries_for_path<'a>(
          &'a self,
          path_list: &PathList,
-@@ -233,8 +305,10 @@ impl TerminalThreadMetadataStore {
+@@ -233,8 +343,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -236,7 +274,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
              })
      }
  
-@@ -249,11 +323,14 @@ impl TerminalThreadMetadataStore {
+@@ -249,11 +361,14 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -253,7 +291,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
      pub fn path_is_referenced_by_terminal(
          &self,
          terminal_id: Option<TerminalId>,
-@@ -262,8 +339,10 @@ impl TerminalThreadMetadataStore {
+@@ -262,8 +377,10 @@ impl TerminalThreadMetadataStore {
      ) -> bool {
          self.entries().any(|terminal| {
              Some(terminal.terminal_id) != terminal_id
@@ -266,13 +304,11 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
                  && terminal
                      .folder_paths()
                      .paths()
-@@ -273,16 +352,314 @@ impl TerminalThreadMetadataStore {
+@@ -273,16 +390,396 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn save(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
-+        if self.closing_terminal_ids.contains(&metadata.terminal_id)
-+            || self.intentionally_closed_terminal_ids.contains(&metadata.terminal_id)
-+        {
++        if self.is_restore_blocked(metadata.terminal_id) {
 +            return;
 +        }
 +        self.deleted_terminal_ids.remove(&metadata.terminal_id);
@@ -281,7 +317,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
      }
  
 +    pub fn begin_intentional_close(&mut self, terminal_id: TerminalId) -> bool {
-+        !self.shpool_ledger_load_failed
++        !self.terminal_metadata_is_damaged(terminal_id)
 +            && !self
 +                .intentionally_closed_terminal_ids
 +                .contains(&terminal_id)
@@ -293,7 +329,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +    }
 +
 +    pub fn is_restore_blocked(&self, terminal_id: TerminalId) -> bool {
-+        self.shpool_ledger_load_failed
++        self.terminal_metadata_is_damaged(terminal_id)
 +            || self.closing_terminal_ids.contains(&terminal_id)
 +            || self
 +                .intentionally_closed_terminal_ids
@@ -337,13 +373,20 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +                let _ = rx.await;
 +            })
 +            .shared();
-+        self.shpool_operations.insert(terminal_id, (done, waiter));
++        self.shpool_operations.insert(
++            terminal_id,
++            ShpoolOperation {
++                done,
++                waiter,
++                provisional: None,
++            },
++        );
 +        true
 +    }
 +
 +    pub(crate) fn end_shpool_operation(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
-+        if let Some((done, _)) = self.shpool_operations.remove(&terminal_id) {
-+            let _ = done.send(());
++        if let Some(operation) = self.shpool_operations.remove(&terminal_id) {
++            let _ = operation.done.send(());
 +            cx.notify();
 +        }
 +    }
@@ -354,7 +397,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +    ) -> Option<Shared<Task<()>>> {
 +        self.shpool_operations
 +            .get(&terminal_id)
-+            .map(|(_, waiter)| waiter.clone())
++            .map(|operation| operation.waiter.clone())
 +    }
 +
 +    /// Persist a locator before dispatching the corresponding physical
@@ -395,10 +438,11 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        cx: &mut Context<Self>,
 +    ) -> Task<anyhow::Result<()>> {
 +        let logical_id = metadata.terminal_id;
-+        if self.is_restore_blocked(logical_id) || self.reload_task.is_some() {
-+            return Task::ready(Err(anyhow::anyhow!(
-+                "cannot reserve shpool while the terminal is closing or metadata is unavailable"
-+            )));
++        if let Err(error) = self.ensure_terminal_metadata_available(logical_id) {
++            return Task::ready(Err(error));
++        }
++        if self.is_restore_blocked(logical_id) {
++            return Task::ready(Err(anyhow::anyhow!("terminal is closing")));
 +        }
 +        if ready {
 +            metadata
@@ -428,13 +472,20 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +            return Task::ready(Err(anyhow::anyhow!("terminal metadata writer stopped")));
 +        }
 +        cx.spawn(async move |store, cx| {
-+            rx.await.context("terminal metadata writer stopped")??;
++            let inserted_metadata = rx.await.context("terminal metadata writer stopped")??;
 +            store.update(cx, |store, cx| {
 +                let rows = store.shpool_reservations.entry(logical_id).or_default();
 +                for row in rows.iter_mut() {
 +                    row.active = false;
 +                }
 +                rows.push(reservation);
++                if !ready && let Some(operation) = store.shpool_operations.get_mut(&logical_id) {
++                    operation.provisional = Some(ProvisionalShpoolReservation {
++                        physical_id,
++                        previous: replace,
++                        inserted_metadata,
++                    });
++                }
 +                store.deleted_terminal_ids.remove(&logical_id);
 +                if !store.terminals.contains_key(&logical_id) {
 +                    store.cache_terminal_metadata(metadata);
@@ -451,6 +502,9 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        physical_id: TerminalId,
 +        cx: &mut Context<Self>,
 +    ) -> Task<anyhow::Result<()>> {
++        if let Err(error) = self.ensure_terminal_metadata_available(logical_id) {
++            return Task::ready(Err(error));
++        }
 +        let (result, rx) = oneshot::channel();
 +        if self
 +            .pending_terminal_ops_tx
@@ -487,6 +541,9 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        physical_id: TerminalId,
 +        cx: &mut Context<Self>,
 +    ) -> Task<anyhow::Result<()>> {
++        if let Err(error) = self.ensure_terminal_metadata_available(logical_id) {
++            return Task::ready(Err(error));
++        }
 +        let rows = self.shpool_reservations(logical_id);
 +        let Some(row) = rows.iter().find(|row| row.physical_id == physical_id) else {
 +            return Task::ready(Err(anyhow::anyhow!("unknown shpool reservation")));
@@ -523,6 +580,69 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +                    store.remove_cached_metadata(logical_id);
 +                } else if let Some(rows) = store.shpool_reservations.get_mut(&logical_id) {
 +                    rows.retain(|row| row.physical_id != physical_id);
++                }
++                cx.notify();
++            })?;
++            Ok(())
++        })
++    }
++
++    /// The owner of the same operation may roll its reservation back only
++    /// when Project proved that creation never reached the terminal builder.
++    pub(crate) fn cancel_undispatched_shpool_session(
++        &mut self,
++        logical_id: TerminalId,
++        physical_id: TerminalId,
++        previous: Option<TerminalId>,
++        cx: &mut Context<Self>,
++    ) -> Task<anyhow::Result<()>> {
++        if let Err(error) = self.ensure_terminal_metadata_available(logical_id) {
++            return Task::ready(Err(error));
++        }
++        let Some(provisional) = self
++            .shpool_operations
++            .get(&logical_id)
++            .and_then(|operation| operation.provisional)
++            .filter(|provisional| {
++                provisional.physical_id == physical_id && provisional.previous == previous
++            })
++        else {
++            return Task::ready(Err(anyhow::anyhow!(
++                "no matching reservation from this shpool operation"
++            )));
++        };
++        let (result, rx) = oneshot::channel();
++        if self
++            .pending_terminal_ops_tx
++            .try_send(DbOperation::Cancel {
++                logical_id,
++                provisional,
++                result,
++            })
++            .is_err()
++        {
++            return Task::ready(Err(anyhow::anyhow!("terminal metadata writer stopped")));
++        }
++        cx.spawn(async move |store, cx| {
++            rx.await.context("terminal metadata writer stopped")??;
++            store.update(cx, |store, cx| {
++                if let Some(operation) = store.shpool_operations.get_mut(&logical_id) {
++                    operation.provisional = None;
++                }
++                if let Some(rows) = store.shpool_reservations.get_mut(&logical_id) {
++                    rows.retain(|row| row.physical_id != physical_id);
++                    if let Some(row) = rows
++                        .iter_mut()
++                        .find(|row| Some(row.physical_id) == previous)
++                    {
++                        row.active = true;
++                    }
++                    if rows.is_empty() {
++                        store.shpool_reservations.remove(&logical_id);
++                    }
++                }
++                if provisional.inserted_metadata {
++                    store.remove_cached_metadata(logical_id);
 +                }
 +                cx.notify();
 +            })?;
@@ -581,7 +701,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
          let Some(mut metadata) = self.entry(terminal_id).cloned() else {
              return;
          };
-@@ -310,8 +687,10 @@ impl TerminalThreadMetadataStore {
+@@ -310,8 +807,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter(|id| {
                  self.terminals.get(id).is_some_and(|terminal| {
@@ -594,7 +714,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
                  })
              })
              .copied()
-@@ -322,7 +701,9 @@ impl TerminalThreadMetadataStore {
+@@ -322,7 +821,9 @@ impl TerminalThreadMetadataStore {
          }
  
          for terminal_id in terminal_ids {
@@ -605,7 +725,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
                  mutate(&mut terminal.worktree_paths);
                  self.save_internal(terminal);
              }
-@@ -331,8 +712,118 @@ impl TerminalThreadMetadataStore {
+@@ -331,8 +832,120 @@ impl TerminalThreadMetadataStore {
          cx.notify();
      }
  
@@ -664,6 +784,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        remote_connection: Option<RemoteConnectionOptions>,
 +        cx: &mut Context<Self>,
 +    ) -> anyhow::Result<()> {
++        self.ensure_terminal_metadata_available(terminal_id)?;
 +        context.validate()?;
 +        anyhow::ensure!(!self.intentionally_closed_terminal_ids.contains(&terminal_id),
 +            "terminal was already closed before its daemon reservation");
@@ -685,9 +806,10 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        remote_connection: Option<RemoteConnectionOptions>,
 +        cx: &mut Context<Self>,
 +    ) {
-+        if self
-+            .intentionally_closed_terminal_ids
-+            .contains(&terminal_id)
++        if self.terminal_metadata_is_damaged(terminal_id)
++            || self
++                .intentionally_closed_terminal_ids
++                .contains(&terminal_id)
 +            || self.reservation_for(terminal_id).is_some()
 +        {
 +            return;
@@ -725,11 +847,13 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
              if existing.folder_paths() != metadata.folder_paths()
                  && let Some(ids) = self.terminals_by_paths.get_mut(existing.folder_paths())
              {
-@@ -372,6 +863,20 @@ impl TerminalThreadMetadataStore {
+@@ -372,6 +985,22 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
-+        if !self.shpool_reservations(terminal_id).is_empty() {
++        if self.terminal_metadata_is_damaged(terminal_id)
++            || !self.shpool_reservations(terminal_id).is_empty()
++        {
 +            return;
 +        }
 +        self.remove_cached_metadata(terminal_id);
@@ -746,7 +870,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
          if let Some(terminal) = self.terminals.remove(&terminal_id) {
              if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                  ids.remove(&terminal_id);
-@@ -384,10 +889,6 @@ impl TerminalThreadMetadataStore {
+@@ -384,10 +1013,6 @@ impl TerminalThreadMetadataStore {
                  ids.remove(&terminal_id);
              }
          }
@@ -757,7 +881,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
      }
  
      fn new(db: TerminalThreadMetadataDb, cx: &mut Context<Self>) -> Self {
-@@ -400,17 +901,59 @@ impl TerminalThreadMetadataStore {
+@@ -400,17 +1025,69 @@ impl TerminalThreadMetadataStore {
                      while let Ok(update) = rx.try_recv() {
                          updates.push(update);
                      }
@@ -814,6 +938,16 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +                                        .await,
 +                                );
 +                            }
++                            DbOperation::Cancel {
++                                logical_id,
++                                provisional,
++                                result,
++                            } => {
++                                let _ = result.send(
++                                    db.cancel_undispatched_shpool_session(logical_id, provisional)
++                                        .await,
++                                );
++                            }
 +                            DbOperation::Upsert(_) | DbOperation::Delete(_) => unreachable!(),
                          }
                      }
@@ -821,7 +955,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
                  }
              }
          });
-@@ -420,7 +963,14 @@ impl TerminalThreadMetadataStore {
+@@ -420,7 +1097,15 @@ impl TerminalThreadMetadataStore {
              terminals: HashMap::default(),
              terminals_by_paths: HashMap::default(),
              terminals_by_main_paths: HashMap::default(),
@@ -830,13 +964,14 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +            intentionally_closed_terminal_ids: HashSet::default(),
 +            shpool_reservations: HashMap::default(),
 +            shpool_operations: HashMap::default(),
-+            shpool_ledger_load_failed: false,
++            metadata_load_failed: false,
++            damaged_terminal_ids: HashSet::default(),
              reload_task: None,
 +            load_error: None,
              pending_terminal_ops_tx: tx,
              _db_operations_task,
          };
-@@ -428,15 +978,17 @@ impl TerminalThreadMetadataStore {
+@@ -428,15 +1113,17 @@ impl TerminalThreadMetadataStore {
          this
      }
  
@@ -861,7 +996,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
      }
  
      fn reload(&mut self, cx: &mut Context<Self>) {
-@@ -445,22 +997,50 @@ impl TerminalThreadMetadataStore {
+@@ -445,22 +1132,63 @@ impl TerminalThreadMetadataStore {
              cx.spawn(async move |this, cx| {
                  let rows = cx
                      .background_spawn(async move {
@@ -886,16 +1021,29 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 -                    this.terminals_by_main_paths.clear();
 -
 +                    let (rows, reservations) = match rows {
-+                        Ok((loaded, reservations)) => {
-+                            this.shpool_ledger_load_failed = false;
-+                            this.load_error = (loaded.failed_rows > 0).then(|| {
-+                                log::warn!("Unable to decode {} saved terminal metadata rows; originals retained", loaded.failed_rows);
-+                                format!("Some saved terminals could not be restored ({}). Their saved data was kept.", loaded.failed_rows).into()
++                        Ok((metadata, mut reservations)) => {
++                            this.metadata_load_failed = false;
++                            let metadata_ids: HashSet<_> = metadata.rows.iter().map(|row| row.terminal_id).collect();
++                            let active_ids: HashSet<_> = reservations.rows.iter().filter_map(|(id, row)| row.active.then_some(*id)).collect();
++                            for (id, _) in &reservations.rows {
++                                if (!metadata_ids.contains(id) || !active_ids.contains(id))
++                                    && !metadata.damaged_ids.contains(id)
++                                    && reservations.damaged_ids.insert(*id)
++                                {
++                                    reservations.failed_rows += 1;
++                                }
++                            }
++                            this.damaged_terminal_ids = metadata.damaged_ids;
++                            this.damaged_terminal_ids.extend(reservations.damaged_ids);
++                            let failed_rows = metadata.failed_rows + reservations.failed_rows;
++                            this.load_error = (failed_rows > 0).then(|| {
++                                log::warn!("Unable to decode {failed_rows} saved terminal rows; originals retained");
++                                format!("Some saved terminals could not be restored ({failed_rows}). Their saved data was kept.").into()
 +                            });
-+                            (loaded.rows, reservations)
++                            (metadata.rows, reservations.rows)
 +                        }
 +                        Err(error) => {
-+                            this.shpool_ledger_load_failed = true;
++                            this.metadata_load_failed = true;
 +                            log::error!("Failed to fetch terminal thread metadata: {error:#}");
 +                            this.load_error = Some("Saved terminals could not be loaded. Their saved data was kept.".into());
 +                            (Vec::new(), Vec::new())
@@ -922,19 +1070,40 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
                      cx.notify();
                  })
                  .ok();
-@@ -472,6 +1052,11 @@ impl TerminalThreadMetadataStore {
+@@ -472,6 +1200,32 @@ impl TerminalThreadMetadataStore {
  
  struct TerminalThreadMetadataDb(ThreadSafeConnection);
  
-+struct LoadedTerminalMetadata {
-+    rows: Vec<TerminalThreadMetadata>,
++struct LoadedTerminalRows<T> {
++    rows: Vec<T>,
 +    failed_rows: usize,
++    damaged_ids: HashSet<TerminalId>,
++}
++
++impl<T> LoadedTerminalRows<T> {
++    fn from_decoded(rows: Vec<(Option<TerminalId>, anyhow::Result<T>)>) -> Self {
++        let mut loaded = Self {
++            rows: Vec::new(),
++            failed_rows: 0,
++            damaged_ids: HashSet::default(),
++        };
++        for (id, row) in rows {
++            match row {
++                Ok(row) => loaded.rows.push(row),
++                Err(_) => {
++                    loaded.failed_rows += 1;
++                    loaded.damaged_ids.extend(id);
++                }
++            }
++        }
++        loaded
++    }
 +}
 +
  impl Domain for TerminalThreadMetadataDb {
      const NAME: &str = stringify!(TerminalThreadMetadataDb);
  
-@@ -488,23 +1073,78 @@ impl Domain for TerminalThreadMetadataDb {
+@@ -488,23 +1242,77 @@ impl Domain for TerminalThreadMetadataDb {
              main_worktree_paths_order TEXT,
              remote_connection TEXT
          ) STRICT;
@@ -982,7 +1151,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
  impl TerminalThreadMetadataDb {
 -    pub fn list(&self) -> anyhow::Result<Vec<TerminalThreadMetadata>> {
 -        self.select::<TerminalThreadMetadata>(
-+    fn list(&self) -> anyhow::Result<LoadedTerminalMetadata> {
++    fn list(&self) -> anyhow::Result<LoadedTerminalRows<TerminalThreadMetadata>> {
 +        let mut statement = Statement::prepare(
 +            &self.0,
              "SELECT terminal_id, title, custom_title, created_at, \
@@ -995,30 +1164,29 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +        )?;
 +        // Decode each row independently. Never treat an invalid remote host as
 +        // local, rewrite its payload, or let it hide unrelated valid terminals.
-+        let decoded = statement.map(|row| Ok(row.column::<TerminalThreadMetadata>()))?;
-+        let mut loaded = LoadedTerminalMetadata { rows: Vec::new(), failed_rows: 0 };
-+        for row in decoded {
-+            match row {
-+                Ok(row) => loaded.rows.push(row),
-+                Err(_) => loaded.failed_rows += 1,
-+            }
-+        }
-+        Ok(loaded)
++        let decoded = statement.map(|row| {
++            let id = row
++                .column::<String>()
++                .and_then(|id| TerminalId::from_key_string(&id))
++                .ok();
++            Ok((id, row.column::<TerminalThreadMetadata>()))
++        })?;
++        Ok(LoadedTerminalRows::from_decoded(decoded))
      }
  
      pub async fn save(&self, row: TerminalThreadMetadata) -> anyhow::Result<()> {
-+        self.save_with_reservation(row, None).await
++        self.save_with_reservation(row, None).await.map(|_| ())
 +    }
 +
 +    async fn save_with_reservation(
 +        &self,
 +        row: TerminalThreadMetadata,
 +        reservation: Option<(ShpoolSessionReservation, Option<TerminalId>)>,
-+    ) -> anyhow::Result<()> {
++    ) -> anyhow::Result<bool> {
          let terminal_id = row.terminal_id.to_key_string();
          let title = row.title.to_string();
          let custom_title = row.custom_title.as_ref().map(ToString::to_string);
-@@ -526,27 +1166,36 @@ impl TerminalThreadMetadataDb {
+@@ -526,27 +1334,36 @@ impl TerminalThreadMetadataDb {
              } else {
                  (Some(main_serialized.paths), Some(main_serialized.order))
              };
@@ -1043,7 +1211,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +            let mut sql = String::from("INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, shpool_context) \
 +                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ");
 +            if reservation.is_some() {
-+                sql.push_str("ON CONFLICT(terminal_id) DO NOTHING");
++                sql.push_str("ON CONFLICT(terminal_id) DO NOTHING RETURNING terminal_id");
 +            } else {
 +                sql.push_str("ON CONFLICT(terminal_id) DO UPDATE SET \
                             title = excluded.title, \
@@ -1068,7 +1236,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
              let mut i = stmt.bind(&terminal_id, 1)?;
              i = stmt.bind(&title, i)?;
              i = stmt.bind(&custom_title, i)?;
-@@ -556,9 +1205,118 @@ impl TerminalThreadMetadataDb {
+@@ -556,8 +1373,172 @@ impl TerminalThreadMetadataDb {
              i = stmt.bind(&folder_paths_order, i)?;
              i = stmt.bind(&main_worktree_paths, i)?;
              i = stmt.bind(&main_worktree_paths_order, i)?;
@@ -1076,7 +1244,12 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 -            stmt.exec()
 +            i = stmt.bind(&remote_connection, i)?;
 +            stmt.bind(&shpool_context, i)?;
-+            stmt.exec()?;
++            let inserted_metadata = if reservation.is_some() {
++                stmt.maybe_row::<String>()?.is_some()
++            } else {
++                stmt.exec()?;
++                false
++            };
 +            if let Some((reservation, replace)) = reservation {
 +                reservation.context.validate()?;
 +                let context = serde_json::to_string(&reservation.context)?;
@@ -1095,8 +1268,13 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +                let mut count = conn.select_row_bound::<_, i64>(
 +                    "SELECT COUNT(*) FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?",
 +                )?;
++                let count = count(terminal_id.as_str())?.context("missing reservation count")?;
 +                anyhow::ensure!(
-+                    count(terminal_id.as_str())?.context("missing reservation count")? < MAX_SHPOOL_RESERVATIONS as i64,
++                    replace.is_some() || count == 0,
++                    "inactive shpool reservations have no active generation",
++                );
++                anyhow::ensure!(
++                    count < MAX_SHPOOL_RESERVATIONS as i64,
 +                    "too many unresolved shpool sessions; close the terminal to resolve them before replacing it",
 +                );
 +                conn.exec_bound(
@@ -1110,39 +1288,50 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +                )?((terminal_id.as_str(), reservation.physical_id.to_key_string(), context,
 +                     remote_connection, reservation.ready))?;
 +            }
-+            Ok(())
++            Ok(inserted_metadata)
 +        }))
 +        .await
 +    }
 +
 +    fn list_shpool_reservations(
 +        &self,
-+    ) -> anyhow::Result<Vec<(TerminalId, ShpoolSessionReservation)>> {
-+        Statement::prepare(
++    ) -> anyhow::Result<LoadedTerminalRows<(TerminalId, ShpoolSessionReservation)>> {
++        let decoded = Statement::prepare(
 +            &self.0,
 +            "SELECT terminal_id, physical_id, context, remote_connection, ready, active \
 +             FROM sidebar_terminal_shpool_reservations ORDER BY active",
 +        )?
 +        .map(|row| {
-+            let (logical_id, physical_id, context, remote_connection, ready, active) =
-+                row.column::<(String, String, String, Option<String>, bool, bool)>()?;
-+            let context: project::terminals::ShpoolSessionContext = serde_json::from_str(&context)?;
-+            context.validate()?;
-+            let remote_connection = remote_connection
-+                .as_deref()
-+                .map(serde_json::from_str)
-+                .transpose()?;
-+            Ok((
-+                TerminalId::from_key_string(&logical_id)?,
-+                ShpoolSessionReservation {
-+                    physical_id: TerminalId::from_key_string(&physical_id)?,
-+                    context,
-+                    remote_connection: remote_connection_for_persistence(remote_connection),
-+                    ready,
-+                    active,
-+                },
-+            ))
-         })
++            let id = row
++                .column::<String>()
++                .and_then(|id| TerminalId::from_key_string(&id))
++                .ok();
++            Ok((id, Self::decode_shpool_reservation(row)))
++        })?;
++        Ok(LoadedTerminalRows::from_decoded(decoded))
++    }
++
++    fn decode_shpool_reservation(
++        row: &mut Statement,
++    ) -> anyhow::Result<(TerminalId, ShpoolSessionReservation)> {
++        let (logical_id, physical_id, context, remote_connection, ready, active) =
++            row.column::<(String, String, String, Option<String>, bool, bool)>()?;
++        let context: project::terminals::ShpoolSessionContext = serde_json::from_str(&context)?;
++        context.validate()?;
++        let remote_connection = remote_connection
++            .as_deref()
++            .map(serde_json::from_str)
++            .transpose()?;
++        Ok((
++            TerminalId::from_key_string(&logical_id)?,
++            ShpoolSessionReservation {
++                physical_id: TerminalId::from_key_string(&physical_id)?,
++                context,
++                remote_connection: remote_connection_for_persistence(remote_connection),
++                ready,
++                active,
++            },
++        ))
 +    }
 +
 +    async fn acknowledge_shpool_session(
@@ -1186,10 +1375,43 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +            }
 +            Ok(())
 +        }))
++        .await
++    }
++
++    async fn cancel_undispatched_shpool_session(
++        &self,
++        logical_id: TerminalId,
++        provisional: ProvisionalShpoolReservation,
++    ) -> anyhow::Result<()> {
++        self.write(move |conn| {
++            conn.with_savepoint("cancel_undispatched_shpool_session", || {
++                let logical_id = logical_id.to_key_string();
++                let physical_id = provisional.physical_id.to_key_string();
++                let previous = provisional.previous.map(|id| id.to_key_string());
++                conn.select_row_bound::<_, String>(
++                    "DELETE FROM sidebar_terminal_shpool_reservations
++                 WHERE terminal_id = ? AND physical_id = ? AND active = 1 AND ready = 0
++                 RETURNING physical_id",
++                )?((logical_id.as_str(), physical_id.as_str()))?
++                .context("reservation was already acknowledged or replaced")?;
++                if let Some(previous) = previous {
++                    conn.select_row_bound::<_, String>(
++                        "UPDATE sidebar_terminal_shpool_reservations SET active = 1
++                     WHERE terminal_id = ? AND physical_id = ? AND active = 0
++                     RETURNING physical_id",
++                    )?((logical_id.as_str(), previous.as_str()))?
++                    .context("previous reservation was not retained")?;
++                } else if provisional.inserted_metadata {
++                    conn.exec_bound("DELETE FROM sidebar_terminal_threads WHERE terminal_id = ?")?(
++                        logical_id.as_str(),
++                    )?;
++                }
++                Ok(())
++            })
+         })
          .await
      }
- 
-@@ -567,7 +1325,9 @@ impl TerminalThreadMetadataDb {
+@@ -567,7 +1548,9 @@ impl TerminalThreadMetadataDb {
          self.write(move |conn| {
              let mut stmt = Statement::prepare(
                  conn,
@@ -1200,7 +1422,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
              )?;
              stmt.bind(&terminal_id, 1)?;
              stmt.exec()
-@@ -592,6 +1352,12 @@ impl Column for TerminalThreadMetadata {
+@@ -592,6 +1575,12 @@ impl Column for TerminalThreadMetadata {
              Column::column(statement, next)?;
          let (remote_connection_json, next): (Option<String>, i32) =
              Column::column(statement, next)?;
@@ -1213,7 +1435,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
  
          let folder_paths = folder_paths_str
              .map(|paths| {
-@@ -616,12 +1382,15 @@ impl Column for TerminalThreadMetadata {
+@@ -616,12 +1605,15 @@ impl Column for TerminalThreadMetadata {
              .map(serde_json::from_str::<RemoteConnectionOptions>)
              .transpose()
              .context("deserialize terminal thread remote connection")?;
@@ -1230,7 +1452,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
                  terminal_id: TerminalId::from_key_string(&terminal_id)?,
                  title: SharedString::from(title),
                  custom_title: custom_title
-@@ -653,6 +1422,7 @@ mod tests {
+@@ -653,6 +1645,7 @@ mod tests {
      fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
          let now = Utc::now();
          TerminalThreadMetadata {
@@ -1238,7 +1460,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
              terminal_id: TerminalId::new(),
              title: SharedString::from(title.to_string()),
              custom_title: None,
-@@ -663,6 +1433,409 @@ mod tests {
+@@ -663,6 +1656,432 @@ mod tests {
          }
      }
  
@@ -1524,8 +1746,26 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +            assert_eq!(store.entries().count(), 1);
 +            assert!(store.entries_for_path(&paths, None).any(|row| row.terminal_id == valid.terminal_id));
 +            for row in [&malformed, &unknown, &bad_date] {
-+                assert!(store.entry(row.terminal_id).is_none(), "corrupt metadata must not become a local terminal");
++                assert!(
++                    store.entry(row.terminal_id).is_none(),
++                    "corrupt metadata must not become a local terminal"
++                );
++                assert!(
++                    store
++                        .ensure_terminal_metadata_available(row.terminal_id)
++                        .is_err()
++                );
 +            }
++            assert!(
++                store
++                    .ensure_terminal_metadata_available(valid.terminal_id)
++                    .is_ok()
++            );
++            assert!(
++                store
++                    .ensure_terminal_metadata_available(TerminalId::new())
++                    .is_ok()
++            );
 +            assert!(store.load_error().unwrap().contains("(3)"));
 +        });
 +        // Loading is read-only: preserve the exact original payloads for recovery.
@@ -1549,6 +1789,11 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +            assert_eq!(store.entries().count(), all.len());
 +            for row in &all {
 +                assert_eq!(store.entry(row.terminal_id), Some(row));
++                assert!(
++                    store
++                        .ensure_terminal_metadata_available(row.terminal_id)
++                        .is_ok()
++                );
 +            }
 +        });
 +    }
@@ -1648,7 +1893,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
      #[test]
      fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
          assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
-@@ -792,4 +1965,673 @@ mod tests {
+@@ -792,4 +2211,792 @@ mod tests {
              );
          });
      }
@@ -1778,7 +2023,8 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +                intentionally_closed_terminal_ids: HashSet::default(),
 +                shpool_reservations: HashMap::default(),
 +                shpool_operations: HashMap::default(),
-+                shpool_ledger_load_failed: false,
++                metadata_load_failed: false,
++                damaged_terminal_ids: HashSet::default(),
 +            })
 +        });
 +        let _held_operations_receiver = pending_terminal_ops_rx;
@@ -2295,7 +2541,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +            .await
 +            .unwrap();
 +        let db = reloaded.read_with(cx, |store, _| store.db.clone());
-+        let entries = db.list_shpool_reservations().unwrap();
++        let entries = db.list_shpool_reservations().unwrap().rows;
 +        assert_eq!(entries.len(), 2);
 +        let (id, retired) = &entries[0];
 +        assert_eq!(*id, logical_id);
@@ -2320,6 +2566,124 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..921d0ea751a88ebbb5cf23a4d226b9a6
 +                .await
 +                .is_err()
 +        );
++        reloaded.update(cx, |store, cx| {
++            store.complete_intentional_close(logical_id, false, cx)
++        });
++        let key = replacement_id.to_key_string();
++        db.write(move |conn| {
++            conn.exec_bound(
++                "UPDATE sidebar_terminal_shpool_reservations SET context = 'damaged'
++                 WHERE physical_id = ?",
++            )?(key)
++        })
++        .await
++        .unwrap();
++        reloaded.update(cx, |store, cx| store.reload(cx));
++        reloaded.read_with(cx, |store, _| store.reload_task()).await;
++        reloaded.update(cx, |store, _| {
++            assert_eq!(
++                store.entry(logical_id).map(|row| row.title.as_ref()),
++                Some("Renamed")
++            );
++            assert!(store.reservation_for(logical_id).is_none());
++            assert!(
++                store
++                    .ensure_terminal_metadata_available(logical_id)
++                    .is_err()
++            );
++            assert!(
++                store
++                    .ensure_terminal_metadata_available(TerminalId::new())
++                    .is_ok()
++            );
++            assert!(!store.begin_intentional_close(logical_id));
++        });
++    }
++
++    #[gpui::test]
++    async fn test_shpool_undispatched_creation_rolls_back_only_current_reservation(
++        cx: &mut TestAppContext,
++    ) {
++        init_test(cx);
++        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
++        store.read_with(cx, |store, _| store.reload_task()).await;
++        let context = project::terminals::ShpoolSessionContext::for_test();
++        let db = store.read_with(cx, |store, _| store.db.clone());
++        for existing in [false, true] {
++            let row = metadata("Undispatched", WorktreePaths::default());
++            let logical_id = row.terminal_id;
++            let physical_id = TerminalId::new();
++            if existing {
++                db.save(row.clone()).await.unwrap();
++            }
++            store
++                .update(cx, |store, cx| {
++                    assert!(store.begin_shpool_operation(logical_id, cx));
++                    store.reserve_shpool_session(
++                        row.clone(),
++                        physical_id,
++                        context.clone(),
++                        None,
++                        cx,
++                    )
++                })
++                .await
++                .unwrap();
++            store
++                .update(cx, |store, cx| {
++                    store.cancel_undispatched_shpool_session(logical_id, physical_id, None, cx)
++                })
++                .await
++                .unwrap();
++            assert_eq!(db.list().unwrap().rows.contains(&row), existing);
++            assert!(store.read_with(cx, |store, _| {
++                store.shpool_reservations(logical_id).is_empty()
++            }));
++            store.update(cx, |store, cx| store.end_shpool_operation(logical_id, cx));
++        }
++        let row = metadata("Replacement", WorktreePaths::default());
++        let logical_id = row.terminal_id;
++        let physical_id = TerminalId::new();
++        let replacement_id = TerminalId::new();
++        store
++            .update(cx, |store, cx| {
++                assert!(store.begin_shpool_operation(logical_id, cx));
++                store.reserve_shpool_session(row.clone(), physical_id, context.clone(), None, cx)
++            })
++            .await
++            .unwrap();
++        store
++            .update(cx, |store, cx| {
++                store.end_shpool_operation(logical_id, cx);
++                assert!(store.begin_shpool_operation(logical_id, cx));
++                store.reserve_shpool_session(row, replacement_id, context, Some(physical_id), cx)
++            })
++            .await
++            .unwrap();
++        assert!(
++            store
++                .update(cx, |store, cx| {
++                    store.cancel_undispatched_shpool_session(logical_id, replacement_id, None, cx)
++                })
++                .await
++                .is_err()
++        );
++        store
++            .update(cx, |store, cx| {
++                store.cancel_undispatched_shpool_session(
++                    logical_id,
++                    replacement_id,
++                    Some(physical_id),
++                    cx,
++                )
++            })
++            .await
++            .unwrap();
++        let reservations = db.list_shpool_reservations().unwrap().rows;
++        assert_eq!(reservations.len(), 1);
++        assert_eq!(reservations[0].1.physical_id, physical_id);
++        assert!(reservations[0].1.active);
++        assert!(!reservations[0].1.ready);
 +    }
  }
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
@@ -2443,16 +2807,20 @@ index 79bbfe0bd12f1a72556664fe72d55c0b1cdf9e5b..75892e93909e7347b7661158fa97c3eb
      async fn test_project(
          fs: Arc<dyn Fs>,
 diff --git a/crates/project/src/terminals.rs b/crates/project/src/terminals.rs
-index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230fcdbfb5c 100644
+index c7f59903a4965f88d402be71f710ea2ba5e1f766..a531592b14667c43f1752a2f5776c3151ce471d2 100644
 --- a/crates/project/src/terminals.rs
 +++ b/crates/project/src/terminals.rs
-@@ -10,13 +10,14 @@ use rpc::proto;
+@@ -10,13 +10,17 @@ use rpc::proto;
  use settings::{Settings, SettingsLocation};
  use std::{
      borrow::Cow,
 +    future::Future,
      path::{Path, PathBuf},
-     sync::Arc,
+-    sync::Arc,
++    sync::{
++        Arc,
++        atomic::{AtomicBool, Ordering},
++    },
      time::Duration,
  };
  use task::{Shell, ShellBuilder, ShellKind, SpawnInTerminal};
@@ -2462,7 +2830,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
      terminal_settings::TerminalSettings,
  };
  use util::{
-@@ -25,8 +26,513 @@ use util::{
+@@ -25,8 +29,545 @@ use util::{
  
  use crate::{Project, ProjectPath};
  
@@ -2610,6 +2978,36 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +    Reattached,
 +}
 +
++#[derive(Debug)]
++pub enum ShpoolCreationError {
++    /// This attempt cannot create a daemon session.
++    NotDispatched(anyhow::Error),
++    /// The daemon may still register the generation.
++    PossiblyDispatched(anyhow::Error),
++}
++
++#[derive(Default)]
++struct ShpoolCreationDispatch(AtomicBool);
++
++impl ShpoolCreationDispatch {
++    fn begin(&self) -> Result<()> {
++        anyhow::ensure!(
++            !self.0.swap(true, Ordering::Relaxed),
++            "shpool generation creation was cancelled before dispatch",
++        );
++        Ok(())
++    }
++
++    fn classify_failure(&self, error: anyhow::Error) -> ShpoolCreationError {
++        // If timeout wins, the same gate prevents a still-scheduled creator from launching.
++        if self.0.swap(true, Ordering::Relaxed) {
++            ShpoolCreationError::PossiblyDispatched(error)
++        } else {
++            ShpoolCreationError::NotDispatched(error)
++        }
++    }
++}
++
 +/// A shpool attach request, resolved after the terminal's shell settings.
 +struct ShellCommand {
 +    program: String,
@@ -2619,6 +3017,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +    reattaching: bool,
 +    stub_on_create: bool,
 +    background: bool,
++    creation_dispatch: Option<Arc<ShpoolCreationDispatch>>,
 +}
 +
 +#[cfg(any(test, feature = "test-support"))]
@@ -2642,6 +3041,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +    pub attach_history: Vec<String>,
 +    pub create_history: Vec<String>,
 +    pub create_delay: Option<Duration>,
++    pub create_preparation_error: Option<String>,
 +    pub create_ack_error: Option<String>,
 +    pub attach_args_history: Vec<(String, Vec<String>)>,
 +    pub kill_history: Vec<String>,
@@ -2976,7 +3376,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
  }
  
  impl Project {
-@@ -253,6 +759,7 @@ impl Project {
+@@ -253,6 +794,7 @@ impl Project {
                          cx,
                          activation_script,
                          path_style,
@@ -2984,7 +3384,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
                      ))
                  })??
                  .await?;
-@@ -287,7 +794,674 @@ impl Project {
+@@ -287,7 +829,693 @@ impl Project {
          cwd: Option<PathBuf>,
          cx: &mut Context<Self>,
      ) -> Task<Result<Entity<Terminal>>> {
@@ -3072,9 +3472,9 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +        bounds: Option<TerminalBounds>,
 +        context: ShpoolSessionContext,
 +        cx: &mut Context<Self>,
-+    ) -> Task<Result<()>> {
++    ) -> Task<std::result::Result<(), ShpoolCreationError>> {
 +        if let Err(error) = context.validate() {
-+            return Task::ready(Err(error));
++            return Task::ready(Err(ShpoolCreationError::NotDispatched(error)));
 +        }
 +        if session_name.is_empty()
 +            || session_name.starts_with('-')
@@ -3082,8 +3482,11 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +            || matches!(session_name.as_str(), "." | "..")
 +        {
 +            // Some invalid names make the CLI exit successfully without a request.
-+            return Task::ready(Err(anyhow::anyhow!("invalid shpool generation name")));
++            return Task::ready(Err(ShpoolCreationError::NotDispatched(anyhow::anyhow!(
++                "invalid shpool generation name"
++            ))));
 +        }
++        let dispatch = Arc::new(ShpoolCreationDispatch::default());
 +        let command = ShellCommand {
 +            program: context.program,
 +            socket: context.socket.into(),
@@ -3092,6 +3495,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +            reattaching: false,
 +            stub_on_create: false,
 +            background: true,
++            creation_dispatch: Some(dispatch.clone()),
 +        };
 +        let executor = cx.background_executor().clone();
 +        #[cfg(any(test, feature = "test-support"))]
@@ -3100,7 +3504,14 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +            let delay = {
 +                let mut state = fake.lock();
 +                if !state.available || state.socket != command.socket {
-+                    return Task::ready(Err(anyhow::anyhow!("original shpool daemon is unavailable")));
++                    return Task::ready(Err(ShpoolCreationError::NotDispatched(anyhow::anyhow!(
++                        "original shpool daemon is unavailable"
++                    ))));
++                }
++                if let Some(error) = &state.create_preparation_error {
++                    return Task::ready(Err(ShpoolCreationError::NotDispatched(anyhow::anyhow!(
++                        "{error}"
++                    ))));
 +                }
 +                state.create_history.push(session_name.clone());
 +                state.create_delay
@@ -3119,11 +3530,16 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +                    None => Ok(()),
 +                }).ok();
 +            }).detach();
-+            return cx.background_spawn(wait_for_shpool_creation(
-+                session_name,
-+                executor.timer(SHPOOL_CREATE_TIMEOUT),
-+                async move { rx.await.context("fake shpool creation disconnected")? },
-+            ));
++            let timeout = executor.timer(SHPOOL_CREATE_TIMEOUT);
++            return cx.background_spawn(async move {
++                wait_for_shpool_creation(
++                    session_name,
++                    timeout,
++                    async move { rx.await.context("fake shpool creation disconnected")? },
++                )
++                .await
++                .map_err(ShpoolCreationError::PossiblyDispatched)
++            });
 +        }
 +        let (tx, rx) = async_channel::unbounded();
 +        let startup = PtyStartup { bounds, session_owned_shell: true, ..Default::default() };
@@ -3146,7 +3562,9 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +                    anyhow::ensure!(status.success(), "shpool creation client exited with {status:?}");
 +                    Ok(())
 +                },
-+            ).await
++            )
++            .await
++            .map_err(|error| dispatch.classify_failure(error))
 +        })
 +    }
 +
@@ -3268,6 +3686,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +                            reattaching: session == PersistentSession::Reattached,
 +                            stub_on_create,
 +                            background: false,
++                            creation_dispatch: None,
 +                        }),
 +                        session,
 +                    )
@@ -3660,7 +4079,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
      }
  
      /// Creates a local terminal even if the project is remote.
-@@ -304,33 +1478,50 @@ impl Project {
+@@ -304,33 +1532,50 @@ impl Project {
              // Local project: use project directory like normal terminals
              self.active_project_directory(cx).map(|p| p.to_path_buf())
          };
@@ -3722,7 +4141,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
  
          // See create_terminal_task: scope the toolchain lookup to the
          // worktree the terminal is opened in, not the active editor's
-@@ -344,9 +1535,11 @@ impl Project {
+@@ -344,9 +1589,11 @@ impl Project {
              })
              .into_iter()
              .collect();
@@ -3735,11 +4154,14 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
              .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
              .collect::<Vec<_>>();
          let remote_client = if force_local {
-@@ -400,6 +1593,18 @@ impl Project {
+@@ -400,6 +1647,21 @@ impl Project {
              } else {
                  None
              };
 +            let background = command.as_ref().is_some_and(|command| command.background);
++            let creation_dispatch = command
++                .as_ref()
++                .and_then(|command| command.creation_dispatch.clone());
 +            let command = command
 +                .map(|command| -> Result<_> {
 +                    let configured_shell = remote_shell.as_ref().unwrap_or(&settings.shell);
@@ -3754,7 +4176,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
              let shell_program = remote_shell.as_ref().map(Shell::program).unwrap_or(shell);
              let shell_kind = ShellKind::new(&shell_program, path_style.is_windows());
              let mut env = env_task.await.unwrap_or_default();
-@@ -430,21 +1635,34 @@ impl Project {
+@@ -430,21 +1692,37 @@ impl Project {
                          match remote_client {
                              Some(remote_client) => {
                                  let empty_args = Vec::new();
@@ -3789,6 +4211,9 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +                            },
                          }
                      };
++                    if let Some(dispatch) = creation_dispatch {
++                        dispatch.begin()?;
++                    }
                      anyhow::Ok(TerminalBuilder::new(
                          local_path.map(|path| path.to_path_buf()),
 -                        TerminalMode::interactive(),
@@ -3796,7 +4221,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
                          shell,
                          env,
                          settings.cursor_shape,
-@@ -457,11 +1675,15 @@ impl Project {
+@@ -457,11 +1735,15 @@ impl Project {
                          cx,
                          activation_script,
                          path_style,
@@ -3812,7 +4237,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
  
                  this.terminals
                      .local_handles
-@@ -550,6 +1772,116 @@ impl Project {
+@@ -550,6 +1832,116 @@ impl Project {
          TerminalSettings::get(settings_location, cx)
      }
  
@@ -3929,7 +4354,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
      pub fn exec_in_shell(
          &self,
          command: String,
-@@ -747,9 +2079,78 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
+@@ -747,9 +2139,78 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -4009,7 +4434,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
      fn prepared_cmd_task(command_arg: &str) -> SpawnInTerminal {
          SpawnInTerminal {
              command: Some("cmd.exe".to_string()),
-@@ -926,4 +2327,1372 @@ mod tests {
+@@ -926,4 +2387,1391 @@ mod tests {
              },
          );
      }
@@ -4110,6 +4535,23 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +        assert!(fake.has_session("zed-new"));
 +    }
 +
++    #[test]
++    fn test_shpool_creation_failure_closes_dispatch_gate() {
++        let cancelled = ShpoolCreationDispatch::default();
++        assert!(matches!(
++            cancelled.classify_failure(anyhow::anyhow!("creation timed out")),
++            ShpoolCreationError::NotDispatched(_)
++        ));
++        assert!(cancelled.begin().is_err());
++
++        let dispatched = ShpoolCreationDispatch::default();
++        dispatched.begin().unwrap();
++        assert!(matches!(
++            dispatched.classify_failure(anyhow::anyhow!("creation timed out")),
++            ShpoolCreationError::PossiblyDispatched(_)
++        ));
++    }
++
 +    #[gpui::test]
 +    async fn test_shpool_generation_timeout_can_register_late_without_reattach_creating(
 +        cx: &mut gpui::TestAppContext,
@@ -4131,8 +4573,10 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..62777bf4b7fdb17facf859e5ce6e6230
 +        cx.run_until_parked();
 +        cx.executor().advance_clock(SHPOOL_CREATE_TIMEOUT + Duration::from_secs(1));
 +        cx.run_until_parked();
-+        let error = creation.await.unwrap_err().to_string();
-+        assert!(error.contains("creation timed out"));
++        let ShpoolCreationError::PossiblyDispatched(error) = creation.await.unwrap_err() else {
++            panic!("a dispatched shpool request remains uncertain after timeout");
++        };
++        assert!(error.to_string().contains("creation timed out"));
 +        assert!(!fake.has_session(name));
 +        let attach = project.update(cx, |project, cx| {
 +            project.attach_shpool_terminal_generation(None, name.into(), None, context.clone(), cx)

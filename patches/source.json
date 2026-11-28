@@ -433,6 +433,10 @@
     ],
     [
       "agent_ui",
+      "test_shpool_undispatched_creation_rolls_back_only_current_reservation"
+    ],
+    [
+      "agent_ui",
       "test_ssh_routing_arguments_scope_terminal_project_assignment"
     ],
     [
@@ -470,6 +474,10 @@
     [
       "agent_ui",
       "test_uncertain_shpool_generation_survives_close_until_late_create_is_accounted_for"
+    ],
+    [
+      "agent_ui",
+      "test_undispatched_shpool_creation_rolls_back_new_and_replacement_reservations"
     ],
     [
       "auto_update",
@@ -566,6 +574,10 @@
     [
       "project",
       "test_shpool_command_round_trips_literal_shell_arguments"
+    ],
+    [
+      "project",
+      "test_shpool_creation_failure_closes_dispatch_gate"
     ],
     [
       "project",

@@ -1,4 +1,4 @@
-From c8d285ec0cb4c70506c6e7e120d658eb4ac72e8f Mon Sep 17 00:00:00 2001
+From 79d40693ca82a0360b9c39491ba40f5ef3b145d6 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 10:36:47 +0300
 Subject: [PATCH 10/10] Isolate logs and crash diagnostics by data directory
