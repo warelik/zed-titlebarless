@@ -1879,7 +1879,16 @@ def final_attempt_history(candidate, baseline_proof):
                     complete = False
                     continue
                 skipped_placeholder = job.get("conclusion") == "skipped" and job.get("steps") == []
-                if (cutoff is None or when >= cutoff) and not skipped_placeholder:
+                cancelled_placeholder = (
+                    job.get("conclusion") == "cancelled"
+                    and job.get("steps") == []
+                    and job.get("runner_id") is None
+                    and job.get("runner_name") is None
+                    and job.get("started_at") == job.get("completed_at")
+                )
+                if (cutoff is None or when >= cutoff) and not (
+                    skipped_placeholder or cancelled_placeholder
+                ):
                     started = True
             receipt = reservations.get(key)
             if not started and receipt is None:
