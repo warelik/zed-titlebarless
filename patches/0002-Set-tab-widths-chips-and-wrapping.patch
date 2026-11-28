@@ -1,4 +1,4 @@
-From b341e1b1885d7e0b4edb09c5a3d55af1f41d4308 Mon Sep 17 00:00:00 2001
+From a9189d41fb343dc8656dfb099a7933b10f8b9699 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 16:05:02 +0300
 Subject: [PATCH 02/10] Set tab widths, chips and wrapping
@@ -264,7 +264,7 @@ index 6a25ad4345752c223f29c0111913303adfe550e9..8b197a91d145a07462bcf497581b5fcc
              .h(Tab::container_height(cx))
              .bg(tab_bg)
 diff --git a/crates/ui/src/components/tab_bar.rs b/crates/ui/src/components/tab_bar.rs
-index 524f880398b9af1e088ed06271b018902cdcdbf1..c9e6564d9d6d6ce2544968727ba702e9a3d2fbd0 100644
+index 524f880398b9af1e088ed06271b018902cdcdbf1..b659a441a1a22f284e28790443451780ae6aaa12 100644
 --- a/crates/ui/src/components/tab_bar.rs
 +++ b/crates/ui/src/components/tab_bar.rs
 @@ -1,9 +1,141 @@
@@ -276,8 +276,8 @@ index 524f880398b9af1e088ed06271b018902cdcdbf1..c9e6564d9d6d6ce2544968727ba702e9
  use crate::Tab;
  use crate::prelude::*;
  
-+/// Minimum width reserved at the end of each tab row for the empty tab bar filler (`.min_w_6()`).
-+pub const TAB_BAR_FILLER_MIN_WIDTH: Pixels = px(24.);
++/// Minimum width for the empty filler at the end of a tab row.
++pub const TAB_BAR_FILLER_MIN_WIDTH: Rems = Rems(1.5);
 +
 +/// Returns how many tabs of `min_width` fit into `row_width` alongside `filler_width`.
 +/// Always returns at least `1`.
@@ -340,21 +340,21 @@ index 524f880398b9af1e088ed06271b018902cdcdbf1..c9e6564d9d6d6ce2544968727ba702e9
 +        &mut self,
 +        first_row_width: Option<Pixels>,
 +        full_row_width: Option<Pixels>,
-+        min_tab_width: Option<Pixels>,
++        capacity_widths: Option<(Pixels, Pixels)>,
 +    ) -> bool {
 +        fn update(
 +            stored: &mut Option<Pixels>,
 +            measured: Option<Pixels>,
-+            min_tab_width: Option<Pixels>,
++            capacity_widths: Option<(Pixels, Pixels)>,
 +        ) -> bool {
 +            let Some(new) = measured.filter(|&width| width > px(0.)) else {
 +                return false;
 +            };
 +            let changed = stored.is_none_or(|old| {
 +                (old - new).abs() > TabRows::REMEASURE_EPSILON
-+                    || min_tab_width.is_some_and(|min_tab_width| {
-+                        tab_row_capacity(old, min_tab_width, TAB_BAR_FILLER_MIN_WIDTH)
-+                            != tab_row_capacity(new, min_tab_width, TAB_BAR_FILLER_MIN_WIDTH)
++                    || capacity_widths.is_some_and(|(min_tab_width, filler_width)| {
++                        tab_row_capacity(old, min_tab_width, filler_width)
++                            != tab_row_capacity(new, min_tab_width, filler_width)
 +                    })
 +            });
 +            if changed {
@@ -362,8 +362,8 @@ index 524f880398b9af1e088ed06271b018902cdcdbf1..c9e6564d9d6d6ce2544968727ba702e9
 +            }
 +            changed
 +        }
-+        let changed_first = update(&mut self.first_row_width, first_row_width, min_tab_width);
-+        let changed_full = update(&mut self.full_row_width, full_row_width, min_tab_width);
++        let changed_first = update(&mut self.first_row_width, first_row_width, capacity_widths);
++        let changed_full = update(&mut self.full_row_width, full_row_width, capacity_widths);
 +        changed_first || changed_full
 +    }
 +
@@ -409,7 +409,7 @@ index 524f880398b9af1e088ed06271b018902cdcdbf1..c9e6564d9d6d6ce2544968727ba702e9
  #[derive(IntoElement, RegisterComponent)]
  pub struct TabBar {
      id: ElementId,
-@@ -204,3 +336,107 @@ impl Component for TabBar {
+@@ -204,3 +336,96 @@ impl Component for TabBar {
              .into_any_element()
      }
  }
@@ -420,31 +420,16 @@ index 524f880398b9af1e088ed06271b018902cdcdbf1..c9e6564d9d6d6ce2544968727ba702e9
 +
 +    #[test]
 +    fn test_tab_row_capacity_and_ranges() {
-+        // 1. tab_row_capacity with TAB_BAR_FILLER_MIN_WIDTH (24px)
-+        assert_eq!(
-+            tab_row_capacity(px(324.), px(100.), TAB_BAR_FILLER_MIN_WIDTH),
-+            3
-+        );
-+        assert_eq!(
-+            tab_row_capacity(px(323.), px(100.), TAB_BAR_FILLER_MIN_WIDTH),
-+            2
-+        );
++        let filler_width = TAB_BAR_FILLER_MIN_WIDTH.to_pixels(px(16.));
++        assert_eq!(tab_row_capacity(px(324.), px(100.), filler_width), 3);
++        assert_eq!(tab_row_capacity(px(323.), px(100.), filler_width), 2);
 +        // Narrow width < min_width + filler clamps to at least 1
-+        assert_eq!(
-+            tab_row_capacity(px(50.), px(100.), TAB_BAR_FILLER_MIN_WIDTH),
-+            1
-+        );
-+        assert_eq!(
-+            tab_row_capacity(px(10.), px(100.), TAB_BAR_FILLER_MIN_WIDTH),
-+            1
-+        );
++        assert_eq!(tab_row_capacity(px(50.), px(100.), filler_width), 1);
++        assert_eq!(tab_row_capacity(px(10.), px(100.), filler_width), 1);
 +        // min_width <= 0 returns usize::MAX
++        assert_eq!(tab_row_capacity(px(300.), px(0.), filler_width), usize::MAX);
 +        assert_eq!(
-+            tab_row_capacity(px(300.), px(0.), TAB_BAR_FILLER_MIN_WIDTH),
-+            usize::MAX
-+        );
-+        assert_eq!(
-+            tab_row_capacity(px(300.), px(-10.), TAB_BAR_FILLER_MIN_WIDTH),
++            tab_row_capacity(px(300.), px(-10.), filler_width),
 +            usize::MAX
 +        );
 +
@@ -477,43 +462,47 @@ index 524f880398b9af1e088ed06271b018902cdcdbf1..c9e6564d9d6d6ce2544968727ba702e9
 +        // 3. TabRows width tracking (1px jitter and capacity boundary) & ranges guards
 +        let mut rows = TabRows::default();
 +        let min_tab_width = Some(px(100.));
++        let widths = min_tab_width.map(|min_width| (min_width, filler_width));
 +        // Without measurements -> single row [0..count]
-+        assert_eq!(
-+            rows.ranges(6, Some(px(100.)), TAB_BAR_FILLER_MIN_WIDTH, 3),
-+            vec![0..6]
-+        );
++        assert_eq!(rows.ranges(6, Some(px(100.)), filler_width, 3), vec![0..6]);
 +        // Zero/negative widths ignored
-+        assert!(!rows.update_widths(Some(px(0.)), Some(px(0.)), min_tab_width));
++        assert!(!rows.update_widths(Some(px(0.)), Some(px(0.)), widths));
 +        // Initial measurement > 0 triggers true
-+        assert!(rows.update_widths(Some(px(224.)), Some(px(324.)), min_tab_width));
++        assert!(rows.update_widths(Some(px(224.)), Some(px(324.)), widths));
 +        // Changes <= 1px that preserve capacity are ignored.
-+        assert!(!rows.update_widths(Some(px(224.8)), Some(px(324.8)), min_tab_width));
++        assert!(!rows.update_widths(Some(px(224.8)), Some(px(324.8)), widths));
 +        assert_eq!(rows.first_row_width, Some(px(224.)));
 +        assert_eq!(rows.full_row_width, Some(px(324.)));
 +        // A 1px change across a capacity boundary invalidates the current ranges.
-+        assert!(rows.update_widths(None, Some(px(323.)), min_tab_width));
++        assert!(rows.update_widths(None, Some(px(323.)), widths));
 +        assert_eq!(
-+            rows.ranges(7, min_tab_width, TAB_BAR_FILLER_MIN_WIDTH, 3),
++            rows.ranges(7, min_tab_width, filler_width, 3),
 +            vec![0..2, 2..4, 4..7]
 +        );
 +        // Changes > 1px trigger true and update stored width
-+        assert!(rows.update_widths(Some(px(226.)), None, min_tab_width));
++        assert!(rows.update_widths(Some(px(226.)), None, widths));
 +        assert_eq!(rows.first_row_width, Some(px(226.)));
-+        assert!(rows.update_widths(None, Some(px(324.)), min_tab_width));
++        assert!(rows.update_widths(None, Some(px(324.)), widths));
 +
 +        // With first_row_width = 226px (cap 2 at min 100 + filler 24) and full_row_width = 324px (cap 3):
 +        assert_eq!(
-+            rows.ranges(7, Some(px(100.)), TAB_BAR_FILLER_MIN_WIDTH, 3),
++            rows.ranges(7, Some(px(100.)), filler_width, 3),
 +            vec![0..2, 2..5, 5..7]
 +        );
 +        // max_rows <= 1 or min_width == None returns single range [0..count]
++        assert_eq!(rows.ranges(7, Some(px(100.)), filler_width, 1), vec![0..7]);
++        assert_eq!(rows.ranges(7, None, filler_width, 3), vec![0..7]);
++        let enlarged_filler_width = TAB_BAR_FILLER_MIN_WIDTH.to_pixels(px(20.));
++        let enlarged_widths = Some((px(80.), enlarged_filler_width));
++        assert!(rows.update_widths(Some(px(264.)), Some(px(269.5)), enlarged_widths));
 +        assert_eq!(
-+            rows.ranges(7, Some(px(100.)), TAB_BAR_FILLER_MIN_WIDTH, 1),
-+            vec![0..7]
++            rows.ranges(7, Some(px(80.)), enlarged_filler_width, 3),
++            vec![0..2, 2..4, 4..7]
 +        );
++        assert!(rows.update_widths(None, Some(px(270.)), enlarged_widths));
 +        assert_eq!(
-+            rows.ranges(7, None, TAB_BAR_FILLER_MIN_WIDTH, 3),
-+            vec![0..7]
++            rows.ranges(7, Some(px(80.)), enlarged_filler_width, 3),
++            vec![0..2, 2..5, 5..7]
 +        );
 +    }
 +}
@@ -540,7 +529,7 @@ index a1785f01106f0343c39bd7335cf20d951c0238a1..846c01288c1ef3bba57c1e450795ad31
      }
  }
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b615365017 100644
+index e6699d4712271209e89b3926a6336e485aa3c67d..e555df41d58c67a62d1624dcd053196f95744034 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -436,6 +436,9 @@ pub struct Pane {
@@ -731,7 +720,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +            effective_tab_rows.ranges(
 +                unpinned_count,
 +                item_settings.min_width,
-+                ui::TAB_BAR_FILLER_MIN_WIDTH,
++                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
 +                max_tab_rows,
 +            )
 +        } else {
@@ -829,7 +818,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
              self.render_two_row_tab_bar(
                  pinned_tabs,
                  unpinned_tabs,
-@@ -3666,6 +3798,276 @@ impl Pane {
+@@ -3669,6 +3801,278 @@ impl Pane {
              })
      }
  
@@ -974,6 +963,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +        }
 +
 +        let entity = cx.entity().downgrade();
++        let filler_width = ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size());
 +        v_flex()
 +            .w_full()
 +            .flex_none()
@@ -986,7 +976,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +                            let widths_changed = pane.tab_rows.update_widths(
 +                                first_w,
 +                                Some(full_w),
-+                                Some(min_tab_width),
++                                Some((min_tab_width, filler_width)),
 +                            );
 +                            let scroll_queued = pane.queue_active_wrapped_tab_scroll();
 +                            if widths_changed || scroll_queued {
@@ -1078,6 +1068,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +
 +        if let Some(min_tab_width) = first_row_min_tab_width {
 +            let entity = cx.entity().downgrade();
++            let filler_width = ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size());
 +            div()
 +                .w_full()
 +                .overflow_x_hidden()
@@ -1089,7 +1080,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +                                if pane.tab_rows.update_widths(
 +                                    Some(first_w),
 +                                    None,
-+                                    Some(min_tab_width),
++                                    Some((min_tab_width, filler_width)),
 +                                ) {
 +                                    Self::notify_wrapped_tabs_after_prepaint(cx);
 +                                }
@@ -1106,7 +1097,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
      fn render_single_row_tab_bar(
          &mut self,
          pinned_tabs: Vec<AnyElement>,
-@@ -3767,12 +4169,13 @@ impl Pane {
+@@ -3770,16 +4174,17 @@ impl Pane {
  
      fn render_tab_bar_drop_target(
          &self,
@@ -1122,7 +1113,12 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
              .when(title_bar_in_status_bar(cx), |this| {
                  move_window_on_drag(this, window, cx)
              })
-@@ -3791,7 +4194,13 @@ impl Pane {
+-            .min_w_6()
++            .min_w(ui::TAB_BAR_FILLER_MIN_WIDTH)
+             .h(Tab::container_height(cx))
+             .flex_grow_1()
+             // HACK: This empty child is currently necessary to force the drop target to appear
+@@ -3794,7 +4199,13 @@ impl Pane {
              .on_drop(
                  cx.listener(move |this, dragged_tab: &DraggedTab, window, cx| {
                      this.drag_split_direction = None;
@@ -1137,7 +1133,7 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
                  }),
              )
              .on_drop(
-@@ -3799,7 +4208,7 @@ impl Pane {
+@@ -3802,7 +4213,7 @@ impl Pane {
                      this.drag_split_direction = None;
                      this.handle_project_entry_drop(
                          &selection.active_selection.entry_id,
@@ -1146,7 +1142,16 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
                          window,
                          cx,
                      )
-@@ -9712,6 +10121,541 @@ mod tests {
+@@ -3830,7 +4241,7 @@ impl Pane {
+                 move_window_on_drag(this, window, cx)
+             })
+             .debug_selector(|| "pinned_tabs_border".into())
+-            .min_w_6()
++            .min_w(ui::TAB_BAR_FILLER_MIN_WIDTH)
+             .h(Tab::container_height(cx))
+             .flex_grow_1()
+             .border_l_1()
+@@ -9715,6 +10126,567 @@ mod tests {
          );
      }
  
@@ -1247,8 +1252,10 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +            first_w < full_w,
 +            "row 1 available width ({first_w:?}) must be narrower than full row width ({full_w:?})"
 +        );
-+        let cap1 = ui::tab_row_capacity(first_w, px(100.), ui::TAB_BAR_FILLER_MIN_WIDTH);
-+        let cap2 = ui::tab_row_capacity(full_w, px(100.), ui::TAB_BAR_FILLER_MIN_WIDTH);
++        let filler_width =
++            cx.update(|window, _| ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()));
++        let cap1 = ui::tab_row_capacity(first_w, px(100.), filler_width);
++        let cap2 = ui::tab_row_capacity(full_w, px(100.), filler_width);
 +        assert_eq!(cap1, 1);
 +        assert_eq!(cap2, 2);
 +        assert_eq!(ui::tab_row_ranges(6, cap1, cap2, 3), vec![0..1, 1..3, 3..6]);
@@ -1303,6 +1310,28 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +                "row 2 must start at full pane left edge without traffic-light spacer"
 +            );
 +        }
++
++        cx.update_global(|store: &mut SettingsStore, cx| {
++            store.update_user_settings(cx, |settings| {
++                settings.theme.ui_font_size = Some(settings::FontSize(20.));
++            });
++        });
++        cx.simulate_resize(size(px(264.), px(300.)));
++        set_tab_bar_wrapping_settings(cx, Some(3), Some(80.), Some(80.));
++        let bounds = tab_bounds_all(cx);
++        let row_two_start = bounds
++            .iter()
++            .take_while(|tab| tab.top() == bounds[0].top())
++            .count();
++        assert_eq!(bounds[row_two_start].top(), bounds[row_two_start + 1].top());
++        assert!(bounds[row_two_start + 2].top() > bounds[row_two_start].top());
++        let drop_target = cx
++            .debug_bounds(Box::leak(
++                format!("tab_bar_drop_target-{}", row_two_start + 2).into_boxed_str(),
++            ))
++            .expect("the second row needs a drop target after its two tabs");
++        assert!(drop_target.size.width >= px(30.));
++        assert!(drop_target.right() <= px(264.));
 +    }
 +
 +    #[gpui::test]
@@ -1342,8 +1371,10 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
 +                    .expect("full_row_width should be measured"),
 +            )
 +        });
-+        let cap1 = ui::tab_row_capacity(first_w, px(30.), ui::TAB_BAR_FILLER_MIN_WIDTH);
-+        let cap2 = ui::tab_row_capacity(full_w, px(30.), ui::TAB_BAR_FILLER_MIN_WIDTH);
++        let filler_width =
++            cx.update(|window, _| ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()));
++        let cap1 = ui::tab_row_capacity(first_w, px(30.), filler_width);
++        let cap2 = ui::tab_row_capacity(full_w, px(30.), filler_width);
 +        assert_eq!(cap2, 6);
 +
 +        // Add tabs so Row 1 has `cap1` tabs and Row 2 has 2 tabs (which fit at natural width ~44px in 220px).
@@ -1689,10 +1720,10 @@ index 42fe231ef18944720147fbe6324322632e351e76..78646a7dd28eed8607b737d4203f41b6
          use super::*;
          use proptest::prelude::*;
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index be6292f1f65ba894e6171d4d9f9677f1acb95755..8401889221f4fe280c7720dff10d2eaaf464e37c 100644
+index bb43d0144bc663a1ead0126608eb55782d8d772c..bbd36f4a6caa2db32c1319049760805738027807 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -14124,6 +14124,45 @@ mod tests {
+@@ -14260,6 +14260,45 @@ mod tests {
          );
      }
  
