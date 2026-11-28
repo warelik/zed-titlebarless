@@ -345,6 +345,18 @@
     ],
     [
       "agent_ui",
+      "test_archive_cleanup_retries_after_ref_deletion"
+    ],
+    [
+      "agent_ui",
+      "test_archive_route_matches_active_transport_ignoring_connection_setup_options"
+    ],
+    [
+      "agent_ui",
+      "test_archive_route_matches_ssh_arguments_and_rejects_unknown_targets"
+    ],
+    [
+      "agent_ui",
       "test_close_during_unavailable_pending_restore_preserves_existing_metadata"
     ],
     [
@@ -373,6 +385,10 @@
     ],
     [
       "agent_ui",
+      "test_explicit_restart_of_legacy_terminal_without_locator_creates_new_generation"
+    ],
+    [
+      "agent_ui",
       "test_external_file_drop_on_thread_does_not_paste_into_later_terminal"
     ],
     [
@@ -382,6 +398,10 @@
     [
       "agent_ui",
       "test_failed_session_kill_retains_metadata_for_retry"
+    ],
+    [
+      "agent_ui",
+      "test_forget_unlocated_terminal_only_removes_unowned_record"
     ],
     [
       "agent_ui",
@@ -397,7 +417,15 @@
     ],
     [
       "agent_ui",
+      "test_late_terminal_restore_preserves_workspace_focus"
+    ],
+    [
+      "agent_ui",
       "test_legacy_terminal_password_migration_scrubs_rows_and_loaded_values"
+    ],
+    [
+      "agent_ui",
+      "test_local_archive_repository_lookup_skips_collab_guest"
     ],
     [
       "agent_ui",
@@ -409,7 +437,27 @@
     ],
     [
       "agent_ui",
+      "test_remote_reconnect_keeps_selection_changed_during_attach"
+    ],
+    [
+      "agent_ui",
       "test_remote_windows_working_directory_uses_project_path_style"
+    ],
+    [
+      "agent_ui",
+      "test_remove_root_returns_error_and_rolls_back_on_remove_dir_failure"
+    ],
+    [
+      "agent_ui",
+      "test_restore_path_write_retries_atomically_after_database_failure"
+    ],
+    [
+      "agent_ui",
+      "test_shpool_reservation_survives_metadata_rewrite_and_reloads"
+    ],
+    [
+      "agent_ui",
+      "test_shpool_undispatched_creation_rolls_back_only_current_reservation"
     ],
     [
       "agent_ui",
@@ -445,7 +493,27 @@
     ],
     [
       "agent_ui",
+      "test_terminal_remote_identity_preserves_port_forwards"
+    ],
+    [
+      "agent_ui",
+      "test_terminal_remote_identity_rejects_unresolved_custom_routes"
+    ],
+    [
+      "agent_ui",
       "test_terminal_restore_working_directory_does_not_read_leased_workspace"
+    ],
+    [
+      "agent_ui",
+      "test_uncertain_shpool_generation_survives_close_until_late_create_is_accounted_for"
+    ],
+    [
+      "agent_ui",
+      "test_undispatched_shpool_creation_rolls_back_new_and_replacement_reservations"
+    ],
+    [
+      "agent_ui",
+      "test_worktree_archive_keeps_checkout_when_owner_disappears"
     ],
     [
       "auto_update",
@@ -504,6 +572,14 @@
       "test_crash_handler_child_uses_the_resolved_log_directory"
     ],
     [
+      "git",
+      "test_local_archive_restore_survives_branch_recreation_failure"
+    ],
+    [
+      "git",
+      "test_worktree_removal_requires_current_archive_checkpoint"
+    ],
+    [
       "project",
       "test_failed_fresh_terminal_does_not_keep_provisional_shpool_context"
     ],
@@ -545,7 +621,15 @@
     ],
     [
       "project",
+      "test_shpool_creation_failure_closes_dispatch_gate"
+    ],
+    [
+      "project",
       "test_shpool_discovery_uses_requested_root_environment"
+    ],
+    [
+      "project",
+      "test_shpool_generation_timeout_can_register_late_without_reattach_creating"
     ],
     [
       "project",
@@ -569,7 +653,31 @@
     ],
     [
       "recent_projects",
+      "test_fresh_ssh_open_marks_direct_route_after_settings_resolution"
+    ],
+    [
+      "recent_projects",
+      "test_persisted_custom_ssh_route_does_not_adopt_first_profile"
+    ],
+    [
+      "recent_projects",
+      "test_persisted_workspace_ssh_opts_keep_legacy_first_matching_profile"
+    ],
+    [
+      "recent_projects",
+      "test_persisted_workspace_ssh_route_requires_unique_named_profile"
+    ],
+    [
+      "recent_projects",
       "test_remove_project_group_waits_for_close_consent"
+    ],
+    [
+      "recent_projects",
+      "test_restore_legacy_direct_ssh_route_uses_unique_live_connection"
+    ],
+    [
+      "recent_projects",
+      "test_restore_project_group_ssh_route_requires_unique_profile"
     ],
     [
       "recent_projects",
@@ -605,6 +713,10 @@
     ],
     [
       "sidebar",
+      "test_cancel_archive_restore_before_checkout_creation"
+    ],
+    [
+      "sidebar",
       "test_clicking_active_terminal_clears_sidebar_selection"
     ],
     [
@@ -618,6 +730,10 @@
     [
       "sidebar",
       "test_close_local_saved_terminal_from_remote_workspace_without_opening_workspace"
+    ],
+    [
+      "sidebar",
+      "test_close_located_saved_terminal_with_missing_root"
     ],
     [
       "sidebar",
@@ -653,6 +769,10 @@
     ],
     [
       "sidebar",
+      "test_concurrent_restore_reuses_shared_archive_checkout"
+    ],
+    [
+      "sidebar",
       "test_confirm_on_historical_thread_activates_workspace"
     ],
     [
@@ -665,11 +785,23 @@
     ],
     [
       "sidebar",
+      "test_delayed_terminal_close_does_not_reopen_detached_neighbor"
+    ],
+    [
+      "sidebar",
+      "test_delayed_terminal_panel_load_preserves_workspace_focus"
+    ],
+    [
+      "sidebar",
       "test_discard_mixed_workspace_draft_closes_only_archived_worktree_items"
     ],
     [
       "sidebar",
       "test_draft_title_updates_from_editor_text"
+    ],
+    [
+      "sidebar",
+      "test_duplicate_archive_cleanup_preserves_other_threads_checkpoint"
     ],
     [
       "sidebar",
@@ -689,6 +821,10 @@
     ],
     [
       "sidebar",
+      "test_forget_legacy_terminal_record_does_not_stop_a_session"
+    ],
+    [
+      "sidebar",
       "test_git_worktree_added_live_updates_sidebar"
     ],
     [
@@ -701,11 +837,31 @@
     ],
     [
       "sidebar",
+      "test_legacy_archive_restore_reuses_registered_checkout_with_matching_head"
+    ],
+    [
+      "sidebar",
+      "test_legacy_archive_restore_route_rehydrates_active_profile"
+    ],
+    [
+      "sidebar",
+      "test_local_sidebar_thread_skips_collab_workspace_with_same_paths"
+    ],
+    [
+      "sidebar",
       "test_new_thread_button_works_after_adding_folder"
     ],
     [
       "sidebar",
       "test_only_actively_viewed_empty_draft_is_visible_in_sidebar"
+    ],
+    [
+      "sidebar",
+      "test_open_local_archive_does_not_reuse_collab_workspace"
+    ],
+    [
+      "sidebar",
+      "test_opening_unresolved_ssh_group_shows_recovery_message"
     ],
     [
       "sidebar",
@@ -722,6 +878,14 @@
     [
       "sidebar",
       "test_project_tab_opens_panel_only_after_closed_target_workspace_loads"
+    ],
+    [
+      "sidebar",
+      "test_remote_archive_ref_cleanup_retries_on_the_same_route"
+    ],
+    [
+      "sidebar",
+      "test_remote_archive_restore_retries_at_pinned_head"
     ],
     [
       "sidebar",
@@ -750,6 +914,10 @@
     [
       "sidebar",
       "test_restored_ssh_group_rehydrates_execution_options_before_terminal_matching"
+    ],
+    [
+      "sidebar",
+      "test_rootless_remote_group_cold_open_survives_opening_local_project"
     ],
     [
       "sidebar",
@@ -793,6 +961,10 @@
     ],
     [
       "sidebar",
+      "test_shared_archive_checkout_survives_head_change_but_rejects_replacement"
+    ],
+    [
+      "sidebar",
       "test_sidebar_close_restored_unavailable_terminal_preserves_session_metadata"
     ],
     [
@@ -810,6 +982,10 @@
     [
       "sidebar",
       "test_successful_delayed_terminal_kill_deletes_metadata_after_sidebar_is_dropped"
+    ],
+    [
+      "sidebar",
+      "test_terminal_archive_rolls_back_when_owner_arrives_during_persistence"
     ],
     [
       "sidebar",
@@ -861,6 +1037,14 @@
     ],
     [
       "sidebar",
+      "test_thread_archive_preserves_edits_after_checkpoint"
+    ],
+    [
+      "sidebar",
+      "test_thread_archive_rechecks_owners_before_queued_removal"
+    ],
+    [
+      "sidebar",
       "test_thread_switcher_includes_parked_draft"
     ],
     [
@@ -881,7 +1065,31 @@
     ],
     [
       "sidebar",
+      "test_unarchive_ssh_thread_reuses_only_the_saved_route"
+    ],
+    [
+      "sidebar",
       "test_unavailable_saved_root_keeps_terminal_metadata_and_session"
+    ],
+    [
+      "sidebar",
+      "test_unresolved_saved_ssh_terminal_is_visible_and_can_be_forgotten"
+    ],
+    [
+      "sidebar",
+      "test_worktree_archive_keeps_checkpoint_after_git_cleanup_failure"
+    ],
+    [
+      "sidebar",
+      "test_worktree_archive_keeps_checkpoint_after_partial_directory_removal"
+    ],
+    [
+      "sidebar",
+      "test_worktree_archive_keeps_first_checkpoint_after_second_root_cancellation"
+    ],
+    [
+      "sidebar",
+      "test_worktree_archive_keeps_first_checkpoint_after_second_root_failure"
     ],
     [
       "sidebar",
@@ -894,6 +1102,10 @@
     [
       "sidebar",
       "test_worktree_info_missing_branch_returns_none"
+    ],
+    [
+      "sidebar",
+      "test_worktree_restore_retries_after_partial_archive_removal"
     ],
     [
       "terminal",
@@ -957,11 +1169,27 @@
     ],
     [
       "workspace",
+      "test_local_fallback_preserves_new_platform_window_focus"
+    ],
+    [
+      "workspace",
+      "test_persisted_custom_ssh_workspace_route"
+    ],
+    [
+      "workspace",
       "test_project_group_serialization_excludes_connection_secrets"
     ],
     [
       "workspace",
+      "test_reconnect_restoration_preserves_new_workspace_focus"
+    ],
+    [
+      "workspace",
       "test_remove_keeps_user_selection_during_local_fallback_open"
+    ],
+    [
+      "workspace",
+      "test_remove_project_group_accepts_save_as_creating_a_file_root"
     ],
     [
       "workspace",
@@ -1001,6 +1229,10 @@
     ],
     [
       "workspace",
+      "test_ssh_route_matching_includes_port_forwards"
+    ],
+    [
+      "workspace",
       "test_tab_bar_max_tab_rows_drop_in_row_empty_space"
     ],
     [
@@ -1022,6 +1254,10 @@
     [
       "workspace",
       "test_workspace_close_keeps_edits_made_during_another_consent_prompt"
+    ],
+    [
+      "zed",
+      "test_parse_ssh_url_uses_first_matching_profile"
     ]
   ]
 }
