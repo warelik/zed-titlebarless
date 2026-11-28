@@ -1,4 +1,4 @@
-From aaee99c8d91eff64039ae31ed58813ed7a5fb7ef Mon Sep 17 00:00:00 2001
+From 42512cf936e08459a27c5ce9794f3a4e673d421a Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 11:03:26 +0300
 Subject: [PATCH 07/10] Manage terminal restoration and closing in the agent
@@ -19,10 +19,20 @@ index 3d57d3c41dd13ddd0ee2c2ed17ffe0eddb0e5f3d..6fe21e0dc24b0aee8720c0ae56308e53
   "theme_settings",
   "ui",
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68268cc9e8 100644
+index c9cabad8d4239344baa9313978655171d22c5151..86c44241e5c91174beb8883abc66aad2a46d6f1b 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
-@@ -75,19 +75,21 @@ use fs::Fs;
+@@ -41,7 +41,8 @@ use crate::agent_connection_store::AgentConnectionStore;
+ use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+ use crate::terminal_thread_metadata_store::{
+     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
+-    normalize_terminal_custom_title, terminal_title_without_prefix,
++    normalize_terminal_custom_title, same_terminal_remote_connection,
++    terminal_title_without_prefix,
+ };
+ use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
+ use crate::{
+@@ -75,19 +76,21 @@ use fs::Fs;
  use futures::FutureExt as _;
  use gpui::{
      Action, Anchor, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem,
@@ -34,7 +44,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  use language::LanguageRegistry;
  use language_model::LanguageModelRegistry;
  use notifications::status_toast::StatusToast;
-+use project::terminals::{PersistentSession, PersistentTerminal};
++use project::terminals::{PersistentSession, PersistentTerminal, ShpoolCreationError};
  use project::{Project, ProjectPath, Worktree};
 +use remote::RemoteClientEvent;
  use settings::{NotifyWhenAgentWaiting, Settings, SettingsStore, update_settings_file};
@@ -46,7 +56,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  use terminal::terminal_settings::TerminalSettings;
  use terminal_view::TerminalView;
  use text::OffsetRangeExt;
-@@ -110,6 +112,7 @@ const LAST_USED_AGENT_KEY: &str = "agent_panel__last_used_external_agent";
+@@ -110,6 +113,7 @@ const LAST_USED_AGENT_KEY: &str = "agent_panel__last_used_external_agent";
  const LAST_CREATED_ENTRY_KIND_KEY: &str = "agent_panel__last_created_entry_kind";
  const TERMINAL_AGENT_TELEMETRY_ID: &str = "terminal";
  const TERMINAL_INIT_COMMAND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,7 +64,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  const KNOWN_TERMINAL_AGENT_COMMANDS: &[&str] = &[
      "agent", // Unfortunately, both Cursor cli + grok
      "agy",
-@@ -130,6 +133,72 @@ const KNOWN_TERMINAL_AGENT_COMMANDS: &[&str] = &[
+@@ -130,6 +134,22 @@ const KNOWN_TERMINAL_AGENT_COMMANDS: &[&str] = &[
      "qwen",
  ];
  
@@ -74,60 +84,10 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +
 +struct CloseTerminalErrorToast;
 +
-+fn kill_persistent_terminal_session_and_delete_metadata(
-+    project: Entity<Project>,
-+    workspace: WeakEntity<Workspace>,
-+    terminal_id: TerminalId,
-+    pending_close_completed: bool,
-+    cx: &mut App,
-+) {
-+    let store = TerminalThreadMetadataStore::try_global(cx);
-+    if store.as_ref().is_some_and(|store| {
-+        !store.update(cx, |store, _| {
-+            (pending_close_completed && store.is_intentionally_closing(terminal_id))
-+                || store.begin_intentional_close(terminal_id)
-+        })
-+    }) {
-+        return;
-+    }
-+    let kill = AgentPanel::kill_terminal_session(project, terminal_id, cx);
-+    cx.spawn(async move |cx| {
-+        let result = kill.await;
-+        cx.update(|cx| {
-+            if let Some(store) = &store {
-+                store.update(cx, |store, cx| {
-+                    store.complete_intentional_close(terminal_id, result.is_ok(), cx)
-+                });
-+            }
-+            if let Err(error) = &result {
-+                log::error!(
-+                    "failed to kill persistent terminal session for terminal {terminal_id}: {error:#}"
-+                );
-+                workspace
-+                    .update(cx, |workspace, cx| {
-+                        workspace.show_toast(
-+                            workspace::Toast::new(
-+                                workspace::notifications::NotificationId::unique::<CloseTerminalErrorToast>(),
-+                                format!(
-+                                    "Failed to stop terminal session {terminal_id}; close it again to retry"
-+                                ),
-+                            )
-+                            .autohide(),
-+                            cx,
-+                        );
-+                    })
-+                    .ok();
-+            }
-+        });
-+        anyhow::Ok(())
-+    })
-+    .detach_and_log_err(cx);
-+}
-+
  fn is_known_terminal_agent_command(command: &str) -> bool {
      KNOWN_TERMINAL_AGENT_COMMANDS.contains(&command)
  }
-@@ -154,17 +223,22 @@ fn terminal_program_to_report(
+@@ -154,17 +174,22 @@ fn terminal_program_to_report(
  pub struct TerminalId(uuid::Uuid);
  
  impl TerminalId {
@@ -152,7 +112,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  }
  
  impl fmt::Display for TerminalId {
-@@ -334,7 +408,7 @@ enum AgentPanelEntryKind {
+@@ -334,7 +359,7 @@ enum AgentPanelEntryKind {
      Terminal,
  }
  
@@ -161,7 +121,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  struct SerializedAgentPanel {
      selected_agent: Option<Agent>,
      #[serde(default)]
-@@ -345,9 +419,11 @@ struct SerializedAgentPanel {
+@@ -345,9 +370,11 @@ struct SerializedAgentPanel {
      last_active_terminal_id: Option<String>,
      #[serde(default)]
      new_draft_thread_id: Option<ThreadId>,
@@ -174,7 +134,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  struct SerializedActiveThread {
      /// For drafts this is `None`; use `thread_id` to address them instead.
      session_id: Option<String>,
-@@ -961,8 +1037,10 @@ struct AgentTerminal {
+@@ -961,14 +988,22 @@ struct AgentTerminal {
      last_known_terminal_title: String,
      last_observed_program: Option<String>,
      working_directory: Option<PathBuf>,
@@ -182,16 +142,45 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      created_at: DateTime<Utc>,
      has_notification: bool,
 +    exited: bool,
++    startup_failed: bool,
      search_bar: Option<Entity<BufferSearchBar>>,
      notification_windows: Vec<WindowHandle<AgentNotification>>,
      notification_subscriptions: Vec<Subscription>,
-@@ -1130,13 +1208,24 @@ pub struct AgentPanel {
+     _subscriptions: Vec<Subscription>,
+ }
+ 
++struct TerminalSpawnPaths {
++    working_directory: Option<PathBuf>,
++    folder_paths: PathList,
++}
++
+ impl AgentTerminal {
+     fn terminal_title_for_view(view: &TerminalView, cx: &App) -> SharedString {
+         let terminal = view.terminal().read(cx);
+@@ -1085,6 +1120,11 @@ enum BaseView {
+     },
+ }
+ 
++struct SidebarTerminalSelection {
++    terminal_id: TerminalId,
++    focus_generation: Option<u64>,
++}
++
+ impl From<AgentThread> for BaseView {
+     fn from(thread: AgentThread) -> Self {
+         BaseView::AgentThread {
+@@ -1126,17 +1166,29 @@ pub struct AgentPanel {
+     context_server_registry: Entity<ContextServerRegistry>,
+     focus_handle: FocusHandle,
+     base_view: BaseView,
++    sidebar_terminal_selection: Option<SidebarTerminalSelection>,
+     last_created_entry_kind: AgentPanelEntryKind,
      draft_thread: Option<Entity<ConversationView>>,
      retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
      terminals: HashMap<TerminalId, AgentTerminal>,
 -    pending_terminal_spawn: Option<TerminalId>,
-+    pending_terminal_spawns: HashSet<TerminalId>,
-+    closed_terminal_spawns: HashSet<TerminalId>,
++    pending_terminal_spawns: HashMap<TerminalId, TerminalSpawnPaths>,
++    closed_terminal_spawns: HashMap<TerminalId, TerminalSpawnPaths>,
 +    terminal_close_sidebar_window: Option<gpui::WindowId>,
      #[cfg(test)]
      test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
@@ -211,7 +200,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      zoomed: bool,
      pending_serialization: Option<Task<Result<()>>>,
      persist_selected_agent_task: Task<()>,
-@@ -1156,6 +1245,13 @@ pub struct AgentPanel {
+@@ -1156,6 +1208,13 @@ pub struct AgentPanel {
      is_active: bool,
  }
  
@@ -225,7 +214,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  impl AgentPanel {
      fn serialize(&mut self, cx: &mut App) {
          let Some(workspace_id) = self.workspace_id else {
-@@ -1166,7 +1262,15 @@ impl AgentPanel {
+@@ -1166,7 +1225,15 @@ impl AgentPanel {
          let last_created_entry_kind = self.last_created_entry_kind;
          let last_active_terminal_id = self
              .active_terminal_id()
@@ -242,7 +231,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  
          let last_active_thread = if last_active_terminal_id.is_some() {
              None
-@@ -1200,20 +1304,26 @@ impl AgentPanel {
+@@ -1200,20 +1267,26 @@ impl AgentPanel {
                      if is_draft_active {
                          return None;
                      }
@@ -283,7 +272,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                  })
          };
  
-@@ -1222,6 +1332,8 @@ impl AgentPanel {
+@@ -1222,6 +1295,8 @@ impl AgentPanel {
              .as_ref()
              .map(|draft| draft.read(cx).thread_id);
  
@@ -292,7 +281,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          let kvp = KeyValueStore::global(cx);
          self.pending_serialization = Some(cx.background_spawn(async move {
              save_serialized_panel(
-@@ -1232,6 +1344,7 @@ impl AgentPanel {
+@@ -1232,6 +1307,7 @@ impl AgentPanel {
                      last_active_thread,
                      last_active_terminal_id,
                      new_draft_thread_id,
@@ -300,7 +289,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                  },
                  kvp,
              )
-@@ -1267,9 +1380,15 @@ impl AgentPanel {
+@@ -1267,9 +1343,15 @@ impl AgentPanel {
                  })
                  .await;
  
@@ -319,7 +308,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              let terminal_id_to_restore = if has_open_project {
                  serialized_panel
                      .as_ref()
-@@ -1286,36 +1405,34 @@ impl AgentPanel {
+@@ -1286,36 +1368,34 @@ impl AgentPanel {
              } else {
                  None
              };
@@ -380,7 +369,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              } else {
                  None
              };
-@@ -1389,6 +1506,7 @@ impl AgentPanel {
+@@ -1389,6 +1469,7 @@ impl AgentPanel {
  
                      if let Some(serialized_panel) = &serialized_panel {
                          panel.last_created_entry_kind = serialized_panel.last_created_entry_kind;
@@ -388,7 +377,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                      } else if let Some(entry_kind) = global_last_created_entry_kind {
                          panel.last_created_entry_kind = entry_kind;
                      }
-@@ -1421,6 +1539,16 @@ impl AgentPanel {
+@@ -1421,6 +1502,16 @@ impl AgentPanel {
                          panel.selected_agent = agent;
                      }
  
@@ -405,7 +394,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                      if let Some(metadata) = terminal_to_restore {
                          panel.restore_terminal_for_panel_load(
                              metadata,
-@@ -1459,7 +1587,7 @@ impl AgentPanel {
+@@ -1459,7 +1550,7 @@ impl AgentPanel {
          })
      }
  
@@ -414,7 +403,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          let fs = workspace.app_state().fs.clone();
          let user_store = workspace.app_state().user_store.clone();
          let project = workspace.project();
-@@ -1510,6 +1638,7 @@ impl AgentPanel {
+@@ -1510,6 +1601,7 @@ impl AgentPanel {
                  | project::Event::WorktreePathsChanged { .. } => {
                      this.ensure_native_agent_connection(cx);
                      this.update_thread_work_dirs(cx);
@@ -422,7 +411,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                      this.persist_all_terminal_metadata(cx);
                      cx.notify();
                  }
-@@ -1526,6 +1655,14 @@ impl AgentPanel {
+@@ -1526,6 +1618,14 @@ impl AgentPanel {
              },
          );
  
@@ -437,7 +426,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
              this.cleanup_retained_threads(cx);
          });
-@@ -1535,7 +1672,7 @@ impl AgentPanel {
+@@ -1535,9 +1635,10 @@ impl AgentPanel {
          })
          .detach();
  
@@ -445,19 +434,22 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        let mut panel = Self {
              workspace_id,
              base_view,
++            sidebar_terminal_selection: None,
              last_created_entry_kind: AgentPanelEntryKind::Thread,
-@@ -1551,7 +1688,9 @@ impl AgentPanel {
+             workspace,
+             user_store,
+@@ -1551,7 +1652,9 @@ impl AgentPanel {
              persist_selected_agent_task: Task::ready(()),
              retained_threads: HashMap::default(),
              terminals: HashMap::default(),
 -            pending_terminal_spawn: None,
-+            pending_terminal_spawns: HashSet::default(),
-+            closed_terminal_spawns: HashSet::default(),
++            pending_terminal_spawns: HashMap::default(),
++            closed_terminal_spawns: HashMap::default(),
 +            terminal_close_sidebar_window: None,
              #[cfg(test)]
              test_terminal_spawn_gate: None,
              new_thread_menu_handle: PopoverMenuHandle::default(),
-@@ -1559,6 +1698,14 @@ impl AgentPanel {
+@@ -1559,6 +1662,14 @@ impl AgentPanel {
  
              _extension_subscription: extension_subscription,
              _project_subscription,
@@ -472,7 +464,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              zoomed: false,
              pending_serialization: None,
              new_user_onboarding: onboarding,
-@@ -1577,6 +1724,15 @@ impl AgentPanel {
+@@ -1577,6 +1688,15 @@ impl AgentPanel {
              is_active: false,
          };
  
@@ -488,68 +480,180 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          panel.ensure_native_agent_connection(cx);
          panel
      }
-@@ -1971,6 +2127,44 @@ impl AgentPanel {
+@@ -1971,6 +2091,146 @@ impl AgentPanel {
          }
      }
  
-+    /// Use the immutable metadata locator; keep the project alive until the
-+    /// owned client finishes, including a close after its window disappeared.
++    /// Finish every recorded physical session before allowing the logical row to close.
 +    pub fn kill_terminal_session(
 +        project: Entity<Project>,
 +        terminal_id: TerminalId,
 +        cx: &mut App,
 +    ) -> Task<Result<()>> {
 +        let store = TerminalThreadMetadataStore::try_global(cx);
-+        let metadata = store.as_ref().and_then(|store| store.read(cx).entry(terminal_id).cloned());
-+        let context = metadata.and_then(|metadata| metadata.shpool_context);
-+        let session_name = terminal_id.session_name();
-+        let kill = project.update(cx, |project, cx| {
-+            project.kill_persistent_terminal_session_in_context(session_name.clone(), context, cx)
-+        });
 +        cx.spawn(async move |cx| {
-+            let result = kill.await;
-+            cx.update(|cx| {
-+                if result.is_err() {
-+                    if let Some((store, context)) = store.as_ref().zip(
-+                        project.read(cx).persistent_terminal_context(&session_name).cloned(),
-+                    ) {
++            let Some(store) = store else { return Ok(()) };
++            cx.update(|cx| store.read(cx).reload_task()).await;
++            if let Some(operation) =
++                cx.update(|cx| store.read(cx).wait_for_shpool_operation(terminal_id))
++            {
++                operation.await;
++            }
++            let (metadata, mut reservations) = cx.update(|cx| {
++                let store = store.read(cx);
++                store.ensure_terminal_metadata_available(terminal_id)?;
++                Ok((
++                    store.entry(terminal_id).cloned(),
++                    store.shpool_reservations(terminal_id).to_vec(),
++                ))
++            })?;
++            let Some(metadata) = metadata else {
++                return Ok(());
++            };
++            if reservations.is_empty() {
++                let name = terminal_id.session_name();
++                let result = cx
++                    .update(|cx| {
++                        project.update(cx, |project, cx| {
++                            project.kill_persistent_terminal_session_in_context(
++                                name.clone(),
++                                metadata.shpool_context.clone(),
++                                cx,
++                            )
++                        })
++                    })
++                    .await;
++                cx.update(|cx| {
++                    if result.is_ok() {
++                        project.update(cx, |project, _| {
++                            project.forget_persistent_terminal_context(&name)
++                        });
++                    } else if let Some(context) =
++                        project.read(cx).persistent_terminal_context(&name).cloned()
++                    {
 +                        store.update(cx, |store, cx| {
-+                            store.remember_shpool_context(terminal_id, context,
-+                                project.read(cx).remote_connection_options(cx).cloned(), cx);
++                            store.remember_shpool_context(
++                                terminal_id,
++                                context,
++                                metadata.remote_connection,
++                                cx,
++                            );
 +                        });
 +                    }
-+                } else {
-+                    project.update(cx, |project, _| {
-+                        project.forget_persistent_terminal_context(&session_name);
++                });
++                return result;
++            }
++
++            reservations.sort_by_key(|reservation| reservation.active);
++            let mut errors = Vec::new();
++            let mut killed = Vec::new();
++            for reservation in reservations {
++                let result: Result<()> = async {
++                    anyhow::ensure!(
++                        cx.update(|cx| same_terminal_remote_connection(
++                            project.read(cx).remote_connection_options(cx),
++                            reservation.remote_connection.as_ref(),
++                        )),
++                        "terminal generation belongs to another remote route"
++                    );
++                    let name = reservation.physical_id.session_name();
++                    if !reservation.ready {
++                        let probe = cx
++                            .update(|cx| {
++                                project.update(cx, |project, cx| {
++                                    project.probe_persistent_terminal_shpool(
++                                        metadata.working_directory.clone(),
++                                        Some(reservation.context.clone()),
++                                        false,
++                                        cx,
++                                    )
++                                })
++                            })
++                            .await?
++                            .context("original shpool daemon is unavailable")?;
++                        anyhow::ensure!(
++                            probe.sessions.contains(&name),
++                            "creation of {name} is unresolved; it may still reach shpool"
++                        );
++                        cx.update(|cx| {
++                            store.update(cx, |store, cx| {
++                                store.acknowledge_shpool_session(
++                                    terminal_id,
++                                    reservation.physical_id,
++                                    cx,
++                                )
++                            })
++                        })
++                        .await?;
++                    }
++                    cx.update(|cx| {
++                        project.update(cx, |project, cx| {
++                            project.kill_persistent_terminal_session_in_context(
++                                name.clone(),
++                                Some(reservation.context),
++                                cx,
++                            )
++                        })
++                    })
++                    .await?;
++                    cx.update(|cx| {
++                        project.update(cx, |project, _| {
++                            project.forget_persistent_terminal_context(&name);
++                        })
 +                    });
++                    killed.push((reservation.physical_id, reservation.active));
++                    Ok(())
 +                }
-+            });
-+            // The owned project deliberately lives through the client result.
-+            drop(project);
-+            result
++                .await;
++                if let Err(error) = result {
++                    errors.push(format!("{error:#}"));
++                }
++            }
++            for (physical_id, active) in killed {
++                if !active || errors.is_empty() {
++                    cx.update(|cx| {
++                        store.update(cx, |store, cx| {
++                            store.forget_shpool_session(terminal_id, physical_id, cx)
++                        })
++                    })
++                    .await?;
++                }
++            }
++            anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
++            Ok(())
 +        })
 +    }
 +
      pub fn new_terminal(
          &mut self,
          workspace: Option<&Workspace>,
-@@ -1989,7 +2183,8 @@ impl AgentPanel {
+@@ -1982,6 +2242,7 @@ impl AgentPanel {
+             return;
+         }
+         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
++        self.sidebar_terminal_selection = None;
+         let working_directory = self.terminal_working_directory(workspace, cx);
+         self.spawn_terminal(
+             TerminalId::new(),
+@@ -1989,15 +2250,26 @@ impl AgentPanel {
              None,
              None,
              None,
--            true,
 +            None,
 +            TerminalSelectMode::Always,
              true,
              true,
+-            true,
++            false,
              source,
-@@ -1998,6 +2193,15 @@ impl AgentPanel {
+             window,
+             cx,
          );
      }
  
 +    pub fn is_terminal_spawn_pending(&self, terminal_id: TerminalId) -> bool {
-+        self.pending_terminal_spawns.contains(&terminal_id)
-+            || self.closed_terminal_spawns.contains(&terminal_id)
++        self.pending_terminal_spawns.contains_key(&terminal_id)
++            || self.closed_terminal_spawns.contains_key(&terminal_id)
 +    }
 +
 +    fn has_pending_terminal_spawns(&self) -> bool {
@@ -559,7 +663,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      fn terminal_working_directory(
          &self,
          workspace: Option<&Workspace>,
-@@ -2009,7 +2213,8 @@ impl AgentPanel {
+@@ -2009,7 +2281,8 @@ impl AgentPanel {
      }
  
      pub fn supports_terminal(&self, cx: &App) -> bool {
@@ -569,7 +673,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      }
  
      pub fn should_create_terminal_for_new_entry(&self, cx: &App) -> bool {
-@@ -2036,6 +2241,20 @@ impl AgentPanel {
+@@ -2036,6 +2309,20 @@ impl AgentPanel {
          .detach();
      }
  
@@ -590,7 +694,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      fn spawn_terminal(
          &mut self,
          terminal_id: TerminalId,
-@@ -2043,7 +2262,8 @@ impl AgentPanel {
+@@ -2043,9 +2330,11 @@ impl AgentPanel {
          custom_title: Option<SharedString>,
          initial_title: Option<SharedString>,
          created_at: Option<DateTime<Utc>>,
@@ -599,91 +703,35 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        select_mode: TerminalSelectMode,
          focus: bool,
          run_init_command: bool,
++        restart: bool,
          source: AgentThreadSource,
-@@ -2054,33 +2274,186 @@ impl AgentPanel {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+@@ -2054,33 +2343,226 @@ impl AgentPanel {
          // the terminal lands. Marking the spawn as pending stops
          // `ensure_thread_initialized` from treating a still-uninitialized panel
          // as empty and spawning a second, "initial" terminal on activation.
 -        self.pending_terminal_spawn = Some(terminal_id);
-+        self.pending_terminal_spawns.insert(terminal_id);
++        let worktree_paths = self.project.read(cx).worktree_paths(cx);
++        self.pending_terminal_spawns.insert(
++            terminal_id,
++            TerminalSpawnPaths {
++                working_directory: working_directory.clone(),
++                folder_paths: worktree_paths.folder_path_list().clone(),
++            },
++        );
 +        self.closed_terminal_spawns.remove(&terminal_id);
          let terminal_working_directory = working_directory.clone();
          let init_command = Self::terminal_init_command(run_init_command, cx);
 -        let terminal_task = self.create_terminal_shell(working_directory, cx);
-+        let terminal_task = self.create_terminal_shell(
-+            terminal_id, working_directory, shpool_context.clone(), created_at.is_some(), cx,
-+        );
          let workspace = self.workspace.clone();
          let workspace_id = self.workspace_id;
          let project = self.project.downgrade();
  
 -        cx.spawn_in(window, async move |this, cx| {
 -            let terminal = match terminal_task.await {
-+        let spawn_project = self.project.clone();
-+        let spawn_workspace = workspace.clone();
-+        let mut recovery_metadata = TerminalThreadMetadata {
-+            shpool_context,
-+            terminal_id,
-+            title: initial_title.clone().unwrap_or_else(|| "Terminal".into()),
-+            custom_title: custom_title.clone(),
-+            created_at: created_at.unwrap_or_else(Utc::now),
-+            worktree_paths: self.project.read(cx).worktree_paths(cx),
-+            remote_connection: self.project.read(cx).remote_connection_options(cx).cloned(),
-+            working_directory: terminal_working_directory.clone(),
-+        };
-+        let recovery_created_at = recovery_metadata.created_at;
-+        let mut window_cx = window.to_async(cx);
-+        cx.spawn(async move |this, cx| {
-+            let result = terminal_task.await;
-+            let closed = cx.update(|cx| {
-+                let store = TerminalThreadMetadataStore::try_global(cx);
-+                if let Some(context) = spawn_project.read(cx)
-+                    .persistent_terminal_context(&terminal_id.session_name()).cloned()
-+                {
-+                    recovery_metadata.shpool_context = Some(context);
-+                }
-+                let context = recovery_metadata.shpool_context.clone();
-+                if result.as_ref().is_ok_and(|terminal| terminal.session != PersistentSession::Unavailable) {
-+                    if let Some(store) = &store {
-+                        store.update(cx, |store, cx| store.retain_created_session(recovery_metadata, cx));
-+                    }
-+                }
-+                if let Some((store, context)) = store.as_ref().zip(context) {
-+                    store.update(cx, |store, cx| {
-+                        store.remember_shpool_context(terminal_id, context,
-+                            spawn_project.read(cx).remote_connection_options(cx).cloned(), cx);
-+                    });
-+                }
-+                let closed = this.update(cx, |this, cx| {
-+                    let closed = this.closed_terminal_spawns.remove(&terminal_id);
-+                    if closed {
-+                        this.pending_terminal_spawns.remove(&terminal_id);
-+                        cx.notify();
-+                    }
-+                    closed
-+                }).unwrap_or_else(|_| store.as_ref().is_some_and(|store| {
-+                    store.read(cx).is_intentionally_closing(terminal_id)
-+                }));
-+                if closed {
-+                    let no_session = result.as_ref().is_ok_and(|terminal| {
-+                        terminal.session == PersistentSession::Unavailable
-+                    }) && store.as_ref().is_some_and(|store| store.read(cx).entry(terminal_id).is_none());
-+                    if no_session {
-+                        if let Some(store) = store {
-+                            store.update(cx, |store, cx| store.complete_intentional_close(terminal_id, true, cx));
-+                        }
-+                    } else {
-+                        kill_persistent_terminal_session_and_delete_metadata(
-+                            spawn_project, spawn_workspace, terminal_id, true, cx,
-+                        );
-+                    }
-+                }
-+                closed
-+            });
-+            if closed { return anyhow::Ok(()); }
-+            let PersistentTerminal { terminal, session } = match result {
-                 Ok(terminal) => terminal,
-                 Err(error) => {
+-                Ok(terminal) => terminal,
+-                Err(error) => {
 -                    log::error!("failed to spawn agent panel terminal: {error:#}");
 -                    workspace
 -                        .update(cx, |workspace, cx| workspace.show_error(error, cx))
@@ -691,8 +739,107 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 -                    this.update(cx, |this, cx| {
 -                        if this.pending_terminal_spawn == Some(terminal_id) {
 -                            this.pending_terminal_spawn = None;
--                            cx.notify();
++        let recovery_metadata = TerminalThreadMetadata {
++            shpool_context,
++            terminal_id,
++            title: initial_title.clone().unwrap_or_else(|| "Terminal".into()),
++            custom_title: custom_title.clone(),
++            created_at: created_at.unwrap_or_else(Utc::now),
++            worktree_paths,
++            remote_connection: self.project.read(cx).remote_connection_options(cx).cloned(),
++            working_directory: terminal_working_directory.clone(),
++        };
++        let recovery_created_at = recovery_metadata.created_at;
++        let store = TerminalThreadMetadataStore::try_global(cx);
++        if store.as_ref().is_some_and(|store| {
++            !store.update(cx, |store, cx| {
++                store.begin_shpool_operation(terminal_id, cx)
++            })
++        }) {
++            self.pending_terminal_spawns.remove(&terminal_id);
++            return;
++        }
++        let terminal_task = self.create_terminal_shell(
++            recovery_metadata,
++            created_at.is_some(),
++            restart,
++            store.clone(),
++            cx,
++        );
++        let mut window_cx = window.to_async(cx);
++        cx.spawn(async move |this, cx| {
++            let result = terminal_task.await;
++            let selection_and_focus = |panel: &mut Self,
++                                       workspace: &WeakEntity<Workspace>,
++                                       window: &Window,
++                                       cx: &App| {
++                let active_workspace = workspace
++                    .read_with(cx, |workspace, _| workspace.is_active_in_window())
++                    .unwrap_or(false);
++                if let Some(selection) = panel
++                    .sidebar_terminal_selection
++                    .take_if(|selection| selection.terminal_id == terminal_id)
++                {
++                    if active_workspace
++                        && selection.focus_generation.is_some_and(|generation| {
++                            window.focus_generation() != generation
++                        })
++                    {
++                        return (TerminalSelectMode::Never, false);
++                    }
++                    return (
++                        TerminalSelectMode::Always,
++                        active_workspace && selection.focus_generation.is_some(),
++                    );
++                }
++                if select_mode == TerminalSelectMode::IfUninitialized
++                    && panel.sidebar_terminal_selection.is_some()
++                {
++                    return (TerminalSelectMode::Never, false);
++                }
++                (select_mode, focus && active_workspace)
++            };
++            let closed = cx.update(|cx| {
++                if let Some(store) = &store {
++                    store.update(cx, |store, cx| store.end_shpool_operation(terminal_id, cx));
++                }
++                let locally_closed = this
++                    .update(cx, |this, cx| {
++                        let closed = this.closed_terminal_spawns.remove(&terminal_id).is_some();
++                        if closed {
+                             cx.notify();
+                         }
++                        closed
+                     })
+-                    .log_err();
++                    .unwrap_or(false);
++                let closing = locally_closed
++                    || store
++                        .as_ref()
++                        .is_some_and(|store| store.read(cx).is_intentionally_closing(terminal_id));
++                if closing && !locally_closed {
++                    this.update(cx, |this, cx| {
++                        this.pending_terminal_spawns.remove(&terminal_id);
++                        cx.notify();
++                    })
++                    .ok();
++                }
++                closing
++            });
++            if closed {
++                this
++                    .update(cx, |this, _| {
++                        this.sidebar_terminal_selection
++                            .take_if(|selection| selection.terminal_id == terminal_id);
++                    })
++                    .ok();
++                return anyhow::Ok(());
++            }
++            let PersistentTerminal { terminal, session } = match result {
++                Ok(terminal) => terminal,
++                Err(error) => {
 +                    let displayed = this.update_in(&mut window_cx, |this, window, cx| {
++                        let (select_mode, _) = selection_and_focus(this, &workspace, window, cx);
 +                        this.pending_terminal_spawns.remove(&terminal_id);
 +                        cx.notify();
 +                        log::error!("failed to spawn agent panel terminal: {error:#}");
@@ -726,9 +873,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                            workspace
 +                                .update(cx, |workspace, cx| workspace.show_error(error, cx))
 +                                .log_err();
-                         }
--                    })
--                    .log_err();
++                        }
 +
 +                        let is_restore = created_at.is_some()
 +                            || TerminalThreadMetadataStore::try_global(cx)
@@ -773,6 +918,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                        }
 +                        if let Some(terminal) = this.terminals.get_mut(&terminal_id) {
 +                            terminal.exited = true;
++                            terminal.startup_failed = true;
 +                        }
 +                        cx.emit(AgentPanelEvent::EntryChanged);
 +                        cx.notify();
@@ -797,12 +943,13 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                created_at
 +            };
 +            let displayed = this.update_in(&mut window_cx, |this, window, cx| {
++                let (select_mode, focus) = selection_and_focus(this, &workspace, window, cx);
 +                this.pending_terminal_spawns.remove(&terminal_id);
 +                cx.notify();
                  let terminal_for_init_command = terminal.clone();
                  let terminal_view = cx.new(|cx| {
                      let mut view =
-@@ -2095,14 +2468,22 @@ impl AgentPanel {
+@@ -2095,14 +2577,22 @@ impl AgentPanel {
                      custom_title,
                      initial_title,
                      created_at,
@@ -827,71 +974,243 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              anyhow::Ok(())
          })
          .detach_and_log_err(cx);
-@@ -2110,25 +2491,91 @@ impl AgentPanel {
+@@ -2110,25 +2600,257 @@ impl AgentPanel {
  
      fn create_terminal_shell(
          &mut self,
-+        terminal_id: TerminalId,
-         working_directory: Option<PathBuf>,
-+        context: Option<project::terminals::ShpoolSessionContext>,
+-        working_directory: Option<PathBuf>,
++        proposed: TerminalThreadMetadata,
 +        restoring_existing: bool,
++        restart: bool,
++        store: Option<Entity<TerminalThreadMetadataStore>>,
          cx: &mut Context<Self>,
 -    ) -> Task<Result<Entity<terminal::Terminal>>> {
-+    ) -> Task<Result<PersistentTerminal>> {
-+        let store = TerminalThreadMetadataStore::try_global(cx);
-+        let saved = store.as_ref().and_then(|store| store.read(cx).entry(terminal_id).cloned());
-+        let stored_context = saved.as_ref().and_then(|metadata| metadata.shpool_context.clone());
-+        if context.as_ref().zip(stored_context.as_ref()).is_some_and(|(left, right)| left != right) {
-+            return Task::ready(Err(anyhow::anyhow!("saved terminal daemon context changed")));
-+        }
-+        let context = stored_context.or(context);
-+        let restoring_existing = restoring_existing || saved.is_some();
-+        let remote_connection = self.project.read(cx).remote_connection_options(cx).cloned();
-+        let reserve_context = store.map(|store| -> project::terminals::ShpoolContextReservation {
-+            Box::new(move |context, cx| {
-+                store.update(cx, |store, cx| store.reserve_shpool_context(
-+                    terminal_id, context.clone(), remote_connection, cx,
-+                ))
-+            })
-+        });
-         // A real shell ties the spawn's timing to the host, so a test that needs
+-        // A real shell ties the spawn's timing to the host, so a test that needs
 -        // to observe the panel mid-spawn installs a gate and gets a display-only
 -        // terminal when it releases it.
-+        // to observe the panel mid-spawn installs a gate to pause before calling
-+        // project.create_persistent_terminal_shell.
++    ) -> Task<Result<PersistentTerminal>> {
++        let terminal_id = proposed.terminal_id;
++        let bounds = self.laid_out_terminal_bounds(Some(terminal_id), cx);
++        let project = self.project.clone();
          #[cfg(test)]
-         if let Some(gate) = self.test_terminal_spawn_gate.take() {
+-        if let Some(gate) = self.test_terminal_spawn_gate.take() {
 -            return cx.spawn(async move |this, cx| {
-+            let session_name = terminal_id.session_name();
-+            let bounds = self.laid_out_terminal_bounds(Some(terminal_id), cx);
-+            let project = self.project.clone();
-+            return cx.spawn(async move |_this, cx| {
++        let gate = self.test_terminal_spawn_gate.take();
++        cx.spawn(async move |_this, cx| {
++            #[cfg(test)]
++            if let Some(gate) = gate {
                  gate.await.ok();
 -                this.update(cx, |this, cx| this.build_display_only_terminal(cx))
-+                let shell_task = cx.update(|cx| {
+-            });
+-        }
++            }
++            let cwd = proposed.working_directory.clone();
++            let Some(store) = store else {
++                anyhow::ensure!(
++                    !restoring_existing,
++                    "terminal metadata store is unavailable"
++                );
++                return cx
++                    .update(|cx| {
++                        project.update(cx, |project, cx| {
++                            project.create_unmanaged_persistent_terminal(cwd, bounds, cx)
++                        })
++                    })
++                    .await;
++            };
++            cx.update(|cx| store.read(cx).reload_task()).await;
++            let (saved, active) = cx.update(|cx| {
++                let store = store.read(cx);
++                store.ensure_terminal_metadata_available(terminal_id)?;
++                Ok((
++                    store.entry(terminal_id).cloned(),
++                    store.reservation_for(terminal_id).cloned(),
++                ))
++            })?;
++            let restoring_existing = restoring_existing || saved.is_some();
++            let metadata = saved.unwrap_or(proposed);
++            let route = active
++                .as_ref()
++                .map(|reservation| reservation.remote_connection.as_ref())
++                .unwrap_or(metadata.remote_connection.as_ref());
++            anyhow::ensure!(cx.update(|cx| same_terminal_remote_connection(
++                project.read(cx).remote_connection_options(cx), route,
++            )), "saved terminal belongs to another remote route");
+ 
+-        self.project.update(cx, |project, cx| {
+-            project.create_terminal_shell(working_directory, cx)
++            let mut replace = None;
++            let mut verified_absent = None;
++            if restoring_existing {
++                let (physical_id, context) = match &active {
++                    Some(active) => (active.physical_id, Some(active.context.clone())),
++                    None => (terminal_id, metadata.shpool_context.clone()),
++                };
++                let name = physical_id.session_name();
++                let observed = cx
++                    .update(|cx| {
++                        project.update(cx, |project, cx| {
++                            project.probe_persistent_terminal_shpool(
++                                cwd.clone(),
++                                context.clone(),
++                                false,
++                                cx,
++                            )
++                        })
++                    })
++                    .await;
++                if let Ok(Some(probe)) = &observed
++                    && probe.sessions.contains(&name)
++                {
++                    let context = probe.session_context()?;
++                    if let Some(active) = &active {
++                        if !active.ready {
++                            cx.update(|cx| {
++                                store.update(cx, |store, cx| {
++                                    store.acknowledge_shpool_session(terminal_id, physical_id, cx)
++                                })
++                            })
++                            .await?;
++                        }
++                    } else {
++                        cx.update(|cx| {
++                            store.update(cx, |store, cx| {
++                                store.enroll_legacy_shpool_session(
++                                    metadata.clone(),
++                                    context.clone(),
++                                    cx,
++                                )
++                            })
++                        })
++                        .await?;
++                    }
++                    return cx
++                        .update(|cx| {
++                            project.update(cx, |project, cx| {
++                                project.attach_shpool_terminal_generation(
++                                    cwd, name, bounds, context, cx,
++                                )
++                            })
++                        })
++                        .await;
++                }
++                if !restart {
++                    observed?;
++                    anyhow::bail!(
++                        "saved terminal session could not be located; its record has been kept"
++                    );
++                }
++                if let Some(active) = active {
++                    replace = Some(active.physical_id);
++                    if active.ready && matches!(observed, Ok(Some(_))) {
++                        verified_absent = replace;
++                    }
++                } else {
++                    let context = context.context("original legacy shpool daemon is unknown")?;
++                    observed?.context("original legacy shpool daemon is unavailable")?;
++                    // Only the pinned daemon can prove the old name absent.
++                    cx.update(|cx| {
++                        store.update(cx, |store, cx| {
++                            store.enroll_legacy_shpool_session(metadata.clone(), context, cx)
++                        })
++                    })
++                    .await?;
++                    replace = Some(terminal_id);
++                    verified_absent = replace;
++                }
++            }
++
++            let probe = cx
++                .update(|cx| {
 +                    project.update(cx, |project, cx| {
-+                        project.create_persistent_terminal_shell_with_reservation(
-+                            working_directory,
-+                            session_name,
++                        project.probe_persistent_terminal_shpool(cwd.clone(), None, true, cx)
++                    })
++                })
++                .await?;
++            let Some(probe) = probe else {
++                anyhow::ensure!(
++                    !restoring_existing,
++                    "no shpool daemon is available for a replacement terminal"
++                );
++                return cx
++                    .update(|cx| {
++                        project.update(cx, |project, cx| {
++                            project.create_unmanaged_persistent_terminal(cwd, bounds, cx)
++                        })
++                    })
++                    .await;
++            };
++            let context = probe.session_context()?;
++            let physical_id = TerminalId::new();
++            cx.update(|cx| {
++                store.update(cx, |store, cx| {
++                    store.reserve_shpool_session(
++                        metadata,
++                        physical_id,
++                        context.clone(),
++                        replace,
++                        cx,
++                    )
++                })
++            })
++            .await?;
++            let name = physical_id.session_name();
++            let creation = cx
++                .update(|cx| {
++                    project.update(cx, |project, cx| {
++                        project.create_shpool_terminal_generation(
++                            cwd.clone(),
++                            name.clone(),
 +                            bounds,
-+                            context,
-+                            restoring_existing,
-+                            reserve_context,
++                            context.clone(),
 +                            cx,
 +                        )
 +                    })
-+                });
-+                shell_task.await
-             });
-         }
- 
-+        let session_name = terminal_id.session_name();
-+        let bounds = self.laid_out_terminal_bounds(Some(terminal_id), cx);
-         self.project.update(cx, |project, cx| {
--            project.create_terminal_shell(working_directory, cx)
-+            project.create_persistent_terminal_shell_with_reservation(
-+                working_directory, session_name, bounds, context, restoring_existing, reserve_context, cx,
-+            )
++                })
++                .await;
++            match creation {
++                Ok(()) => {}
++                Err(ShpoolCreationError::PossiblyDispatched(error)) => return Err(error),
++                Err(ShpoolCreationError::NotDispatched(error)) => {
++                    cx.update(|cx| {
++                        store.update(cx, |store, cx| {
++                            store.cancel_undispatched_shpool_session(
++                                terminal_id, physical_id, replace, cx,
++                            )
++                        })
++                    })
++                    .await
++                    .with_context(|| {
++                        format!("shpool creation failed before dispatch ({error:#}); could not clear the reservation")
++                    })?;
++                    return Err(error);
++                }
++            }
++            cx.update(|cx| {
++                store.update(cx, |store, cx| {
++                    store.acknowledge_shpool_session(terminal_id, physical_id, cx)
++                })
++            })
++            .await?;
++            if let Some(old) = verified_absent {
++                // A cleanup failure must retain the old identity and leave the new shell usable.
++                cx.update(|cx| {
++                    store.update(cx, |store, cx| {
++                        store.forget_shpool_session(terminal_id, old, cx)
++                    })
++                })
++                .await
++                .log_err();
++            }
++            let mut terminal = cx
++                .update(|cx| {
++                    project.update(cx, |project, cx| {
++                        project.attach_shpool_terminal_generation(cwd, name, bounds, context, cx)
++                    })
++                })
++                .await?;
++            terminal.session = PersistentSession::Created;
++            Ok(terminal)
          })
      }
  
@@ -925,7 +1244,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      fn terminal_init_command(run_init_command: bool, cx: &App) -> Option<String> {
          run_init_command
              .then(|| AgentSettings::get_global(cx).terminal_init_command.clone())
-@@ -2200,7 +2647,8 @@ impl AgentPanel {
+@@ -2200,7 +2922,8 @@ impl AgentPanel {
          custom_title: Option<SharedString>,
          initial_title: Option<SharedString>,
          created_at: Option<DateTime<Utc>>,
@@ -935,7 +1254,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          focus: bool,
          source: AgentThreadSource,
          window: &mut Window,
-@@ -2234,8 +2682,13 @@ impl AgentPanel {
+@@ -2234,8 +2957,13 @@ impl AgentPanel {
                      this.report_terminal_program(terminal_id, source, cx);
                  }
                  TerminalEvent::Bell => this.mark_terminal_notification(terminal_id, window, cx),
@@ -950,7 +1269,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                  }
                  TerminalEvent::BlinkChanged(_)
                  | TerminalEvent::OutputReplaced
-@@ -2257,28 +2710,71 @@ impl AgentPanel {
+@@ -2257,28 +2985,75 @@ impl AgentPanel {
              last_known_terminal_title,
              last_observed_program: None,
              working_directory,
@@ -958,6 +1277,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              created_at: created_at.unwrap_or_else(Utc::now),
              has_notification: false,
 +            exited: false,
++            startup_failed: false,
              search_bar: None,
              notification_windows: Vec::new(),
              notification_subscriptions: Vec::new(),
@@ -991,6 +1311,9 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        };
 +        if should_select {
              self.set_base_view(BaseView::Terminal { terminal_id }, focus, window, cx);
++        } else if self.active_terminal_id() == Some(terminal_id) {
++            // An automatic restart can replace the selected view without changing selection.
++            self.refresh_base_view_subscriptions(window, cx);
          }
          cx.emit(AgentPanelEvent::EntryChanged);
          cx.notify();
@@ -1025,7 +1348,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      pub fn activate_terminal(
          &mut self,
          terminal_id: TerminalId,
-@@ -2319,6 +2815,27 @@ impl AgentPanel {
+@@ -2319,6 +3094,115 @@ impl AgentPanel {
          self.close_terminal_internal(terminal_id, false, window, cx);
      }
  
@@ -1035,6 +1358,94 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                || TerminalThreadMetadataStore::try_global(cx)
 +                    .map_or(true, |store| store.read(cx).entry(terminal_id).is_some())
 +        })
++    }
++
++    pub fn has_live_or_pending_terminal(&self, terminal_id: TerminalId, cx: &App) -> bool {
++        self.is_terminal_spawn_pending(terminal_id)
++            || self.has_terminal(terminal_id) && !self.terminal_has_exited(terminal_id, cx)
++    }
++
++    pub fn has_live_nonpersistent_terminal(
++        &self,
++        except_terminal_id: Option<TerminalId>,
++        cx: &App,
++    ) -> bool {
++        self.live_nonpersistent_terminals(except_terminal_id, cx)
++            .next()
++            .is_some()
++    }
++
++    /// Includes terminal startups that have not published metadata yet.
++    pub fn has_live_terminal_for_worktree(
++        &self,
++        path: &std::path::Path,
++        except_terminal_id: Option<TerminalId>,
++        cx: &App,
++    ) -> bool {
++        let project = self.project.read(cx);
++        let path_style = project.path_style(cx);
++        if self
++            .pending_terminal_spawns
++            .iter()
++            .chain(&self.closed_terminal_spawns)
++            .any(|(&id, paths)| {
++                Some(id) != except_terminal_id
++                    && (paths
++                        .working_directory
++                        .as_ref()
++                        .is_some_and(|cwd| path_style.starts_with(cwd, path))
++                        || paths
++                            .folder_paths
++                            .paths()
++                            .iter()
++                            .any(|root| path_style.starts_with(root, path)))
++            })
++        {
++            return true;
++        }
++        self.live_nonpersistent_terminals(except_terminal_id, cx)
++            .any(|terminal| {
++                if let Some(cwd) = terminal
++                    .view
++                    .read(cx)
++                    .terminal()
++                    .read(cx)
++                    .working_directory()
++                    .or_else(|| terminal.working_directory.clone())
++                {
++                    path_style.starts_with(&cwd, path)
++                } else {
++                    project
++                        .worktree_paths(cx)
++                        .folder_path_list()
++                        .ordered_paths()
++                        .any(|root| path_style.starts_with(root, path))
++                }
++            })
++    }
++
++    fn live_nonpersistent_terminals<'a>(
++        &'a self,
++        except_terminal_id: Option<TerminalId>,
++        cx: &'a App,
++    ) -> impl Iterator<Item = &'a AgentTerminal> {
++        self.terminals.iter().filter_map(move |(&id, terminal)| {
++            (!terminal.persistent
++                && Some(id) != except_terminal_id
++                && !self.terminal_has_exited(id, cx))
++                .then_some(terminal)
++        })
++    }
++
++    pub fn discard_forgotten_terminal(
++        &mut self,
++        terminal_id: TerminalId,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if !self.has_live_or_pending_terminal(terminal_id, cx) && self.has_terminal(terminal_id) {
++            self.remove_terminal_view(terminal_id, false, window, cx);
++        }
 +    }
 +
 +    pub fn close_terminal_after_session_kill(
@@ -1053,7 +1464,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      fn close_terminal_internal(
          &mut self,
          terminal_id: TerminalId,
-@@ -2326,20 +2843,46 @@ impl AgentPanel {
+@@ -2326,20 +3210,70 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1064,37 +1475,61 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 -        }
 -        self.dismiss_terminal_notifications(terminal_id, cx);
 -        if self.terminals.remove(&terminal_id).is_none() {
--            return;
--        }
--        if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
-+        if self.is_terminal_spawn_pending(terminal_id) {
-+            if !self.closed_terminal_spawns.contains(&terminal_id) {
-+                let owns_close = TerminalThreadMetadataStore::try_global(cx).map_or(true, |store| {
-+                    store.update(cx, |store, _| store.begin_intentional_close(terminal_id))
-+                });
-+                if !owns_close {
-+                    // A sidebar close already owns this startup and will wait
-+                    // for its result; do not dispatch a second close operation.
-+                    return;
-+                }
-+            }
-+            self.pending_terminal_spawns.remove(&terminal_id);
-+            self.closed_terminal_spawns.insert(terminal_id);
-+        } else if self.terminal_session_may_exist(terminal_id, cx).unwrap_or(true) {
-+            kill_persistent_terminal_session_and_delete_metadata(
-+                self.project.clone(),
-+                self.workspace.clone(),
-+                terminal_id,
-+                false,
-+                cx,
-+            );
-+        } else if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
-             store.update(cx, |store, cx| {
--                store.delete(terminal_id, cx);
-+                store.complete_intentional_close(terminal_id, true, cx);
-             });
++        let store = TerminalThreadMetadataStore::try_global(cx);
++        if store.as_ref().is_some_and(|store| {
++            !store.update(cx, |store, _| store.begin_intentional_close(terminal_id))
++        }) {
+             return;
          }
-+        self.remove_terminal_view(terminal_id, activate_draft_after_close, window, cx);
+-        if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
+-            store.update(cx, |store, cx| {
+-                store.delete(terminal_id, cx);
+-            });
++        if let Some(paths) = self.pending_terminal_spawns.remove(&terminal_id) {
++            self.closed_terminal_spawns.insert(terminal_id, paths);
+         }
++        if self.terminal_session_may_exist(terminal_id, cx) == Some(false)
++            && !self.is_terminal_spawn_pending(terminal_id)
++        {
++            if let Some(store) = &store {
++                store.update(cx, |store, cx| {
++                    store.complete_intentional_close(terminal_id, true, cx)
++                });
++            }
++            self.remove_terminal_view(terminal_id, activate_draft_after_close, window, cx);
++            return;
++        }
++        let kill = Self::kill_terminal_session(self.project.clone(), terminal_id, cx);
++        let workspace = self.workspace.clone();
++        let mut window_cx = window.to_async(cx);
++        cx.spawn(async move |this, cx| {
++            let result = kill.await;
++            cx.update(|cx| {
++                if let Some(store) = &store {
++                    store.update(cx, |store, cx| {
++                        store.complete_intentional_close(terminal_id, result.is_ok(), cx);
++                    });
++                }
++                if let Err(error) = &result {
++                    log::error!("failed to kill persistent terminal session for terminal {terminal_id}: {error:#}");
++                    workspace.update(cx, |workspace, cx| {
++                        workspace.show_toast(
++                            workspace::Toast::new(
++                                workspace::notifications::NotificationId::unique::<CloseTerminalErrorToast>(),
++                                format!("Failed to stop terminal session {terminal_id}; close it again to retry"),
++                            ).autohide(),
++                            cx,
++                        );
++                    }).ok();
++                }
++            });
++            if result.is_ok() {
++                this.update_in(&mut window_cx, |this, window, cx| {
++                    this.close_terminal_after_session_kill(terminal_id, activate_draft_after_close, window, cx);
++                }).ok();
++            }
++            anyhow::Ok(())
++        }).detach_and_log_err(cx);
 +    }
 +
 +    fn remove_terminal_view(
@@ -1111,7 +1546,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          if was_active {
              self.base_view = BaseView::Uninitialized;
              self.refresh_base_view_subscriptions(window, cx);
-@@ -2352,14 +2895,130 @@ impl AgentPanel {
+@@ -2352,16 +3286,158 @@ impl AgentPanel {
          cx.notify();
      }
  
@@ -1165,10 +1600,8 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          &mut self,
          terminal_id: TerminalId,
 +        window: &mut Window,
-         cx: &mut Context<Self>,
-     ) {
--        if let Some(metadata) = self.terminal_metadata(terminal_id, cx) {
--            cx.emit(AgentPanelEvent::TerminalCloseRequested { metadata });
++        cx: &mut Context<Self>,
++    ) {
 +        let is_persistent = match self.terminals.get_mut(&terminal_id) {
 +            Some(terminal) => {
 +                terminal.exited = true;
@@ -1177,9 +1610,8 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +            None => return,
 +        };
 +        if is_persistent && self.pending_reconnect_restart.remove(&terminal_id) {
-+            let is_active = self.active_terminal_id() == Some(terminal_id);
-+            self.restart_terminal(terminal_id, is_active, false, window, cx);
-         }
++            self.restore_terminal_after_reconnect(terminal_id, window, cx);
++        }
 +        // ProcessExited reports completion. CloseTerminal separately carries
 +        // the native HideStrategy decision, including failed task output.
 +        cx.emit(AgentPanelEvent::EntryChanged);
@@ -1192,8 +1624,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        })
 +    }
 +
-+    /// Starts a finished terminal thread again under the same id: it reattaches
-+    /// to its shpool session, or starts a new shell in its last directory.
++    /// An explicit restart may create a new physical shell for the same row.
 +    fn restart_terminal(
 +        &mut self,
 +        terminal_id: TerminalId,
@@ -1205,10 +1636,15 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        let Some(metadata) = self.terminal_metadata(terminal_id, cx) else {
 +            return;
 +        };
-+        self.restore_terminal_with_select(
++        self.restore_terminal_with_intent(
 +            metadata,
-+            select,
++            if select {
++                TerminalSelectMode::Always
++            } else {
++                TerminalSelectMode::Never
++            },
 +            focus,
++            true,
 +            AgentThreadSource::AgentPanel,
 +            None,
 +            window,
@@ -1216,6 +1652,26 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        );
 +    }
 +
++    fn restore_terminal_after_reconnect(
++        &mut self,
++        terminal_id: TerminalId,
++        window: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
+         if let Some(metadata) = self.terminal_metadata(terminal_id, cx) {
+-            cx.emit(AgentPanelEvent::TerminalCloseRequested { metadata });
++            self.restore_terminal_with_select(
++                metadata,
++                false,
++                false,
++                AgentThreadSource::AgentPanel,
++                None,
++                window,
++                cx,
++            );
+         }
+     }
+ 
 +    fn render_exited_terminal_bar(
 +        &self,
 +        terminal_id: TerminalId,
@@ -1231,7 +1687,11 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +            .border_color(cx.theme().colors().border_variant)
 +            .bg(cx.theme().colors().toolbar_background)
 +            .child(
-+                Label::new("Process exited. Press Enter to restart.")
++                Label::new(if self.terminals.get(&terminal_id).is_some_and(|terminal| terminal.startup_failed) {
++                    "Session could not be attached. Restart may leave the previous shell running."
++                } else {
++                    "Process exited. Press Enter to restart."
++                })
 +                    .size(LabelSize::Small)
 +                    .color(Color::Muted),
 +            )
@@ -1242,10 +1702,12 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                        this.restart_terminal(terminal_id, true, true, window, cx);
 +                    })),
 +            )
-     }
- 
++    }
++
      fn emit_terminal_thread_started(
-@@ -2399,6 +3058,87 @@ impl AgentPanel {
+         &self,
+         terminal_id: TerminalId,
+@@ -2399,6 +3475,85 @@ impl AgentPanel {
          }
      }
  
@@ -1304,17 +1766,15 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +    }
 +
 +    fn handle_remote_reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-+        let active_terminal = self.active_terminal_id();
 +        let terminal_ids: Vec<TerminalId> = self
 +            .terminals
 +            .iter()
 +            .filter_map(|(terminal_id, terminal)| terminal.persistent.then_some(*terminal_id))
 +            .collect();
 +        for terminal_id in terminal_ids {
-+            let is_active = active_terminal == Some(terminal_id);
 +            if self.terminal_has_exited(terminal_id, cx) {
 +                self.pending_reconnect_restart.remove(&terminal_id);
-+                self.restart_terminal(terminal_id, is_active, false, window, cx);
++                self.restore_terminal_after_reconnect(terminal_id, window, cx);
 +            } else {
 +                self.pending_reconnect_restart.insert(terminal_id);
 +            }
@@ -1333,7 +1793,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      fn persist_all_terminal_metadata(&self, cx: &mut Context<Self>) {
          let terminal_ids = self.terminals.keys().copied().collect::<Vec<_>>();
          for terminal_id in terminal_ids {
-@@ -2422,21 +3162,57 @@ impl AgentPanel {
+@@ -2422,21 +3577,57 @@ impl AgentPanel {
          &self,
          terminal_id: TerminalId,
          cx: &App,
@@ -1394,7 +1854,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      pub fn restore_terminal(
          &mut self,
          metadata: TerminalThreadMetadata,
-@@ -2446,12 +3222,74 @@ impl AgentPanel {
+@@ -2446,12 +3637,110 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1439,10 +1899,43 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
 +    ) {
-+        if TerminalThreadMetadataStore::try_global(cx).is_some_and(|store| {
-+            store.read(cx).is_restore_blocked(metadata.terminal_id)
-+        }) || self.is_terminal_spawn_pending(metadata.terminal_id)
++        self.restore_terminal_with_intent(
++            metadata,
++            select_mode,
++            focus,
++            false,
++            source,
++            workspace,
++            window,
++            cx,
++        );
++    }
++
++    fn restore_terminal_with_intent(
++        &mut self,
++        metadata: TerminalThreadMetadata,
++        select_mode: TerminalSelectMode,
++        focus: bool,
++        restart: bool,
++        source: AgentThreadSource,
++        workspace: Option<&Workspace>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if TerminalThreadMetadataStore::try_global(cx)
++            .is_some_and(|store| store.read(cx).is_restore_blocked(metadata.terminal_id))
 +        {
++            return;
++        }
++        let select_from_sidebar =
++            source == AgentThreadSource::Sidebar && select_mode == TerminalSelectMode::Always;
++        if select_from_sidebar {
++            self.sidebar_terminal_selection = Some(SidebarTerminalSelection {
++                terminal_id: metadata.terminal_id,
++                focus_generation: focus.then(|| window.focus_generation()),
++            });
++        }
++        if self.is_terminal_spawn_pending(metadata.terminal_id) {
 +            return;
 +        }
 +        if self.has_terminal(metadata.terminal_id)
@@ -1465,23 +1958,34 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          }
  
          if !self.supports_terminal(cx) {
++            if select_from_sidebar {
++                self.sidebar_terminal_selection = None;
++            }
 +            if self.restored_active_terminal_id == Some(metadata.terminal_id) {
 +                self.restored_active_terminal_id = None;
 +            }
              return;
          }
  
-@@ -2463,7 +3301,8 @@ impl AgentPanel {
+@@ -2463,9 +3752,15 @@ impl AgentPanel {
              metadata.custom_title.clone(),
              initial_title,
              Some(metadata.created_at),
--            true,
 +            metadata.shpool_context.clone(),
-+            select_mode,
-             focus,
++            if select_from_sidebar {
++                TerminalSelectMode::Never
++            } else {
++                select_mode
++            },
++            focus && !select_from_sidebar,
              true,
+-            focus,
+-            true,
++            restart,
              source,
-@@ -2481,12 +3320,15 @@ impl AgentPanel {
+             window,
+             cx,
+@@ -2481,12 +3776,15 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1503,7 +2007,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      }
  
      fn terminal_restore_working_directory(
-@@ -3646,7 +4488,7 @@ impl AgentPanel {
+@@ -3646,7 +4944,7 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1512,9 +2016,11 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              return;
          }
  
-@@ -4351,6 +5193,10 @@ impl AgentPanel {
+@@ -4350,7 +5648,12 @@ impl AgentPanel {
+         window: &mut Window,
          cx: &mut Context<Self>,
      ) {
++        self.sidebar_terminal_selection = None;
          let old_view = std::mem::replace(&mut self.base_view, new_view);
 +        if !matches!(self.base_view, BaseView::Uninitialized) {
 +            self.restored_active_terminal_id = None;
@@ -1523,7 +2029,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          self.retain_running_thread(old_view, cx);
  
          if let BaseView::AgentThread { conversation_view } = &self.base_view {
-@@ -5178,15 +6024,25 @@ impl Panel for AgentPanel {
+@@ -5178,15 +6481,37 @@ impl Panel for AgentPanel {
  impl AgentPanel {
      fn ensure_thread_initialized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
          if matches!(self.base_view, BaseView::Uninitialized) {
@@ -1544,15 +2050,27 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              if self.should_create_terminal_for_new_entry(cx) {
                  let terminal_id = TerminalId::new();
 -                self.pending_terminal_spawn = Some(terminal_id);
-+                self.pending_terminal_spawns.insert(terminal_id);
++                self.pending_terminal_spawns.insert(
++                    terminal_id,
++                    TerminalSpawnPaths {
++                        // Choosing the working directory must wait until the workspace is off the stack.
++                        working_directory: None,
++                        folder_paths: self
++                            .project
++                            .read(cx)
++                            .worktree_paths(cx)
++                            .folder_path_list()
++                            .clone(),
++                    },
++                );
                  cx.defer_in(window, move |this, window, cx| {
                      if matches!(this.base_view, BaseView::Uninitialized)
 -                        && this.pending_terminal_spawn == Some(terminal_id)
-+                        && this.pending_terminal_spawns.contains(&terminal_id)
++                        && this.pending_terminal_spawns.contains_key(&terminal_id)
                          && this.should_create_terminal_for_new_entry(cx)
                      {
                          this.create_initial_terminal(
-@@ -5195,8 +6051,9 @@ impl AgentPanel {
+@@ -5195,8 +6520,16 @@ impl AgentPanel {
                              window,
                              cx,
                          );
@@ -1560,11 +2078,18 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 -                        this.pending_terminal_spawn = None;
 +                    } else {
 +                        this.pending_terminal_spawns.remove(&terminal_id);
++                        if this.closed_terminal_spawns.remove(&terminal_id).is_some()
++                            && let Some(store) = TerminalThreadMetadataStore::try_global(cx)
++                        {
++                            store.update(cx, |store, cx| {
++                                store.complete_intentional_close(terminal_id, true, cx);
++                            });
++                        }
 +                        cx.notify();
                      }
                  });
              } else {
-@@ -5213,9 +6070,7 @@ impl AgentPanel {
+@@ -5213,9 +6546,7 @@ impl AgentPanel {
          cx: &mut Context<Self>,
      ) {
          if !self.supports_terminal(cx) {
@@ -1575,7 +2100,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              return;
          }
          let working_directory = self.terminal_working_directory(None, cx);
-@@ -5237,7 +6092,8 @@ impl AgentPanel {
+@@ -5237,9 +6568,11 @@ impl AgentPanel {
              None,
              None,
              None,
@@ -1584,8 +2109,11 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +            TerminalSelectMode::Always,
              false,
              true,
++            false,
              source,
-@@ -5264,15 +6120,14 @@ impl AgentPanel {
+             window,
+             cx,
+@@ -5264,15 +6597,14 @@ impl AgentPanel {
              true,
              false,
              true,
@@ -1604,7 +2132,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          }
      }
  
-@@ -6251,7 +7106,9 @@ impl AgentPanel {
+@@ -6251,7 +7583,9 @@ impl AgentPanel {
                          .flex_none()
                          .gap_1()
                          .children(sandbox_status)
@@ -1615,7 +2143,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                          .child(full_screen_button)
                          .child(self.render_panel_options_menu(window, cx)),
                  )
-@@ -6503,6 +7360,16 @@ impl AgentPanel {
+@@ -6503,6 +7837,16 @@ impl AgentPanel {
          });
      }
  
@@ -1632,7 +2160,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      fn handle_dragged_terminal_tab(
          &mut self,
          tab: &DraggedTab,
-@@ -6531,6 +7398,11 @@ impl AgentPanel {
+@@ -6531,6 +7875,11 @@ impl AgentPanel {
              return true;
          }
  
@@ -1644,7 +2172,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          let (working_directory, custom_title, initial_title) = {
              let terminal_view = terminal_view.read(cx);
              let working_directory = terminal_view.terminal().read(cx).working_directory();
-@@ -6559,7 +7431,8 @@ impl AgentPanel {
+@@ -6559,7 +7908,8 @@ impl AgentPanel {
              custom_title,
              initial_title,
              None,
@@ -1654,7 +2182,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              true,
              AgentThreadSource::AgentPanel,
              window,
-@@ -6686,6 +7559,12 @@ impl Render for AgentPanel {
+@@ -6686,6 +8036,12 @@ impl Render for AgentPanel {
                          .active_terminal_id()
                          .and_then(|terminal_id| self.terminals.get(&terminal_id))
                          .and_then(|terminal| terminal.search_bar.clone());
@@ -1667,7 +2195,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                      let terminal_content = v_flex()
                          .size_full()
                          .when_some(search_bar, |this, search_bar| {
-@@ -6705,7 +7584,30 @@ impl Render for AgentPanel {
+@@ -6705,7 +8061,34 @@ impl Render for AgentPanel {
                                  )
                              })
                          })
@@ -1678,7 +2206,9 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                                move |this, action: &terminal_view::SendKeystroke, window, cx| {
 +                                    if action.keystroke() == "enter" {
 +                                        cx.stop_propagation();
-+                                        this.restart_terminal(terminal_id, true, true, window, cx);
++                                        if !this.terminals[&terminal_id].startup_failed {
++                                            this.restart_terminal(terminal_id, true, true, window, cx);
++                                        }
 +                                    } else {
 +                                        cx.propagate();
 +                                    }
@@ -1690,7 +2220,9 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                                        && !event.keystroke.modifiers.modified()
 +                                    {
 +                                        cx.stop_propagation();
-+                                        this.restart_terminal(terminal_id, true, true, window, cx);
++                                        if !this.terminals[&terminal_id].startup_failed {
++                                            this.restart_terminal(terminal_id, true, true, window, cx);
++                                        }
 +                                    }
 +                                },
 +                            ))
@@ -1699,7 +2231,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  
                      parent
                          .child(terminal_content)
-@@ -6865,6 +7767,18 @@ impl AgentPanel {
+@@ -6865,6 +8248,18 @@ impl AgentPanel {
          focus: bool,
          window: &mut Window,
          cx: &mut Context<Self>,
@@ -1718,7 +2250,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      ) -> Result<TerminalId> {
          let terminal_id = TerminalId::new();
          self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
-@@ -6877,6 +7791,7 @@ impl AgentPanel {
+@@ -6877,6 +8272,7 @@ impl AgentPanel {
              focus,
              focus,
              true,
@@ -1726,7 +2258,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              AgentThreadSource::AgentPanel,
              window,
              cx,
-@@ -6914,27 +7829,13 @@ impl AgentPanel {
+@@ -6914,27 +8310,13 @@ impl AgentPanel {
              true,
              focus,
              true,
@@ -1755,7 +2287,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      #[cfg(any(test, feature = "test-support"))]
      fn insert_display_only_terminal(
          &mut self,
-@@ -6946,11 +7847,19 @@ impl AgentPanel {
+@@ -6946,11 +8328,19 @@ impl AgentPanel {
          select: bool,
          focus: bool,
          run_init_command: bool,
@@ -1775,7 +2307,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          let terminal = self.build_display_only_terminal(cx);
          let terminal_for_init_command = terminal.clone();
          let terminal_view = cx.new(|cx| {
-@@ -6972,12 +7881,24 @@ impl AgentPanel {
+@@ -6972,12 +8362,24 @@ impl AgentPanel {
              custom_title,
              initial_title,
              created_at,
@@ -1801,7 +2333,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          Self::write_terminal_init_command(&terminal_for_init_command, init_command, cx);
          Ok(())
      }
-@@ -6996,6 +7917,21 @@ impl AgentPanel {
+@@ -6996,6 +8398,21 @@ impl AgentPanel {
          });
      }
  
@@ -1823,7 +2355,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      #[cfg(any(test, feature = "test-support"))]
      pub fn emit_test_terminal_close(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
          let Some(terminal_entity) = self
-@@ -7026,9 +7962,12 @@ mod tests {
+@@ -7026,9 +8443,12 @@ mod tests {
      use anyhow::{Result, anyhow};
      use feature_flags::FeatureFlagAppExt;
      use fs::FakeFs;
@@ -1837,7 +2369,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      use settings::{SettingsStore, WorkingDirectory};
      use std::any::Any;
  
-@@ -7617,6 +8556,7 @@ mod tests {
+@@ -7617,6 +9037,7 @@ mod tests {
          fs.insert_tree("/project", json!({ "file.txt": "" })).await;
          cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
          let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
@@ -1845,7 +2377,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  
          let multi_workspace =
              cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-@@ -7689,6 +8629,101 @@ mod tests {
+@@ -7689,6 +9110,101 @@ mod tests {
          });
      }
  
@@ -1947,7 +2479,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      #[gpui::test]
      async fn test_terminal_restore_working_directory_does_not_read_leased_workspace(
          cx: &mut TestAppContext,
-@@ -7738,6 +8773,7 @@ mod tests {
+@@ -7738,6 +9254,7 @@ mod tests {
          );
  
          let metadata = TerminalThreadMetadata {
@@ -1955,7 +2487,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              terminal_id: TerminalId::new(),
              title: "Dev Server".into(),
              custom_title: None,
-@@ -7745,7 +8781,6 @@ mod tests {
+@@ -7745,7 +9262,6 @@ mod tests {
              worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
              remote_connection: None,
              working_directory: None,
@@ -1963,16 +2495,22 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          };
          assert_eq!(metadata.working_directory, None);
  
-@@ -7766,7 +8801,7 @@ mod tests {
+@@ -7766,7 +9282,13 @@ mod tests {
  
          panel.update_in(&mut cx, |panel, window, cx| {
              panel.last_created_entry_kind = AgentPanelEntryKind::Terminal;
 -            panel.pending_terminal_spawn = Some(TerminalId::new());
-+            panel.pending_terminal_spawns.insert(TerminalId::new());
++            panel.pending_terminal_spawns.insert(
++                TerminalId::new(),
++                TerminalSpawnPaths {
++                    working_directory: None,
++                    folder_paths: PathList::default(),
++                },
++            );
              panel.set_active(true, window, cx);
          });
          for _ in 0..4 {
-@@ -7814,6 +8849,24 @@ mod tests {
+@@ -7814,6 +9336,24 @@ mod tests {
      #[gpui::test]
      async fn test_new_terminal_prevents_initial_terminal_creation(cx: &mut TestAppContext) {
          let (panel, mut cx) = setup_panel(cx).await;
@@ -1997,7 +2535,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
  
          let (terminal_landed, spawn_gate) = futures::channel::oneshot::channel::<()>();
  
-@@ -7824,8 +8877,9 @@ mod tests {
+@@ -7824,8 +9364,9 @@ mod tests {
          panel.update_in(&mut cx, |panel, window, cx| {
              panel.test_terminal_spawn_gate = Some(spawn_gate);
              panel.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
@@ -2008,7 +2546,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                  "a new terminal spawn should be marked pending until it lands"
              );
              panel.set_active(true, window, cx);
-@@ -7838,7 +8892,7 @@ mod tests {
+@@ -7838,7 +9379,7 @@ mod tests {
                  "no terminal should land while the spawn is held"
              );
              assert!(
@@ -2017,7 +2555,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                  "the in-flight spawn should still be pending after activation"
              );
          });
-@@ -7861,10 +8915,18 @@ mod tests {
+@@ -7861,10 +9402,18 @@ mod tests {
                  "the terminal that was spawned should be the active one"
              );
              assert!(
@@ -2037,7 +2575,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      }
  
      #[gpui::test]
-@@ -7877,6 +8939,7 @@ mod tests {
+@@ -7877,6 +9426,7 @@ mod tests {
          });
  
          let metadata = TerminalThreadMetadata {
@@ -2045,7 +2583,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              terminal_id: TerminalId::new(),
              title: "Restored Terminal".into(),
              custom_title: None,
-@@ -7886,7 +8949,6 @@ mod tests {
+@@ -7886,7 +9436,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2053,17 +2591,20 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          };
          let terminal_id = metadata.terminal_id;
          panel
-@@ -7974,7 +9036,8 @@ mod tests {
+@@ -7974,9 +9523,11 @@ mod tests {
                  None,
                  None,
                  None,
--                true,
 +                None,
 +                TerminalSelectMode::Always,
                  true,
                  true,
+-                true,
++                false,
                  AgentThreadSource::AgentPanel,
-@@ -8051,6 +9114,7 @@ mod tests {
+                 window,
+                 cx,
+@@ -8051,6 +9602,7 @@ mod tests {
          });
  
          let metadata = TerminalThreadMetadata {
@@ -2071,7 +2612,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              terminal_id: TerminalId::new(),
              title: "Restored Terminal".into(),
              custom_title: None,
-@@ -8060,7 +9124,6 @@ mod tests {
+@@ -8060,7 +9612,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2079,7 +2620,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          };
          panel
              .update_in(&mut cx, |panel, window, cx| {
-@@ -8102,7 +9165,9 @@ mod tests {
+@@ -8102,7 +9653,9 @@ mod tests {
          cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
          let project_a = Project::test(fs.clone(), [Path::new("/project-a")], cx).await;
@@ -2089,7 +2630,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          let multi_workspace =
              cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
          let multi_workspace_entity = multi_workspace.root(cx).unwrap();
-@@ -9737,6 +10802,7 @@ mod tests {
+@@ -9737,6 +11290,7 @@ mod tests {
                      true,
                      true,
                      false,
@@ -2097,7 +2638,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
                      AgentThreadSource::AgentPanel,
                      window,
                      cx,
-@@ -10089,6 +11155,331 @@ mod tests {
+@@ -10089,6 +11643,331 @@ mod tests {
          });
      }
  
@@ -2429,7 +2970,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
      #[gpui::test]
      async fn test_external_file_drop_on_thread_does_not_paste_into_later_terminal(
          cx: &mut TestAppContext,
-@@ -10488,6 +11879,7 @@ mod tests {
+@@ -10488,6 +12367,7 @@ mod tests {
          let terminal_id = TerminalId::new();
          let now = Utc::now();
          let metadata = TerminalThreadMetadata {
@@ -2437,7 +2978,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              terminal_id,
              title: "Persisted Shell Title".into(),
              custom_title: None,
-@@ -10497,7 +11889,6 @@ mod tests {
+@@ -10497,7 +12377,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2445,7 +2986,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -10540,6 +11931,7 @@ mod tests {
+@@ -10540,6 +12419,7 @@ mod tests {
          let terminal_id = TerminalId::new();
          let now = Utc::now();
          let metadata = TerminalThreadMetadata {
@@ -2453,7 +2994,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
              terminal_id,
              title: "Persisted Shell Title".into(),
              custom_title: None,
-@@ -10549,7 +11941,6 @@ mod tests {
+@@ -10549,7 +12429,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2461,7 +3002,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -14935,4 +16326,2703 @@ mod tests {
+@@ -14935,4 +16814,3077 @@ mod tests {
              );
          });
      }
@@ -2500,6 +3041,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +
 +        let terminal_id = TerminalId::new();
++        fake.add_session(terminal_id.session_name());
 +        let metadata = TerminalThreadMetadata {
 +            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
 +            terminal_id,
@@ -3083,6 +3625,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +
 +        let terminal_id = TerminalId::new();
++        fake.add_session(terminal_id.session_name());
 +        let metadata = TerminalThreadMetadata {
 +            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
 +            terminal_id,
@@ -3219,6 +3762,8 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +
 +        let t1 = TerminalId::new();
 +        let t2 = TerminalId::new();
++        fake.add_session(t1.session_name());
++        fake.add_session(t2.session_name());
 +        for &id in &[t1, t2] {
 +            let metadata = TerminalThreadMetadata {
 +                shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
@@ -3227,7 +3772,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                custom_title: None,
 +                created_at: Utc::now(),
 +                worktree_paths: WorktreePaths::default(),
-+                remote_connection: None,
++                remote_connection: project.read_with(cx, |project, cx| project.remote_connection_options(cx).cloned()),
 +                working_directory: None,
 +            };
 +            cx.update(|_, cx| {
@@ -3523,7 +4068,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        let fs = FakeFs::new(cx.executor());
 +        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 +        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-+        let _fake = project.update(cx, |p, _| p.enable_fake_shpool(&[]));
++        let fake = project.update(cx, |p, _| p.enable_fake_shpool(&[]));
 +
 +        let multi_workspace =
 +            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -3545,6 +4090,8 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +
 +        let t1 = TerminalId::new();
 +        let t2 = TerminalId::new();
++        fake.add_session(t1.session_name());
++        fake.add_session(t2.session_name());
 +        let m1 = TerminalThreadMetadata {
 +            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
 +            terminal_id: t1,
@@ -3631,7 +4178,16 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +        cx.run_until_parked();
 +
-+        panel.read_with(cx, |panel, _cx| {
++        let attachments = fake.attach_history();
++        assert_eq!(attachments.len(), 4);
++        let mut reattached = attachments[2..].to_vec();
++        reattached.sort();
++        let mut expected = [active_id.session_name(), background_id.session_name()];
++        expected.sort();
++        assert_eq!(reattached, expected);
++        panel.read_with(cx, |panel, cx| {
++            assert!(!panel.terminal_has_exited(active_id, cx));
++            assert!(!panel.terminal_has_exited(background_id, cx));
 +            assert_eq!(
 +                panel.active_terminal_id(),
 +                Some(active_id),
@@ -3654,6 +4210,63 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +    }
 +
 +    #[gpui::test]
++    async fn test_remote_reconnect_keeps_selection_changed_during_attach(cx: &mut TestAppContext) {
++        let (panel, mut cx) = setup_panel(cx).await;
++        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
++        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
++        let fake = project.update(&mut cx, |project, _| project.enable_fake_shpool(&[]));
++        let restarting = TerminalId::new();
++        fake.add_session(restarting.session_name());
++        let selection = TerminalId::new();
++        let old_view = panel.update_in(&mut cx, |panel, window, cx| {
++            for (terminal_id, select, persistent) in
++                [(restarting, true, true), (selection, false, false)]
++            {
++                panel
++                    .insert_display_only_terminal(
++                        terminal_id,
++                        None,
++                        None,
++                        None,
++                        None,
++                        select,
++                        false,
++                        false,
++                        persistent,
++                        AgentThreadSource::AgentPanel,
++                        window,
++                        cx,
++                    )
++                    .unwrap();
++            }
++            panel.terminals[&restarting].view.clone()
++        });
++        panel.update(&mut cx, |panel, cx| panel.emit_test_terminal_exit(restarting, cx));
++        cx.run_until_parked();
++
++        let (release, gate) = futures::channel::oneshot::channel();
++        panel.update_in(&mut cx, |panel, window, cx| {
++            assert_eq!(panel.active_terminal_id(), Some(restarting));
++            panel.test_terminal_spawn_gate = Some(gate);
++            panel.handle_remote_reconnected(window, cx);
++            assert!(panel.is_terminal_spawn_pending(restarting));
++            panel.activate_terminal(selection, true, window, cx);
++        });
++        cx.run_until_parked();
++        let focused = cx.update(|window, cx| window.focused(cx));
++        release.send(()).unwrap();
++        cx.run_until_parked();
++
++        assert_eq!(fake.attach_history(), vec![restarting.session_name()]);
++        assert_eq!(cx.update(|window, cx| window.focused(cx)), focused);
++        panel.read_with(&cx, |panel, cx| {
++            assert_eq!(panel.active_terminal_id(), Some(selection));
++            assert_ne!(panel.terminals[&restarting].view, old_view);
++            assert!(!panel.terminal_has_exited(restarting, cx));
++        });
++    }
++
++    #[gpui::test]
 +    async fn test_remote_reconnect_does_not_steal_focus_from_editor(cx: &mut TestAppContext) {
 +        let (panel, mut cx) = setup_panel(cx).await;
 +        cx.update(|_, cx| {
@@ -3663,7 +4276,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +            p.workspace.upgrade().expect("workspace should be present")
 +        });
 +        let project = panel.read_with(&cx, |p, _| p.project.clone());
-+        let _fake = project.update(&mut cx, |p, _| p.enable_fake_shpool(&[]));
++        let fake = project.update(&mut cx, |p, _| p.enable_fake_shpool(&[]));
 +
 +        // Add panel to workspace dock properly
 +        workspace.update_in(&mut cx, |workspace, window, cx| {
@@ -3705,6 +4318,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +
 +        // Create active terminal t1
 +        let t1 = TerminalId::new();
++        fake.add_session(t1.session_name());
 +        let metadata = TerminalThreadMetadata {
 +            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
 +            terminal_id: t1,
@@ -3754,6 +4368,8 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +        cx.run_until_parked();
 +
++        assert_eq!(fake.attach_history(), vec![t1.session_name(), t1.session_name()]);
++        assert!(!panel.read_with(&cx, |panel, cx| panel.terminal_has_exited(t1, cx)));
 +        // Editor must NOT lose focus to the panel / restarted terminal!
 +        cx.update(|window, cx| {
 +            assert!(
@@ -3784,6 +4400,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +
 +        let (release_tx, spawn_gate) = futures::channel::oneshot::channel::<()>();
 +        let terminal_id = TerminalId::new();
++        fake.add_session(terminal_id.session_name());
 +        let metadata = TerminalThreadMetadata {
 +            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
 +            terminal_id,
@@ -3825,7 +4442,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                "a pending spawn must not be killed before its outcome is known"
 +            );
 +            panel.read_with(&cx, |panel, cx| {
-+                assert!(panel.closed_terminal_spawns.contains(&terminal_id));
++                assert!(panel.closed_terminal_spawns.contains_key(&terminal_id));
 +                assert!(
 +                    TerminalThreadMetadataStore::global(cx)
 +                        .read(cx)
@@ -3991,6 +4608,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +                TerminalSelectMode::Always,
 +                true,
 +                true,
++                false,
 +                AgentThreadSource::AgentPanel,
 +                window,
 +                cx,
@@ -4147,7 +4765,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +        assert!(!panel.read_with(&cx, |panel, _cx| panel.has_pending_terminal_spawns()));
 +        assert!(panel.read_with(&cx, |panel, _cx| {
-+            panel.closed_terminal_spawns.contains(&terminal_id)
++            panel.closed_terminal_spawns.contains_key(&terminal_id)
 +        }));
 +        assert!(fake_shpool.kill_history().is_empty());
 +        cx.update(|_, cx| assert!(TerminalThreadMetadataStore::global(cx).read(cx).is_restore_blocked(terminal_id)));
@@ -4172,7 +4790,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        panel.read_with(&cx, |panel, cx| {
 +            assert!(!panel.has_terminal(terminal_id));
 +            assert!(!panel.has_pending_terminal_spawns());
-+            assert!(!panel.closed_terminal_spawns.contains(&terminal_id));
++            assert!(!panel.closed_terminal_spawns.contains_key(&terminal_id));
 +            let store = TerminalThreadMetadataStore::global(cx);
 +            let store = store.read(cx);
 +            assert!(store.entry(terminal_id).is_some());
@@ -4328,6 +4946,112 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +    }
 +
 +    #[gpui::test]
++    async fn test_late_terminal_restore_preserves_workspace_focus(app: &mut TestAppContext) {
++        let (workspace, panel, mut cx) = setup_workspace_panel(app).await;
++        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
++        let fs = project.read_with(&cx, |project, _| project.fs().clone());
++        let other_project = Project::test(fs, [], app).await;
++        let fake = project.update(&mut cx, |project, _| project.enable_fake_shpool(&[]));
++        let multi_workspace =
++            cx.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
++
++        workspace
++            .update_in(&mut cx, |workspace, window, cx| {
++                workspace.open_paths(
++                    vec![PathBuf::from("/project/file.txt")],
++                    workspace::OpenOptions::default(),
++                    None,
++                    window,
++                    cx,
++                )
++            })
++            .await;
++        let editor_focus = workspace.read_with(&cx, |workspace, cx| {
++            workspace.active_item(cx).unwrap().item_focus_handle(cx)
++        });
++        let previous = panel.update_in(&mut cx, |panel, window, cx| {
++            panel
++                .insert_test_terminal("Previous terminal", true, window, cx)
++                .unwrap()
++        });
++
++        let start_restore = |cx: &mut VisualTestContext| {
++            let terminal_id = TerminalId::new();
++            let metadata = TerminalThreadMetadata {
++                shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
++                terminal_id,
++                title: "Restored terminal".into(),
++                custom_title: None,
++                created_at: Utc::now(),
++                worktree_paths: WorktreePaths::default(),
++                remote_connection: None,
++                working_directory: None,
++            };
++            fake.add_session(terminal_id.session_name());
++            let (release, gate) = futures::channel::oneshot::channel::<()>();
++            panel.update_in(cx, |panel, window, cx| {
++                panel.test_terminal_spawn_gate = Some(gate);
++                panel.restore_terminal(metadata, true, AgentThreadSource::Sidebar, None, window, cx);
++            });
++            assert!(panel.read_with(cx, |panel, _| panel.is_terminal_spawn_pending(terminal_id)));
++            (terminal_id, release)
++        };
++
++        let (terminal_id, release_tx) = start_restore(&mut cx);
++        let chosen = panel.update_in(&mut cx, |panel, window, cx| {
++            let chosen = panel
++                .insert_test_terminal("Chosen terminal", true, window, cx)
++                .unwrap();
++            editor_focus.focus(window, cx);
++            chosen
++        });
++        release_tx.send(()).unwrap();
++        cx.run_until_parked();
++        panel.read_with(&cx, |panel, _| {
++            assert!(panel.has_terminal(terminal_id));
++            assert_eq!(panel.active_terminal_id(), Some(chosen));
++        });
++        assert!(fake.attach_history().contains(&terminal_id.session_name()));
++        cx.update(|window, _| assert!(editor_focus.is_focused(window)));
++
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.activate_terminal(previous, true, window, cx);
++        });
++        let (terminal_id, release_tx) = start_restore(&mut cx);
++        cx.update(|window, cx| editor_focus.focus(window, cx));
++        release_tx.send(()).unwrap();
++        cx.run_until_parked();
++        panel.read_with(&cx, |panel, _| {
++            assert!(panel.has_terminal(terminal_id));
++            assert_eq!(panel.active_terminal_id(), Some(previous));
++        });
++        assert!(fake.attach_history().contains(&terminal_id.session_name()));
++        cx.update(|window, _| assert!(editor_focus.is_focused(window)));
++
++        let (terminal_id, release_tx) = start_restore(&mut cx);
++        let (selected, selected_focus) =
++            multi_workspace.update_in(&mut cx, |multi_workspace, window, cx| {
++                multi_workspace.retain_active_workspace(cx);
++                let selected = multi_workspace.test_add_workspace(other_project, window, cx);
++                let selected_focus = selected.read(cx).focus_handle(cx);
++                (selected, selected_focus)
++            });
++        release_tx.send(()).unwrap();
++        cx.run_until_parked();
++
++        assert_eq!(
++            panel.read_with(&cx, |panel, _| panel.active_terminal_id()),
++            Some(terminal_id)
++        );
++        assert!(fake.attach_history().contains(&terminal_id.session_name()));
++        assert_eq!(
++            multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.workspace().clone()),
++            selected
++        );
++        cx.update(|window, cx| assert_eq!(window.focused(cx), Some(selected_focus)));
++    }
++
++    #[gpui::test]
 +    async fn test_concurrent_terminal_spawns_do_not_race_ensure_thread_initialized(
 +        cx: &mut TestAppContext,
 +    ) {
@@ -4455,6 +5179,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +
 +        let t1 = TerminalId::new();
++        fake.add_session(t1.session_name());
 +        let metadata = TerminalThreadMetadata {
 +            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
 +            terminal_id: t1,
@@ -4576,6 +5301,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +
 +        let terminal_id = TerminalId::new();
++        fake.add_session(terminal_id.session_name());
 +        let metadata = TerminalThreadMetadata {
 +            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
 +            terminal_id,
@@ -4583,7 +5309,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +            custom_title: None,
 +            created_at: Utc::now(),
 +            worktree_paths: WorktreePaths::default(),
-+            remote_connection: None,
++            remote_connection: project.read_with(cx, |project, cx| project.remote_connection_options(cx).cloned()),
 +            working_directory: None,
 +        };
 +        cx.update(|_, cx| {
@@ -4677,7 +5403,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +            custom_title: None,
 +            created_at: Utc::now(),
 +            worktree_paths: WorktreePaths::default(),
-+            remote_connection: None,
++            remote_connection: project.read_with(cx, |project, cx| project.remote_connection_options(cx).cloned()),
 +            working_directory: None,
 +        };
 +        cx.update(|_, cx| {
@@ -5060,22 +5786,22 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        });
 +        cx.run_until_parked();
 +        let terminal_id = panel.read_with(&cx, |panel, _| *panel.terminals.keys().next().unwrap());
-+        let context = project.read_with(&cx, |project, _| {
-+            project.persistent_terminal_context(&terminal_id.session_name()).cloned().unwrap()
++        let reservation = cx.update(|_, cx| {
++            TerminalThreadMetadataStore::global(cx).read(cx).reservation_for(terminal_id).unwrap().clone()
 +        });
++        let name = reservation.physical_id.session_name();
 +        cx.update(|_, cx| {
-+            let store = TerminalThreadMetadataStore::global(cx);
-+            assert_eq!(store.read(cx).entry(terminal_id).unwrap().shpool_context.as_ref(), Some(&context));
++            assert_eq!(project.read(cx).persistent_terminal_context(&name), Some(&reservation.context));
 +        });
 +        fake.state.lock().socket = "/tmp/new-current-daemon.socket".into();
 +        panel.update(&mut cx, |panel, cx| panel.persist_all_terminal_metadata(cx));
 +        panel.update_in(&mut cx, |panel, window, cx| panel.close_terminal(terminal_id, window, cx));
 +        cx.run_until_parked();
 +        assert!(fake.kill_history().is_empty(), "a new current daemon must not receive the original session kill");
-+        assert!(fake.has_session(&terminal_id.session_name()));
++        assert!(fake.has_session(&name));
 +        cx.update(|_, cx| {
 +            let store = TerminalThreadMetadataStore::global(cx);
-+            assert_eq!(store.read(cx).entry(terminal_id).unwrap().shpool_context.as_ref(), Some(&context));
++            assert_eq!(store.read(cx).reservation_for(terminal_id), Some(&reservation));
 +            assert!(!store.read(cx).is_intentionally_closing(terminal_id));
 +        });
 +    }
@@ -5117,7 +5843,11 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        let id = panel.update_in(&mut cx, |panel, window, cx| {
 +            panel.test_terminal_spawn_gate = Some(gate);
 +            panel.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
-+            *panel.pending_terminal_spawns.iter().next().expect("startup must be gated")
++            *panel
++                .pending_terminal_spawns
++                .keys()
++                .next()
++                .expect("startup must be gated")
 +        });
 +        cx.run_until_parked();
 +        cx.update(|window, _| window.remove_window());
@@ -5125,9 +5855,10 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        drop(project);
 +        release.send(()).expect("app-scoped startup must survive its window");
 +        cx.cx.run_until_parked();
-+        assert!(fake.has_session(&id.session_name()));
 +        cx.cx.update(|cx| {
 +            let store = TerminalThreadMetadataStore::global(cx);
++            let reservation = store.read(cx).reservation_for(id).unwrap();
++            assert!(reservation.ready && fake.has_session(&reservation.physical_id.session_name()));
 +            assert!(store.read(cx).entry(id).is_some(), "created session must remain discoverable");
 +            assert!(!store.read(cx).is_restore_blocked(id));
 +        });
@@ -5140,18 +5871,43 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
 +        let fake = project.update(&mut cx, |project, _| project.enable_fake_shpool(&[]));
 +        fake.state.lock().kill_error = Some("injected cleanup failure".to_string());
-+        let (release, gate) = futures::channel::oneshot::channel();
++        fake.state.lock().create_delay = Some(Duration::from_secs(1));
 +        let id = panel.update_in(&mut cx, |panel, window, cx| {
-+            panel.test_terminal_spawn_gate = Some(gate);
 +            panel.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
-+            let id = *panel.pending_terminal_spawns.iter().next().expect("startup must be gated");
-+            panel.close_terminal(id, window, cx);
++            let id = *panel
++                .pending_terminal_spawns
++                .keys()
++                .next()
++                .expect("startup must be gated");
++            let root = Path::new("/project");
++            assert!(!panel.has_terminal(id));
++            assert!(
++                TerminalThreadMetadataStore::global(cx)
++                    .read(cx)
++                    .entry(id)
++                    .is_none()
++            );
++            assert!(panel.has_live_terminal_for_worktree(root, None, cx));
++            assert!(!panel.has_live_terminal_for_worktree(root, Some(id), cx));
++            assert!(!panel.has_live_terminal_for_worktree(Path::new("/project-other"), None, cx));
 +            id
 +        });
-+        assert!(fake.kill_history().is_empty());
-+        release.send(()).unwrap();
 +        cx.run_until_parked();
-+        assert!(fake.has_session(&id.session_name()));
++        let name = fake.state.lock().create_history[0].clone();
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.close_terminal(id, window, cx);
++            let root = Path::new("/project");
++            assert!(panel.has_live_terminal_for_worktree(root, None, cx));
++            assert!(!panel.has_live_terminal_for_worktree(root, Some(id), cx));
++        });
++        cx.run_until_parked();
++        assert!(fake.kill_history().is_empty());
++        cx.background_executor.advance_clock(Duration::from_secs(1));
++        cx.run_until_parked();
++        assert!(!panel.read_with(&cx, |panel, cx| {
++            panel.has_live_terminal_for_worktree(Path::new("/project"), None, cx)
++        }));
++        assert!(fake.has_session(&name));
 +        cx.update(|_, cx| {
 +            let store = TerminalThreadMetadataStore::global(cx);
 +            assert!(store.read(cx).entry(id).is_some());
@@ -5160,16 +5916,436 @@ index c9cabad8d4239344baa9313978655171d22c5151..76e30f3705c4842f9a71a74f48da3f68
 +        fake.state.lock().kill_error = None;
 +        panel.update_in(&mut cx, |panel, window, cx| panel.close_terminal(id, window, cx));
 +        cx.run_until_parked();
-+        assert!(!fake.has_session(&id.session_name()));
++        assert!(!fake.has_session(&name));
 +        cx.update(|_, cx| assert!(TerminalThreadMetadataStore::global(cx).read(cx).entry(id).is_none()));
 +    }
 +
++    #[gpui::test]
++    async fn test_undispatched_shpool_creation_rolls_back_new_and_replacement_reservations(
++        cx: &mut TestAppContext,
++    ) {
++        let (panel, mut cx) = setup_panel(cx).await;
++        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
++        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
++        let fake = project.update(&mut cx, |project, _| project.enable_fake_shpool(&[]));
++        fake.state.lock().create_preparation_error = Some("injected setup failure".into());
++
++        let fresh = panel.update_in(&mut cx, |panel, window, cx| {
++            panel.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
++            *panel.pending_terminal_spawns.keys().next().unwrap()
++        });
++        cx.run_until_parked();
++        panel.read_with(&cx, |panel, _| {
++            assert!(!panel.has_terminal(fresh));
++            assert!(!panel.is_terminal_spawn_pending(fresh));
++        });
++        cx.update(|_, cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            assert!(store.read(cx).entry(fresh).is_none());
++            assert!(store.read(cx).shpool_reservations(fresh).is_empty());
++        });
++
++        let legacy = TerminalId::new();
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel
++                .insert_display_only_terminal(
++                    legacy, None, None, None, None, true, false, false, true,
++                    AgentThreadSource::AgentPanel, window, cx,
++                )
++                .unwrap();
++        });
++        panel.update(&mut cx, |panel, cx| panel.emit_test_terminal_exit(legacy, cx));
++        cx.run_until_parked();
++
++        let original_socket = {
++            let mut state = fake.state.lock();
++            state.create_preparation_error = None;
++            std::mem::replace(&mut state.socket, "/tmp/unrelated-shpool.socket".into())
++        };
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.restart_terminal(legacy, true, true, window, cx);
++        });
++        cx.run_until_parked();
++        cx.update(|_, cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            assert!(store.read(cx).entry(legacy).is_some());
++            assert!(store.read(cx).shpool_reservations(legacy).is_empty());
++        });
++        assert!(fake.state.lock().create_history.is_empty());
++
++        {
++            let mut state = fake.state.lock();
++            state.socket = original_socket;
++            state.create_preparation_error = Some("injected setup failure".into());
++        }
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.restart_terminal(legacy, true, true, window, cx);
++        });
++        cx.run_until_parked();
++        cx.update(|_, cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            let reservations = store.read(cx).shpool_reservations(legacy);
++            assert_eq!(reservations.len(), 1);
++            assert_eq!(reservations[0].physical_id, legacy);
++            assert!(reservations[0].ready && reservations[0].active);
++        });
++        assert!(fake.state.lock().create_history.is_empty());
++
++        fake.state.lock().create_preparation_error = None;
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.restart_terminal(legacy, true, true, window, cx);
++        });
++        cx.run_until_parked();
++        let replacement = cx.update(|_, cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            let reservations = store.read(cx).shpool_reservations(legacy);
++            assert_eq!(reservations.len(), 1);
++            assert_ne!(reservations[0].physical_id, legacy);
++            assert!(reservations[0].ready && reservations[0].active);
++            reservations[0].physical_id.session_name()
++        });
++        assert_eq!(fake.state.lock().create_history, vec![replacement.clone()]);
++        assert_eq!(fake.attach_history(), vec![replacement]);
++        assert!(!panel.read_with(&cx, |panel, cx| panel.terminal_has_exited(legacy, cx)));
++    }
++
++    #[gpui::test]
++    async fn test_uncertain_shpool_generation_survives_close_until_late_create_is_accounted_for(
++        cx: &mut TestAppContext,
++    ) {
++        let (panel, mut cx) = setup_panel(cx).await;
++        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
++        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
++        let fake = project.update(&mut cx, |project, _| project.enable_fake_shpool(&[]));
++        fake.state.lock().create_delay = Some(Duration::from_secs(40));
++
++        let id = panel.update_in(&mut cx, |panel, window, cx| {
++            panel.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
++            *panel.pending_terminal_spawns.keys().next().unwrap()
++        });
++        cx.run_until_parked();
++        let first_name = fake.state.lock().create_history[0].clone();
++        assert_ne!(first_name, id.session_name());
++        assert!(!fake.has_session(&first_name));
++
++        cx.background_executor.advance_clock(Duration::from_secs(20));
++        cx.run_until_parked();
++        cx.update(|_, cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            let reservations = store.read(cx).shpool_reservations(id);
++            assert_eq!(reservations.len(), 1);
++            assert!(!reservations[0].ready);
++            assert!(reservations[0].active);
++            assert_eq!(reservations[0].physical_id.session_name(), first_name);
++        });
++        fake.state.lock().create_delay = None;
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.handle_remote_reconnected(window, cx);
++        });
++        cx.run_until_parked();
++        assert_eq!(fake.state.lock().create_history, vec![first_name.clone()]);
++        assert!(fake.attach_history().is_empty());
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.restart_terminal(id, true, true, window, cx);
++        });
++        cx.run_until_parked();
++        let names = fake.state.lock().create_history.clone();
++        assert_eq!(names.len(), 2);
++        let replacement = &names[1];
++        assert_ne!(&first_name, replacement);
++        assert_eq!(fake.attach_history(), vec![replacement.clone()]);
++        assert!(fake.has_session(replacement));
++        panel.update_in(&mut cx, |panel, window, cx| panel.close_terminal(id, window, cx));
++        cx.run_until_parked();
++        cx.update(|_, cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            assert!(
++                store.read(cx).entry(id).is_some(),
++                "an absent unacknowledged generation must hold the logical row"
++            );
++        });
++        assert_eq!(fake.kill_history(), vec![replacement.clone()]);
++        assert!(!fake.has_session(replacement));
++        cx.background_executor.advance_clock(Duration::from_secs(21));
++        cx.run_until_parked();
++        assert!(fake.has_session(&first_name));
++        panel.update_in(&mut cx, |panel, window, cx| panel.close_terminal(id, window, cx));
++        cx.run_until_parked();
++        assert!(!fake.has_session(&first_name));
++        cx.update(|_, cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            assert!(store.read(cx).entry(id).is_none());
++            assert!(store.read(cx).shpool_reservations(id).is_empty());
++        });
++    }
++
+ }
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 43f243b6770e78724b769a7e63617819f1c2640a..94e8ab53c29b5e1cfbbda3789470d633f911e5fd 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -2708,6 +2708,11 @@ impl Window {
+             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+     }
+ 
++    /// Changes whenever focus moves, even if it later returns to the same element.
++    pub fn focus_generation(&self) -> u64 {
++        self.focus_generation
++    }
++
+     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
+     /// previously focused element that can still receive focus, making it a suitable target
+     /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.
+diff --git a/crates/recent_projects/src/disconnected_overlay.rs b/crates/recent_projects/src/disconnected_overlay.rs
+index 7755fc476fd9a111a824eba91c49f0c460a2f9c6..adf6445a5e945dd4918d11a094c0abec934aa144 100644
+--- a/crates/recent_projects/src/disconnected_overlay.rs
++++ b/crates/recent_projects/src/disconnected_overlay.rs
+@@ -1,17 +1,15 @@
+ use gpui::{
+     AsyncWindowContext, ClickEvent, DismissEvent, EntityId, EventEmitter, FocusHandle, Focusable,
+-    Render, SharedString, WeakEntity, WindowHandle,
++    PromptLevel, Render, SharedString, WeakEntity, WindowHandle,
+ };
+ use project::project_settings::ProjectSettings;
+ use remote::RemoteConnectionOptions;
+ use settings::Settings;
+ use ui::{ElevationIndex, Modal, ModalFooter, ModalHeader, Section, prelude::*};
+ use util::ResultExt as _;
+-use workspace::{
+-    ModalView, MultiWorkspace, OpenOptions, Workspace, notifications::DetachAndPromptErr,
+-};
++use workspace::{ModalView, MultiWorkspace, MultiWorkspaceEvent, Workspace};
+ 
+-use crate::open_remote_project;
++use crate::remote_connections::reconnect_remote_project;
+ 
+ enum Host {
+     CollabGuestProject,
+@@ -150,28 +148,47 @@ impl DisconnectedOverlay {
+         drop(workspace_entity);
+ 
+         cx.spawn_in(window, async move |_, cx| {
+-            let result = open_remote_project(
++            let result = reconnect_remote_project(
+                 connection_options,
+                 paths,
+                 app_state,
+-                OpenOptions {
+-                    requesting_window: Some(window_handle),
+-                    ..Default::default()
+-                },
++                window_handle,
++                workspace_id,
+                 cx,
+             )
+             .await;
+ 
+-            Self::finish_reconnect_attempt(
++            if let Err(error) = Self::finish_reconnect_attempt(
+                 result,
+                 window_handle,
+                 workspace,
+                 workspace_id,
+                 server_not_running,
+                 cx,
+-            )
++            ) {
++                log::error!("Failed to reconnect: {error:#}");
++                let prompt = window_handle
++                    .update(cx, |multi_workspace, window, cx| {
++                        if multi_workspace.workspace().entity_id() == workspace_id {
++                            Some(window.prompt(
++                                PromptLevel::Critical,
++                                "Failed to reconnect",
++                                Some(&format!("{error:#}")),
++                                &["OK"],
++                                cx,
++                            ))
++                        } else {
++                            None
++                        }
++                    })
++                    .log_err()
++                    .flatten();
++                if let Some(prompt) = prompt {
++                    let _ = prompt.await;
++                }
++            }
+         })
+-        .detach_and_prompt_err("Failed to reconnect", window, cx, |_, _, _| None);
++        .detach();
+     }
+ 
+     fn finish_reconnect_attempt(
+@@ -182,34 +199,104 @@ impl DisconnectedOverlay {
+         server_not_running: bool,
+         cx: &mut AsyncWindowContext,
+     ) -> anyhow::Result<()> {
+-        let is_old_workspace_displayed = window_handle
++        if Self::is_workspace_displayed(window_handle, workspace_id, cx) {
++            Self::show_retry_if_disconnected_in_origin(workspace, server_not_running, cx);
++        } else if result.is_err() {
++            window_handle
++                .update(cx, |multi_workspace, window, cx| {
++                    if !multi_workspace
++                        .workspaces()
++                        .any(|workspace| workspace.entity_id() == workspace_id)
++                    {
++                        return;
++                    }
++                    let (ready, done) = futures::channel::oneshot::channel();
++                    let mut ready = Some(ready);
++                    let subscription = window.subscribe(
++                        &cx.entity(),
++                        cx,
++                        move |multi_workspace, event, window, cx| {
++                            match event {
++                                MultiWorkspaceEvent::ActiveWorkspaceChanged { .. }
++                                    if multi_workspace.read(cx).workspace().entity_id()
++                                        == workspace_id =>
++                                {
++                                    workspace
++                                        .update(cx, |workspace, cx| {
++                                            Self::show_retry_if_disconnected(
++                                                workspace,
++                                                server_not_running,
++                                                window,
++                                                cx,
++                                            );
++                                        })
++                                        .log_err();
++                                }
++                                MultiWorkspaceEvent::WorkspaceRemoved(id) if *id == workspace_id => {}
++                                _ => return,
++                            }
++                            if let Some(ready) = ready.take() {
++                                let _ = ready.send(());
++                            }
++                        },
++                    );
++                    let (closed, window_closed) = futures::channel::oneshot::channel();
++                    let mut closed = Some(closed);
++                    let origin_window = window.window_handle().window_id();
++                    let close_subscription = gpui::App::on_window_closed(cx, move |_, window_id| {
++                        if window_id == origin_window && let Some(closed) = closed.take() {
++                            let _ = closed.send(());
++                        }
++                    });
++                    cx.spawn(async move |_, _| {
++                        let _subscriptions = (subscription, close_subscription);
++                        let _ = futures::future::select(done, window_closed).await;
++                    })
++                    .detach();
++                })
++                .log_err();
++        }
++        result.map(|_| ())
++    }
++
++    fn is_workspace_displayed(
++        window: WindowHandle<MultiWorkspace>,
++        workspace_id: EntityId,
++        cx: &AsyncWindowContext,
++    ) -> bool {
++        window
+             .read_with(cx, |multi_workspace, _| {
+                 multi_workspace.workspace().entity_id() == workspace_id
+             })
+-            .log_err()
+-            .unwrap_or(false);
+-        if is_old_workspace_displayed {
+-            let is_still_disconnected = workspace
+-                .read_with(cx, |workspace, cx| {
+-                    workspace
+-                        .project()
+-                        .read(cx)
+-                        .remote_client()
+-                        .is_some_and(|remote_client| remote_client.read(cx).is_disconnected())
+-                })
+-                .log_err()
+-                .unwrap_or(false);
+-            if is_still_disconnected {
+-                workspace
+-                    .update_in(cx, |workspace, window, cx| {
+-                        Self::show_for_workspace(workspace, server_not_running, window, cx);
+-                    })
+-                    .log_err();
+-            }
+-        }
++            .unwrap_or(false)
++    }
+ 
+-        result?;
+-        Ok(())
++    fn show_retry_if_disconnected_in_origin(
++        workspace: WeakEntity<Workspace>,
++        server_not_running: bool,
++        cx: &mut AsyncWindowContext,
++    ) {
++        workspace
++            .update_in(cx, |workspace, window, cx| {
++                Self::show_retry_if_disconnected(workspace, server_not_running, window, cx);
++            })
++            .log_err();
++    }
++
++    fn show_retry_if_disconnected(
++        workspace: &mut Workspace,
++        server_not_running: bool,
++        window: &mut Window,
++        cx: &mut Context<Workspace>,
++    ) {
++        let disconnected = workspace
++            .project()
++            .read(cx)
++            .remote_client()
++            .is_some_and(|remote_client| remote_client.read(cx).is_disconnected());
++        if disconnected {
++            Self::show_for_workspace(workspace, server_not_running, window, cx);
++        }
+     }
+ 
+     fn message_for_host(host: &Host, cx: &App) -> String {
+@@ -606,6 +693,7 @@ mod tests {
+                 workspace
+             })
+             .expect("switched workspace should activate");
++        let focused_after_switch = visual_cx.update(|window, cx| window.focused(cx));
+         let mut async_cx = visual_cx.update(|window, cx| window.to_async(cx));
+ 
+         assert!(
+@@ -635,5 +723,26 @@ mod tests {
+         assert!(switched_workspace.read_with(visual_cx, |workspace, cx| {
+             workspace.active_modal::<DisconnectedOverlay>(cx).is_none()
+         }));
++        assert_eq!(
++            visual_cx.update(|window, cx| window.focused(cx)),
++            focused_after_switch,
++            "failed reconnect must not steal focus from the selected workspace"
++        );
++
++        window
++            .update(visual_cx, |multi_workspace, window, cx| {
++                assert!(multi_workspace.is_workspace_retained(&old_workspace));
++                multi_workspace.activate(old_workspace.clone(), None, window, cx);
++            })
++            .expect("the retained disconnected workspace should still be activatable");
++        visual_cx.run_until_parked();
++        let overlay = old_workspace
++            .read_with(visual_cx, |workspace, cx| {
++                workspace.active_modal::<DisconnectedOverlay>(cx)
++            })
++            .expect("returning to the disconnected workspace should restore its retry overlay");
++        assert!(overlay.read_with(visual_cx, |overlay, _| {
++            matches!(&overlay.host, Host::RemoteServerProject(_, true, _))
++        }));
+     }
  }
 diff --git a/crates/recent_projects/src/recent_projects.rs b/crates/recent_projects/src/recent_projects.rs
-index c4447cd8554f01ec769c8f9b33d3477c59d04c3d..2b2a6360c0aaf8e1e26950588c7bdd7473fb434e 100644
+index c4e6feed7e30eb967e68374cf5b87726b25824ce..0400efac1090f1c04828890afbd22fb43731571c 100644
 --- a/crates/recent_projects/src/recent_projects.rs
 +++ b/crates/recent_projects/src/recent_projects.rs
-@@ -2306,20 +2306,28 @@ impl RecentProjectsDelegate {
+@@ -2349,20 +2349,28 @@ impl RecentProjectsDelegate {
          window: &mut Window,
          cx: &mut Context<Picker<Self>>,
      ) {
@@ -5212,7 +6388,7 @@ index c4447cd8554f01ec769c8f9b33d3477c59d04c3d..2b2a6360c0aaf8e1e26950588c7bdd74
      }
  
      fn is_current_workspace(
-@@ -3039,6 +3047,51 @@ mod tests {
+@@ -3082,6 +3090,51 @@ mod tests {
          })
      }
  
@@ -5264,6 +6440,251 @@ index c4447cd8554f01ec769c8f9b33d3477c59d04c3d..2b2a6360c0aaf8e1e26950588c7bdd74
      #[gpui::test]
      async fn test_remote_project_group_confirm_does_not_create_local_workspace(
          cx: &mut TestAppContext,
+diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
+index 729d3eb444f9229ffd76c2d1593bfcac94f60cfb..fe9f8509b112449f98b7a24fd0c603a5d9b96601 100644
+--- a/crates/recent_projects/src/remote_connections.rs
++++ b/crates/recent_projects/src/remote_connections.rs
+@@ -201,6 +201,47 @@ pub async fn open_remote_project(
+     app_state: Arc<AppState>,
+     open_options: workspace::OpenOptions,
+     cx: &mut AsyncApp,
++) -> Result<WindowHandle<MultiWorkspace>> {
++    open_remote_project_inner(connection_options, paths, app_state, open_options, None, cx).await
++}
++
++pub(crate) async fn reconnect_remote_project(
++    connection_options: RemoteConnectionOptions,
++    paths: Vec<PathBuf>,
++    app_state: Arc<AppState>,
++    window: WindowHandle<MultiWorkspace>,
++    origin: EntityId,
++    cx: &mut AsyncApp,
++) -> Result<WindowHandle<MultiWorkspace>> {
++    open_remote_project_inner(
++        connection_options,
++        paths,
++        app_state,
++        OpenOptions {
++            requesting_window: Some(window),
++            ..Default::default()
++        },
++        Some(origin),
++        cx,
++    )
++    .await
++}
++
++fn check_reconnect_origin(multi_workspace: &MultiWorkspace, origin: Option<EntityId>) -> Result<()> {
++    anyhow::ensure!(
++        origin.is_none_or(|origin| multi_workspace.workspace().entity_id() == origin),
++        "reconnect workspace is no longer active",
++    );
++    Ok(())
++}
++
++async fn open_remote_project_inner(
++    connection_options: RemoteConnectionOptions,
++    paths: Vec<PathBuf>,
++    app_state: Arc<AppState>,
++    open_options: OpenOptions,
++    reconnect_origin: Option<EntityId>,
++    cx: &mut AsyncApp,
+ ) -> Result<WindowHandle<MultiWorkspace>> {
+     let created_new_window = open_options.requesting_window.is_none();
+ 
+@@ -209,7 +250,8 @@ pub async fn open_remote_project(
+         &open_options,
+         &ProjectHost::Remote(&connection_options),
+         cx,
+-    );
++    )
++    .filter(|existing| reconnect_origin.is_none_or(|id| existing.workspace.entity_id() == id));
+ 
+     if let Some(existing) = existing {
+         let existing_window = existing.window;
+@@ -227,9 +269,11 @@ pub async fn open_remote_project(
+         });
+         if let Some(reconnecting_client) = reconnecting_client {
+             existing_window.update(cx, |multi_workspace, window, cx| {
++                check_reconnect_origin(multi_workspace, reconnect_origin)?;
+                 window.activate_window();
+                 multi_workspace.activate(existing_workspace.clone(), None, window, cx);
+-            })?;
++                Ok::<_, anyhow::Error>(())
++            })??;
+             wait_while_reconnecting(&reconnecting_client, cx).await;
+         }
+ 
+@@ -248,9 +292,10 @@ pub async fn open_remote_project(
+ 
+             let open_results = existing_window
+                 .update(cx, |multi_workspace, window, cx| {
++                    check_reconnect_origin(multi_workspace, reconnect_origin)?;
+                     window.activate_window();
+                     multi_workspace.activate(existing_workspace.clone(), None, window, cx);
+-                    existing_workspace.update(cx, |workspace, cx| {
++                    Ok::<_, anyhow::Error>(existing_workspace.update(cx, |workspace, cx| {
+                         workspace.open_paths(
+                             resolved_paths,
+                             OpenOptions {
+@@ -261,11 +306,14 @@ pub async fn open_remote_project(
+                             window,
+                             cx,
+                         )
+-                    })
+-                })?
++                    }))
++                })??
+                 .await;
+ 
+             _ = existing_window.update(cx, |multi_workspace, _, cx| {
++                if check_reconnect_origin(multi_workspace, reconnect_origin).is_err() {
++                    return;
++                }
+                 let workspace = multi_workspace.workspace().clone();
+                 workspace.update(cx, |workspace, cx| {
+                     for item in open_results.iter().flatten() {
+@@ -292,9 +340,10 @@ pub async fn open_remote_project(
+     }
+ 
+     let (window, initial_workspace) = if let Some(window) = open_options.requesting_window {
+-        let workspace = window.update(cx, |multi_workspace, _, _| {
+-            multi_workspace.workspace().clone()
+-        })?;
++        let workspace = window.read_with(cx, |multi_workspace, _| {
++            check_reconnect_origin(multi_workspace, reconnect_origin)?;
++            Ok::<_, anyhow::Error>(multi_workspace.workspace().clone())
++        })??;
+         (window, workspace)
+     } else {
+         let workspace_position = cx
+@@ -341,9 +390,10 @@ pub async fn open_remote_project(
+             let paths = paths.clone();
+             let connection_options = connection_options.clone();
+             let initial_workspace = initial_workspace.clone();
+-            move |_multi_workspace: &mut MultiWorkspace, window, cx| {
++            move |multi_workspace: &mut MultiWorkspace, window, cx| {
++                check_reconnect_origin(multi_workspace, reconnect_origin)?;
+                 window.activate_window();
+-                initial_workspace.update(cx, |workspace, cx| {
++                Ok::<_, anyhow::Error>(initial_workspace.update(cx, |workspace, cx| {
+                     workspace.hide_modal(window, cx);
+                     workspace.toggle_modal(window, cx, |window, cx| {
+                         RemoteConnectionModal::new(&connection_options, paths, window, cx)
+@@ -371,9 +421,9 @@ pub async fn open_remote_project(
+                             None
+                         },
+                     )))
+-                })
++                }))
+             }
+-        })?;
++        })??;
+ 
+         let Some(delegate) = delegate else { break };
+ 
+@@ -400,8 +450,11 @@ pub async fn open_remote_project(
+                 });
+                 log::error!("Failed to open project: {e:#}");
+                 let response = window
+-                    .update(cx, |_, window, cx| {
+-                        window.prompt(
++                    .update(cx, |multi_workspace, window, cx| {
++                        if check_reconnect_origin(multi_workspace, reconnect_origin).is_err() {
++                            return None;
++                        }
++                        Some(window.prompt(
+                             PromptLevel::Critical,
+                             match connection_options {
+                                 RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
+@@ -417,11 +470,11 @@ pub async fn open_remote_project(
+                             Some(&format!("{e:#}")),
+                             &["Retry", "Cancel"],
+                             cx,
+-                        )
+-                    })?
+-                    .await;
++                        ))
++                    })?;
++                let Some(response) = response else { return Err(e) };
+ 
+-                if response == Ok(0) {
++                if response.await == Ok(0) {
+                     continue;
+                 }
+ 
+@@ -430,6 +483,11 @@ pub async fn open_remote_project(
+                         .update(cx, |_, window, _| window.remove_window())
+                         .ok();
+                 }
++                if reconnect_origin.is_some() {
++                    window.read_with(cx, |multi_workspace, _| {
++                        check_reconnect_origin(multi_workspace, reconnect_origin)
++                    })??;
++                }
+                 return Ok(window);
+             }
+         };
+@@ -446,6 +504,7 @@ pub async fn open_remote_project(
+                     delegate.clone(),
+                     app_state.clone(),
+                     paths.clone(),
++                    reconnect_origin,
+                     cx,
+                 )
+             })
+@@ -461,8 +520,11 @@ pub async fn open_remote_project(
+             Err(e) => {
+                 log::error!("Failed to open project: {e:#}");
+                 let response = window
+-                    .update(cx, |_, window, cx| {
+-                        window.prompt(
++                    .update(cx, |multi_workspace, window, cx| {
++                        if check_reconnect_origin(multi_workspace, reconnect_origin).is_err() {
++                            return None;
++                        }
++                        Some(window.prompt(
+                             PromptLevel::Critical,
+                             match connection_options {
+                                 RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
+@@ -478,10 +540,10 @@ pub async fn open_remote_project(
+                             Some(&format!("{e:#}")),
+                             &["Retry", "Cancel"],
+                             cx,
+-                        )
+-                    })?
+-                    .await;
+-                if response == Ok(0) {
++                        ))
++                    })?;
++                let Some(response) = response else { return Err(e) };
++                if response.await == Ok(0) {
+                     continue;
+                 }
+ 
+@@ -501,14 +563,21 @@ pub async fn open_remote_project(
+                 });
+             }
+ 
+-            Ok((_, items)) => {
++            Ok((Some(_), items)) => {
+                 navigate_to_positions(&window, items, &paths_with_positions, cx);
++                return Ok(window);
+             }
++            Ok((None, _)) => {}
+         }
+ 
+         break;
+     }
+ 
++    if reconnect_origin.is_some() {
++        window.read_with(cx, |multi_workspace, _| {
++            check_reconnect_origin(multi_workspace, reconnect_origin)
++        })??;
++    }
+     Ok(window)
+ }
+ 
 diff --git a/crates/sidebar/Cargo.toml b/crates/sidebar/Cargo.toml
 index 6d4b5b8e320ca2c55f1ff27ef90879c89df1049a..bfc663120e4ea6145729adaa96452051a0ed0ff9 100644
 --- a/crates/sidebar/Cargo.toml

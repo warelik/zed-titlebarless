@@ -1,4 +1,4 @@
-From 1dd8141593b2ed0175d1a9b0f3f9d48b154f6f35 Mon Sep 17 00:00:00 2001
+From b650e39c321447c111122f827f60e2074111e6b7 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 10:36:47 +0300
 Subject: [PATCH 10/10] Isolate logs and crash diagnostics by data directory
@@ -214,7 +214,7 @@ index 48004fddd548d4896f456f2760c26a7558734edc..9ac95713a3b834470b47567125f0c592
          .detach();
      };
 diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
-index c20f4ab9dd2d7d8a912f62c9ef53c680c94d0fef..8458501f0fce4813a86cbe2d6bf61a79947d5e15 100644
+index de47f2cbfa909ae965e96503769a6f9c1f770e48..9d7659cb53cae6eaa1617ec18ec4a7d54de6d5e4 100644
 --- a/crates/zed/src/main.rs
 +++ b/crates/zed/src/main.rs
 @@ -232,7 +232,8 @@ fn main() {
