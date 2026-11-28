@@ -345,6 +345,10 @@
     ],
     [
       "agent_ui",
+      "test_archive_route_matches_ssh_arguments_and_rejects_unknown_targets"
+    ],
+    [
+      "agent_ui",
       "test_close_during_unavailable_pending_restore_preserves_existing_metadata"
     ],
     [
@@ -729,6 +733,10 @@
     ],
     [
       "sidebar",
+      "test_opening_unresolved_ssh_group_shows_recovery_message"
+    ],
+    [
+      "sidebar",
       "test_parallel_threads_shown_with_live_status"
     ],
     [
@@ -837,6 +845,10 @@
     ],
     [
       "sidebar",
+      "test_terminal_archive_rolls_back_when_owner_arrives_during_persistence"
+    ],
+    [
+      "sidebar",
       "test_terminal_close_coordinates_live_owners_in_all_windows"
     ],
     [
@@ -906,6 +918,10 @@
     [
       "sidebar",
       "test_unavailable_saved_root_keeps_terminal_metadata_and_session"
+    ],
+    [
+      "sidebar",
+      "test_unresolved_saved_ssh_terminal_is_visible_and_can_be_forgotten"
     ],
     [
       "sidebar",
@@ -981,7 +997,15 @@
     ],
     [
       "workspace",
+      "test_local_fallback_preserves_new_platform_window_focus"
+    ],
+    [
+      "workspace",
       "test_project_group_serialization_excludes_connection_secrets"
+    ],
+    [
+      "workspace",
+      "test_reconnect_restoration_preserves_new_workspace_focus"
     ],
     [
       "workspace",

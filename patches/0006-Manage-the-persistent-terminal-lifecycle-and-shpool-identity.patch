@@ -1,4 +1,4 @@
-From 5aabcc259c08601ea99f50bbe4c7ef0e70c6d568 Mon Sep 17 00:00:00 2001
+From 217ff9023d7a66c2700269d6058d4b9dc86a1a86 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 13:09:08 +0300
 Subject: [PATCH 06/10] Manage the persistent terminal lifecycle and shpool
@@ -70,7 +70,7 @@ index f59e6ff2c93e0651b5548e150001da1d0c4b13a3..c9cabad8d4239344baa9313978655171
  
          panel.update_in(&mut cx, |panel, window, cx| {
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a7a7e98a4 100644
+index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3218941e0607cf85ef85393f21a9c1b89d1c2cca 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
 @@ -14,7 +14,7 @@ use futures::{FutureExt, future::Shared};
@@ -82,10 +82,16 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
  use workspace::PathList;
  
  use crate::{TerminalId, thread_metadata_store::WorktreePaths};
-@@ -23,6 +23,26 @@ pub fn init(cx: &mut App) {
+@@ -23,6 +23,32 @@ pub fn init(cx: &mut App) {
      TerminalThreadMetadataStore::init_global(cx);
  }
  
++/// An empty saved SSH argument list identifies a direct route; omitted options do not.
++pub fn terminal_remote_route_is_known(options: Option<&RemoteConnectionOptions>) -> bool {
++    !matches!(options, Some(RemoteConnectionOptions::Ssh(ssh))
++        if ssh.args.is_none() && ssh.port_forwards.is_none())
++}
++
 +/// Terminal ownership uses persisted routing details in addition to workspace host identity.
 +pub fn same_terminal_remote_connection(
 +    left: Option<&RemoteConnectionOptions>,
@@ -109,7 +115,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
  struct GlobalTerminalThreadMetadataStore(Entity<TerminalThreadMetadataStore>);
  impl Global for GlobalTerminalThreadMetadataStore {}
  
-@@ -53,6 +73,7 @@ pub struct TerminalThreadMetadata {
+@@ -53,6 +79,7 @@ pub struct TerminalThreadMetadata {
      pub worktree_paths: WorktreePaths,
      pub remote_connection: Option<RemoteConnectionOptions>,
      pub working_directory: Option<PathBuf>,
@@ -117,7 +123,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
  }
  
  impl TerminalThreadMetadata {
-@@ -160,8 +181,12 @@ pub struct TerminalThreadMetadataStore {
+@@ -160,8 +187,12 @@ pub struct TerminalThreadMetadataStore {
      terminals_by_paths: HashMap<PathList, HashSet<TerminalId>>,
      terminals_by_main_paths: HashMap<PathList, HashSet<TerminalId>>,
      reload_task: Option<Shared<Task<()>>>,
@@ -130,7 +136,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
  }
  
  #[derive(Debug, PartialEq)]
-@@ -212,16 +237,35 @@ impl TerminalThreadMetadataStore {
+@@ -212,16 +243,35 @@ impl TerminalThreadMetadataStore {
          self.terminals.get(&terminal_id)
      }
  
@@ -166,7 +172,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
      pub fn entries_for_path<'a>(
          &'a self,
          path_list: &PathList,
-@@ -233,8 +277,10 @@ impl TerminalThreadMetadataStore {
+@@ -233,8 +283,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -179,7 +185,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
              })
      }
  
-@@ -249,11 +295,15 @@ impl TerminalThreadMetadataStore {
+@@ -249,11 +301,14 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -192,12 +198,24 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
              })
      }
  
-+    /// Match archive root planning, which can remove a worktree from projects
-+    /// using different transport options for the same remote identity.
++    /// Unknown legacy routes can still own this root.
      pub fn path_is_referenced_by_terminal(
          &self,
          terminal_id: Option<TerminalId>,
-@@ -273,10 +323,73 @@ impl TerminalThreadMetadataStore {
+@@ -262,8 +317,10 @@ impl TerminalThreadMetadataStore {
+     ) -> bool {
+         self.entries().any(|terminal| {
+             Some(terminal.terminal_id) != terminal_id
+-                && terminal.remote_connection.as_ref().map(|o| o.identity())
+-                    == remote_connection.map(|o| o.identity())
++                && crate::thread_worktree_archive::terminal_may_own_archive_route(
++                    terminal.remote_connection.as_ref(),
++                    remote_connection,
++                )
+                 && terminal
+                     .folder_paths()
+                     .paths()
+@@ -273,10 +330,73 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn save(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
@@ -271,7 +289,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
      pub fn rename_terminal(
          &mut self,
          terminal_id: TerminalId,
-@@ -310,8 +423,10 @@ impl TerminalThreadMetadataStore {
+@@ -310,8 +430,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter(|id| {
                  self.terminals.get(id).is_some_and(|terminal| {
@@ -284,7 +302,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
                  })
              })
              .copied()
-@@ -331,8 +446,111 @@ impl TerminalThreadMetadataStore {
+@@ -331,8 +453,111 @@ impl TerminalThreadMetadataStore {
          cx.notify();
      }
  
@@ -397,7 +415,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
              if existing.folder_paths() != metadata.folder_paths()
                  && let Some(ids) = self.terminals_by_paths.get_mut(existing.folder_paths())
              {
-@@ -372,6 +590,9 @@ impl TerminalThreadMetadataStore {
+@@ -372,6 +597,9 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
@@ -407,7 +425,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
          if let Some(terminal) = self.terminals.remove(&terminal_id) {
              if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                  ids.remove(&terminal_id);
-@@ -420,7 +641,11 @@ impl TerminalThreadMetadataStore {
+@@ -420,7 +648,11 @@ impl TerminalThreadMetadataStore {
              terminals: HashMap::default(),
              terminals_by_paths: HashMap::default(),
              terminals_by_main_paths: HashMap::default(),
@@ -419,7 +437,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
              pending_terminal_ops_tx: tx,
              _db_operations_task,
          };
-@@ -448,19 +673,33 @@ impl TerminalThreadMetadataStore {
+@@ -448,19 +680,33 @@ impl TerminalThreadMetadataStore {
                          db.list()
                              .context("Failed to fetch terminal thread metadata")
                      })
@@ -461,7 +479,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
                      cx.notify();
                  })
                  .ok();
-@@ -472,6 +711,11 @@ impl TerminalThreadMetadataStore {
+@@ -472,6 +718,11 @@ impl TerminalThreadMetadataStore {
  
  struct TerminalThreadMetadataDb(ThreadSafeConnection);
  
@@ -473,7 +491,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
  impl Domain for TerminalThreadMetadataDb {
      const NAME: &str = stringify!(TerminalThreadMetadataDb);
  
-@@ -488,20 +732,52 @@ impl Domain for TerminalThreadMetadataDb {
+@@ -488,20 +739,52 @@ impl Domain for TerminalThreadMetadataDb {
              main_worktree_paths_order TEXT,
              remote_connection TEXT
          ) STRICT;
@@ -530,7 +548,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
      }
  
      pub async fn save(&self, row: TerminalThreadMetadata) -> anyhow::Result<()> {
-@@ -526,26 +802,31 @@ impl TerminalThreadMetadataDb {
+@@ -526,26 +809,31 @@ impl TerminalThreadMetadataDb {
              } else {
                  (Some(main_serialized.paths), Some(main_serialized.order))
              };
@@ -572,7 +590,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
              let mut stmt = Statement::prepare(conn, sql)?;
              let mut i = stmt.bind(&terminal_id, 1)?;
              i = stmt.bind(&title, i)?;
-@@ -556,7 +837,8 @@ impl TerminalThreadMetadataDb {
+@@ -556,7 +844,8 @@ impl TerminalThreadMetadataDb {
              i = stmt.bind(&folder_paths_order, i)?;
              i = stmt.bind(&main_worktree_paths, i)?;
              i = stmt.bind(&main_worktree_paths_order, i)?;
@@ -582,7 +600,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
              stmt.exec()
          })
          .await
-@@ -592,6 +874,12 @@ impl Column for TerminalThreadMetadata {
+@@ -592,6 +881,12 @@ impl Column for TerminalThreadMetadata {
              Column::column(statement, next)?;
          let (remote_connection_json, next): (Option<String>, i32) =
              Column::column(statement, next)?;
@@ -595,7 +613,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
  
          let folder_paths = folder_paths_str
              .map(|paths| {
-@@ -616,12 +904,15 @@ impl Column for TerminalThreadMetadata {
+@@ -616,12 +911,15 @@ impl Column for TerminalThreadMetadata {
              .map(serde_json::from_str::<RemoteConnectionOptions>)
              .transpose()
              .context("deserialize terminal thread remote connection")?;
@@ -612,7 +630,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
                  terminal_id: TerminalId::from_key_string(&terminal_id)?,
                  title: SharedString::from(title),
                  custom_title: custom_title
-@@ -653,6 +944,7 @@ mod tests {
+@@ -653,6 +951,7 @@ mod tests {
      fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
          let now = Utc::now();
          TerminalThreadMetadata {
@@ -620,7 +638,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
              terminal_id: TerminalId::new(),
              title: SharedString::from(title.to_string()),
              custom_title: None,
-@@ -663,6 +955,407 @@ mod tests {
+@@ -663,6 +962,407 @@ mod tests {
          }
      }
  
@@ -1028,7 +1046,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..58e094e2d0baa191173fd2472020df3a
      #[test]
      fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
          assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
-@@ -792,4 +1485,577 @@ mod tests {
+@@ -792,4 +1492,577 @@ mod tests {
              );
          });
      }
@@ -5405,7 +5423,7 @@ index 3b862dbc40600e814622096413981238bc0c5ab0..437010273a067ecf56e22f68c2eebb12
                  Event::SelectionsChanged => {
                      window.invalidate_character_coordinates();
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index a37f78a2de300e99bda776985c0f828174e77876..9b1e776306c47ddaabf39ba470908818fac44397 100644
+index 5e019eae00e06f4c50ee12d76deb11e08a5a5f97..5026286a363bb2f6a34da3803aa274d547c74cfd 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -879,6 +879,10 @@ impl Pane {
