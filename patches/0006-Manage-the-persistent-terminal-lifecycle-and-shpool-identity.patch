@@ -1,7 +1,7 @@
-From 593b176a634377689aaf8edbdf78ce21f564c1bb Mon Sep 17 00:00:00 2001
+From 3d99142cb92ef6f4d3948f92a76a45538e66b7e5 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 13:09:08 +0300
-Subject: [PATCH 4/7] Manage the persistent terminal lifecycle and shpool
+Subject: [PATCH 06/10] Manage the persistent terminal lifecycle and shpool
  identity
 
 
@@ -70,7 +70,7 @@ index f59e6ff2c93e0651b5548e150001da1d0c4b13a3..c9cabad8d4239344baa9313978655171
  
          panel.update_in(&mut cx, |panel, window, cx| {
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f30bdaf6a9 100644
+index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3505092a93eb1e41b5dedcf231f6c4f6e5a4e621 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
 @@ -14,7 +14,7 @@ use futures::{FutureExt, future::Shared};
@@ -82,10 +82,16 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
  use workspace::PathList;
  
  use crate::{TerminalId, thread_metadata_store::WorktreePaths};
-@@ -23,6 +23,26 @@ pub fn init(cx: &mut App) {
+@@ -23,6 +23,32 @@ pub fn init(cx: &mut App) {
      TerminalThreadMetadataStore::init_global(cx);
  }
  
++/// An empty saved SSH argument list identifies a direct route; omitted options do not.
++pub fn terminal_remote_route_is_known(options: Option<&RemoteConnectionOptions>) -> bool {
++    !matches!(options, Some(RemoteConnectionOptions::Ssh(ssh))
++        if ssh.args.is_none() && ssh.port_forwards.is_none())
++}
++
 +/// Terminal ownership uses persisted routing details in addition to workspace host identity.
 +pub fn same_terminal_remote_connection(
 +    left: Option<&RemoteConnectionOptions>,
@@ -109,7 +115,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
  struct GlobalTerminalThreadMetadataStore(Entity<TerminalThreadMetadataStore>);
  impl Global for GlobalTerminalThreadMetadataStore {}
  
-@@ -53,6 +73,7 @@ pub struct TerminalThreadMetadata {
+@@ -53,6 +79,7 @@ pub struct TerminalThreadMetadata {
      pub worktree_paths: WorktreePaths,
      pub remote_connection: Option<RemoteConnectionOptions>,
      pub working_directory: Option<PathBuf>,
@@ -117,7 +123,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
  }
  
  impl TerminalThreadMetadata {
-@@ -160,8 +181,12 @@ pub struct TerminalThreadMetadataStore {
+@@ -160,8 +187,12 @@ pub struct TerminalThreadMetadataStore {
      terminals_by_paths: HashMap<PathList, HashSet<TerminalId>>,
      terminals_by_main_paths: HashMap<PathList, HashSet<TerminalId>>,
      reload_task: Option<Shared<Task<()>>>,
@@ -130,7 +136,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
  }
  
  #[derive(Debug, PartialEq)]
-@@ -212,16 +237,35 @@ impl TerminalThreadMetadataStore {
+@@ -212,16 +243,35 @@ impl TerminalThreadMetadataStore {
          self.terminals.get(&terminal_id)
      }
  
@@ -166,7 +172,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
      pub fn entries_for_path<'a>(
          &'a self,
          path_list: &PathList,
-@@ -233,8 +277,10 @@ impl TerminalThreadMetadataStore {
+@@ -233,8 +283,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -179,7 +185,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
              })
      }
  
-@@ -249,8 +295,10 @@ impl TerminalThreadMetadataStore {
+@@ -249,11 +301,14 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -192,20 +198,24 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
              })
      }
  
-@@ -262,8 +310,10 @@ impl TerminalThreadMetadataStore {
++    /// Unknown legacy routes can still own this root.
+     pub fn path_is_referenced_by_terminal(
+         &self,
+         terminal_id: Option<TerminalId>,
+@@ -262,8 +317,10 @@ impl TerminalThreadMetadataStore {
      ) -> bool {
          self.entries().any(|terminal| {
              Some(terminal.terminal_id) != terminal_id
 -                && terminal.remote_connection.as_ref().map(|o| o.identity())
 -                    == remote_connection.map(|o| o.identity())
-+                && same_terminal_remote_connection(
++                && crate::thread_worktree_archive::archive_root_owner_matches(
 +                    terminal.remote_connection.as_ref(),
 +                    remote_connection,
 +                )
                  && terminal
                      .folder_paths()
                      .paths()
-@@ -273,10 +323,57 @@ impl TerminalThreadMetadataStore {
+@@ -273,10 +330,73 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn save(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
@@ -215,10 +225,10 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
 +            return;
 +        }
 +        self.deleted_terminal_ids.remove(&metadata.terminal_id);
-+        self.save_internal(metadata);
-+        cx.notify();
-+    }
-+
+         self.save_internal(metadata);
+         cx.notify();
+     }
+ 
 +    /// A confirmed newly created session must stay recoverable even if its
 +    /// window disappeared or a close is waiting for creation to finish.
 +    pub fn retain_created_session(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
@@ -227,10 +237,10 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
 +            return;
 +        }
 +        self.deleted_terminal_ids.remove(&id);
-         self.save_internal(metadata);
-         cx.notify();
-     }
- 
++        self.save_internal(metadata);
++        cx.notify();
++    }
++
 +    pub fn begin_intentional_close(&mut self, terminal_id: TerminalId) -> bool {
 +        !self.intentionally_closed_terminal_ids.contains(&terminal_id)
 +            && self.closing_terminal_ids.insert(terminal_id)
@@ -260,10 +270,26 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
 +        }
 +    }
 +
++    /// Removes the saved record after explicit user confirmation, without contacting a daemon.
++    pub fn forget_unlocated_terminal(
++        &mut self,
++        terminal_id: TerminalId,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        if self.is_restore_blocked(terminal_id)
++            || !self.entry(terminal_id).is_some_and(|entry| entry.shpool_context.is_none())
++        {
++            return false;
++        }
++        self.intentionally_closed_terminal_ids.insert(terminal_id);
++        self.delete(terminal_id, cx);
++        true
++    }
++
      pub fn rename_terminal(
          &mut self,
          terminal_id: TerminalId,
-@@ -310,8 +407,10 @@ impl TerminalThreadMetadataStore {
+@@ -310,8 +430,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter(|id| {
                  self.terminals.get(id).is_some_and(|terminal| {
@@ -276,7 +302,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
                  })
              })
              .copied()
-@@ -331,8 +430,111 @@ impl TerminalThreadMetadataStore {
+@@ -331,8 +453,111 @@ impl TerminalThreadMetadataStore {
          cx.notify();
      }
  
@@ -389,7 +415,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
              if existing.folder_paths() != metadata.folder_paths()
                  && let Some(ids) = self.terminals_by_paths.get_mut(existing.folder_paths())
              {
-@@ -372,6 +574,9 @@ impl TerminalThreadMetadataStore {
+@@ -372,6 +597,9 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
@@ -399,7 +425,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
          if let Some(terminal) = self.terminals.remove(&terminal_id) {
              if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                  ids.remove(&terminal_id);
-@@ -420,7 +625,11 @@ impl TerminalThreadMetadataStore {
+@@ -420,7 +648,11 @@ impl TerminalThreadMetadataStore {
              terminals: HashMap::default(),
              terminals_by_paths: HashMap::default(),
              terminals_by_main_paths: HashMap::default(),
@@ -411,7 +437,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
              pending_terminal_ops_tx: tx,
              _db_operations_task,
          };
-@@ -448,19 +657,33 @@ impl TerminalThreadMetadataStore {
+@@ -448,19 +680,33 @@ impl TerminalThreadMetadataStore {
                          db.list()
                              .context("Failed to fetch terminal thread metadata")
                      })
@@ -453,7 +479,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
                      cx.notify();
                  })
                  .ok();
-@@ -472,6 +695,11 @@ impl TerminalThreadMetadataStore {
+@@ -472,6 +718,11 @@ impl TerminalThreadMetadataStore {
  
  struct TerminalThreadMetadataDb(ThreadSafeConnection);
  
@@ -465,7 +491,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
  impl Domain for TerminalThreadMetadataDb {
      const NAME: &str = stringify!(TerminalThreadMetadataDb);
  
-@@ -488,20 +716,52 @@ impl Domain for TerminalThreadMetadataDb {
+@@ -488,20 +739,52 @@ impl Domain for TerminalThreadMetadataDb {
              main_worktree_paths_order TEXT,
              remote_connection TEXT
          ) STRICT;
@@ -522,7 +548,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
      }
  
      pub async fn save(&self, row: TerminalThreadMetadata) -> anyhow::Result<()> {
-@@ -526,26 +786,31 @@ impl TerminalThreadMetadataDb {
+@@ -526,26 +809,31 @@ impl TerminalThreadMetadataDb {
              } else {
                  (Some(main_serialized.paths), Some(main_serialized.order))
              };
@@ -564,7 +590,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
              let mut stmt = Statement::prepare(conn, sql)?;
              let mut i = stmt.bind(&terminal_id, 1)?;
              i = stmt.bind(&title, i)?;
-@@ -556,7 +821,8 @@ impl TerminalThreadMetadataDb {
+@@ -556,7 +844,8 @@ impl TerminalThreadMetadataDb {
              i = stmt.bind(&folder_paths_order, i)?;
              i = stmt.bind(&main_worktree_paths, i)?;
              i = stmt.bind(&main_worktree_paths_order, i)?;
@@ -574,7 +600,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
              stmt.exec()
          })
          .await
-@@ -592,6 +858,12 @@ impl Column for TerminalThreadMetadata {
+@@ -592,6 +881,12 @@ impl Column for TerminalThreadMetadata {
              Column::column(statement, next)?;
          let (remote_connection_json, next): (Option<String>, i32) =
              Column::column(statement, next)?;
@@ -587,7 +613,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
  
          let folder_paths = folder_paths_str
              .map(|paths| {
-@@ -616,12 +888,15 @@ impl Column for TerminalThreadMetadata {
+@@ -616,12 +911,15 @@ impl Column for TerminalThreadMetadata {
              .map(serde_json::from_str::<RemoteConnectionOptions>)
              .transpose()
              .context("deserialize terminal thread remote connection")?;
@@ -604,7 +630,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
                  terminal_id: TerminalId::from_key_string(&terminal_id)?,
                  title: SharedString::from(title),
                  custom_title: custom_title
-@@ -653,6 +928,7 @@ mod tests {
+@@ -653,6 +951,7 @@ mod tests {
      fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
          let now = Utc::now();
          TerminalThreadMetadata {
@@ -612,10 +638,34 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
              terminal_id: TerminalId::new(),
              title: SharedString::from(title.to_string()),
              custom_title: None,
-@@ -663,6 +939,383 @@ mod tests {
+@@ -663,6 +962,407 @@ mod tests {
          }
      }
  
++    #[gpui::test]
++    fn test_forget_unlocated_terminal_only_removes_unowned_record(cx: &mut TestAppContext) {
++        init_test(cx);
++        let legacy = metadata("Old ordinary terminal", WorktreePaths::default());
++        let mut located = metadata("Managed terminal", WorktreePaths::default());
++        located.shpool_context = Some(project::terminals::ShpoolSessionContext::for_test());
++        cx.update(|cx| {
++            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
++                store.save(legacy.clone(), cx);
++                store.save(located.clone(), cx);
++                assert!(!store.forget_unlocated_terminal(located.terminal_id, cx));
++                assert!(store.begin_intentional_close(legacy.terminal_id));
++                assert!(!store.forget_unlocated_terminal(legacy.terminal_id, cx));
++                store.complete_intentional_close(legacy.terminal_id, false, cx);
++                assert!(store.forget_unlocated_terminal(legacy.terminal_id, cx));
++                assert!(store.entry(legacy.terminal_id).is_none());
++                assert_eq!(store.entry(located.terminal_id), Some(&located));
++                assert!(store.is_restore_blocked(legacy.terminal_id));
++                store.save(legacy.clone(), cx);
++                assert!(store.entry(legacy.terminal_id).is_none());
++            });
++        });
++    }
++
 +    #[gpui::test]
 +    async fn test_intentional_close_blocks_restore_and_tombstones_stale_snapshots(
 +        cx: &mut TestAppContext,
@@ -996,7 +1046,7 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
      #[test]
      fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
          assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
-@@ -792,4 +1445,560 @@ mod tests {
+@@ -792,4 +1492,577 @@ mod tests {
              );
          });
      }
@@ -1401,17 +1451,17 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
 +    ) {
 +        init_test(cx);
 +
-+        let connection = |configuration: &str| {
++        let connection = |host: &str, args: &[&str]| {
 +            RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
-+                host: "same-host".into(),
++                host: host.into(),
 +                username: Some("developer".into()),
 +                port: Some(22),
-+                args: Some(vec!["-F".into(), configuration.into()]),
++                args: Some(args.iter().map(|arg| (*arg).to_string()).collect()),
 +                ..Default::default()
 +            })
 +        };
-+        let project_connection = connection("work.conf");
-+        let other_connection = connection("personal.conf");
++        let project_connection = connection("same-host", &["-F", "work.conf"]);
++        let other_connection = connection("same-host", &["-F", "personal.conf"]);
 +        let project_paths = PathList::new(&[Path::new("/repo")]);
 +        let project_worktree_paths = WorktreePaths::from_folder_paths(&project_paths);
 +
@@ -1425,10 +1475,19 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
 +        other_destination.remote_connection = Some(other_connection.clone());
 +        let other_destination_id = other_destination.terminal_id;
 +
++        let linked_path = Path::new("/repo-linked");
++        let mut archive_reference = metadata(
++            "Archive reference",
++            WorktreePaths::from_folder_paths(&PathList::new(&[linked_path])),
++        );
++        archive_reference.remote_connection =
++            Some(connection("same-host", &["-o", "ServerAliveInterval=10"]));
++
 +        cx.update(|cx| {
 +            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
 +                store.save(matching, cx);
 +                store.save(other_destination, cx);
++                store.save(archive_reference, cx);
 +                store.update_worktree_paths_for_project(
 +                    &project_worktree_paths,
 +                    PathStyle::local(),
@@ -1462,12 +1521,20 @@ index 06ba365b6ee65b20fc7704a1075c9a6aa9eafbaa..3171b10fc0f778a4c0130a6adf5dd5f3
 +                "grouping and activation lookups must exclude the other SSH destination"
 +            );
 +            assert!(
++                store.path_is_referenced_by_terminal(
++                    None,
++                    linked_path,
++                    Some(&connection("same-host", &["-o", "ServerAliveInterval=20"])),
++                ),
++                "archive cleanup must keep a worktree in use through different keepalive options"
++            );
++            assert!(
 +                !store.path_is_referenced_by_terminal(
 +                    None,
-+                    Path::new("/repo"),
-+                    Some(&other_connection),
++                    linked_path,
++                    Some(&connection("other-host", &["-o", "ServerAliveInterval=10"])),
 +                ),
-+                "archive cleanup must not treat another SSH destination as a path reference"
++                "archive cleanup must not treat the same path on another SSH host as a reference"
 +            );
 +        });
 +    }
@@ -1678,7 +1745,7 @@ index 79bbfe0bd12f1a72556664fe72d55c0b1cdf9e5b..75892e93909e7347b7661158fa97c3eb
      async fn test_project(
          fs: Arc<dyn Fs>,
 diff --git a/crates/project/src/terminals.rs b/crates/project/src/terminals.rs
-index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9ed7469a8 100644
+index c7f59903a4965f88d402be71f710ea2ba5e1f766..8426df6af156b8e55efc8f1232f6d009eb7ad6c9 100644
 --- a/crates/project/src/terminals.rs
 +++ b/crates/project/src/terminals.rs
 @@ -16,7 +16,7 @@ use std::{
@@ -1690,7 +1757,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
      terminal_settings::TerminalSettings,
  };
  use util::{
-@@ -25,8 +25,465 @@ use util::{
+@@ -25,8 +25,466 @@ use util::{
  
  use crate::{Project, ProjectPath};
  
@@ -1849,6 +1916,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +    socket: PathBuf,
 +    session_name: String,
 +    title_override: Option<String>,
++    reattaching: bool,
 +}
 +
 +#[cfg(any(test, feature = "test-support"))]
@@ -2156,7 +2224,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
  }
  
  impl Project {
-@@ -253,6 +710,7 @@ impl Project {
+@@ -253,6 +711,7 @@ impl Project {
                          cx,
                          activation_script,
                          path_style,
@@ -2164,7 +2232,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
                      ))
                  })??
                  .await?;
-@@ -287,7 +745,525 @@ impl Project {
+@@ -287,7 +746,526 @@ impl Project {
          cwd: Option<PathBuf>,
          cx: &mut Context<Self>,
      ) -> Task<Result<Entity<Terminal>>> {
@@ -2289,6 +2357,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +                            socket: shpool.socket,
 +                            session_name: session_name.clone(),
 +                            title_override,
++                            reattaching: session == PersistentSession::Reattached,
 +                        }),
 +                        session,
 +                    )
@@ -2328,7 +2397,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +                        if let Some(command) = &command {
 +                            let args = match build_shpool_attach_args(
 +                                &command.socket,
-+                                cwd.as_deref(),
++                                cwd.as_deref().filter(|_| !command.reattaching),
 +                                &command.session_name,
 +                                &settings.shell,
 +                            ) {
@@ -2676,9 +2745,9 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +                Ok(script) => self.exec_shpool_context_script(script, cx),
 +                Err(error) => return Task::ready(Err(error)),
 +            },
-+            None => self.exec_script_in_sh_at(
++            None => self.exec_script_in_sh_with_environment(
 +                if allow_daemon_start { SHPOOL_PROBE_SCRIPT } else { SHPOOL_EXISTING_PROBE_SCRIPT }
-+                    .to_string(), cwd, cx,
++                    .to_string(), cwd, false, cx,
 +            ),
 +        };
 +        cx.background_spawn(async move {
@@ -2691,7 +2760,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
      }
  
      /// Creates a local terminal even if the project is remote.
-@@ -304,30 +1280,43 @@ impl Project {
+@@ -304,33 +1282,48 @@ impl Project {
              // Local project: use project directory like normal terminals
              self.active_project_directory(cx).map(|p| p.to_path_buf())
          };
@@ -2744,8 +2813,14 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +        let settings_location = self.terminal_settings_location(path.as_deref(), cx);
          let settings = TerminalSettings::get(settings_location, cx).clone();
          let detect_venv = settings.detect_venv.as_option().is_some();
-         let local_path = if is_via_remote { None } else { path.clone() };
-@@ -344,9 +1333,11 @@ impl Project {
+-        let local_path = if is_via_remote { None } else { path.clone() };
++        // The client runs independently of the daemon's shell directory.
++        let client_path = path.clone().filter(|_| command.is_none());
++        let local_path = if is_via_remote { None } else { client_path.clone() };
+ 
+         // See create_terminal_task: scope the toolchain lookup to the
+         // worktree the terminal is opened in, not the active editor's
+@@ -344,9 +1337,11 @@ impl Project {
              })
              .into_iter()
              .collect();
@@ -2758,7 +2833,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
              .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
              .collect::<Vec<_>>();
          let remote_client = if force_local {
-@@ -400,6 +1391,22 @@ impl Project {
+@@ -400,6 +1395,22 @@ impl Project {
              } else {
                  None
              };
@@ -2767,7 +2842,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +                    let configured_shell = remote_shell.as_ref().unwrap_or(&settings.shell);
 +                    let args = build_shpool_attach_args(
 +                        &command.socket,
-+                        path.as_deref(),
++                        path.as_deref().filter(|_| !command.reattaching),
 +                        &command.session_name,
 +                        configured_shell,
 +                    )?;
@@ -2781,7 +2856,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
              let shell_program = remote_shell.as_ref().map(Shell::program).unwrap_or(shell);
              let shell_kind = ShellKind::new(&shell_program, path_style.is_windows());
              let mut env = env_task.await.unwrap_or_default();
-@@ -430,16 +1437,29 @@ impl Project {
+@@ -430,16 +1441,29 @@ impl Project {
                          match remote_client {
                              Some(remote_client) => {
                                  let empty_args = Vec::new();
@@ -2799,7 +2874,8 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
                                          Some((program, args))
                                      }
                                  };
-                                 create_remote_shell(spawn_command, env, path, remote_client, cx)?
+-                                create_remote_shell(spawn_command, env, path, remote_client, cx)?
++                                create_remote_shell(spawn_command, env, client_path, remote_client, cx)?
                              }
 -                            None => (settings.shell, env),
 +                            None => match command {
@@ -2816,7 +2892,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
                          }
                      };
                      anyhow::Ok(TerminalBuilder::new(
-@@ -457,6 +1477,7 @@ impl Project {
+@@ -457,6 +1481,7 @@ impl Project {
                          cx,
                          activation_script,
                          path_style,
@@ -2824,16 +2900,14 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
                      ))
                  })??
                  .await?;
-@@ -550,13 +1571,113 @@ impl Project {
+@@ -550,6 +1575,116 @@ impl Project {
          TerminalSettings::get(settings_location, cx)
      }
  
--    pub fn exec_in_shell(
 +    /// A captured daemon locator must not be reinterpreted through current
 +    /// project roots, shell settings, PATH, HOME or XDG_RUNTIME_DIR.
 +    fn exec_shpool_context_script(
-         &self,
--        command: String,
++        &self,
 +        script: String,
 +        cx: &mut Context<Self>,
 +    ) -> Task<Result<smol::process::Command>> {
@@ -2864,10 +2938,9 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +    pub fn exec_script_in_sh(
 +        &self,
 +        script: String,
-         cx: &mut Context<Self>,
-     ) -> Task<Result<smol::process::Command>> {
-         let path = self.first_project_directory(cx);
--        let remote_client = self.remote_client.clone();
++        cx: &mut Context<Self>,
++    ) -> Task<Result<smol::process::Command>> {
++        let path = self.first_project_directory(cx);
 +        self.exec_script_in_sh_at(script, path, cx)
 +    }
 +
@@ -2875,6 +2948,16 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +        &self,
 +        script: String,
 +        path: Option<PathBuf>,
++        cx: &mut Context<Self>,
++    ) -> Task<Result<smol::process::Command>> {
++        self.exec_script_in_sh_with_environment(script, path, true, cx)
++    }
++
++    fn exec_script_in_sh_with_environment(
++        &self,
++        script: String,
++        path: Option<PathBuf>,
++        use_local_cwd: bool,
 +        cx: &mut Context<Self>,
 +    ) -> Task<Result<smol::process::Command>> {
 +        if self.path_style(cx).is_windows() {
@@ -2917,7 +3000,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +                        let mut command = new_std_command(program);
 +                        command.args(args);
 +                        command.envs(env);
-+                        if let Some(path) = path {
++                        if let Some(path) = path.filter(|_| use_local_cwd) {
 +                            command.current_dir(path);
 +                        }
 +                        Ok(command)
@@ -2931,17 +3014,10 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +        })
 +    }
 +
-+    pub fn exec_in_shell(
-+        &self,
-+        command: String,
-+        cx: &mut Context<Self>,
-+    ) -> Task<Result<smol::process::Command>> {
-+        let path = self.first_project_directory(cx);
-+        let remote_client = self.remote_client.clone();
-         let settings = self.terminal_settings(&path, cx).clone();
-         let shell = remote_client
-             .as_ref()
-@@ -747,9 +1868,78 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
+     pub fn exec_in_shell(
+         &self,
+         command: String,
+@@ -747,9 +1882,78 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -3021,7 +3097,7 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
      fn prepared_cmd_task(command_arg: &str) -> SpawnInTerminal {
          SpawnInTerminal {
              command: Some("cmd.exe".to_string()),
-@@ -926,4 +2116,1282 @@ mod tests {
+@@ -926,4 +2130,1328 @@ mod tests {
              },
          );
      }
@@ -3817,6 +3893,52 @@ index c7f59903a4965f88d402be71f710ea2ba5e1f766..9077cf0e17f4c18525dd3099957397f9
 +            assert_eq!(String::from_utf8(output.stdout).unwrap(),
 +                format!("{}|{value}", std::fs::canonicalize(path).unwrap().display()));
 +        }
++
++        std::fs::remove_dir(&second).unwrap();
++        let mut command = project
++            .update(cx, |project, cx| {
++                project.exec_script_in_sh_with_environment(
++                    "printf '%s' \"$SHPOOL_TEST_ROOT\"".into(),
++                    Some(second.clone()),
++                    false,
++                    cx,
++                )
++            })
++            .await
++            .unwrap();
++        let output = command.output().await.unwrap();
++        assert!(output.status.success());
++        assert_eq!(output.stdout, b"second");
++
++        let fake = project.update(cx, |project, _| project.enable_fake_shpool(&["zed-saved"]));
++        let restored = project
++            .update(cx, |project, cx| {
++                project.create_persistent_terminal_shell_in_context(
++                    Some(second),
++                    "zed-saved".into(),
++                    None,
++                    None,
++                    true,
++                    cx,
++                )
++            })
++            .await
++            .unwrap();
++        assert_eq!(restored.session, PersistentSession::Reattached);
++        let created = project
++            .update(cx, |project, cx| {
++                project.create_persistent_terminal_shell(Some(first.clone()), "zed-new".into(), None, cx)
++            })
++            .await
++            .unwrap();
++        assert_eq!(created.session, PersistentSession::Created);
++        let args = fake.attach_args_history();
++        assert!(!args[0].1.iter().any(|arg| arg == "--dir"));
++        assert!(
++            args[1].1.windows(2).any(|pair| {
++                pair[0] == "--dir" && pair[1] == first.to_str().unwrap()
++            })
++        );
 +    }
 +
 +    #[test]
@@ -5301,10 +5423,10 @@ index 3b862dbc40600e814622096413981238bc0c5ab0..437010273a067ecf56e22f68c2eebb12
                  Event::SelectionsChanged => {
                      window.invalidate_character_coordinates();
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 1b9adc966ced01eced1cdc905b29836fd704abec..5442e4fd35fbc093ce70aa761f9d7d0d9cd09aa0 100644
+index 5e019eae00e06f4c50ee12d76deb11e08a5a5f97..5026286a363bb2f6a34da3803aa274d547c74cfd 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
-@@ -866,6 +866,10 @@ impl Pane {
+@@ -879,6 +879,10 @@ impl Pane {
          cx.notify();
      }
  
