@@ -1,4 +1,4 @@
-From 7abe4bceb9ca7b959038b07ec7ca20c492af7a34 Mon Sep 17 00:00:00 2001
+From 53582dcb7a0582d552f6341d3ca228ee1ded6bf0 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Thu, 15 Oct 2026 00:00:00 +0000
 Subject: [PATCH 05/10] Preserve workspace groups and close consent
@@ -830,7 +830,7 @@ index 01d8e217f006479765b75b4732aa7232df04b1c3..50b6097771b39f10c9845d49525e5c8b
              }
  
 diff --git a/crates/workspace/src/multi_workspace_tests.rs b/crates/workspace/src/multi_workspace_tests.rs
-index d60a676228b4739c387644389c053c41996ef7c3..c41ca297823da63f00bf198e7113b6ba6c3d26bf 100644
+index d60a676228b4739c387644389c053c41996ef7c3..040d49270c46a761862d1ba3f8dfa50fe2cb4417 100644
 --- a/crates/workspace/src/multi_workspace_tests.rs
 +++ b/crates/workspace/src/multi_workspace_tests.rs
 @@ -1,7 +1,7 @@
@@ -1061,7 +1061,7 @@ index d60a676228b4739c387644389c053c41996ef7c3..c41ca297823da63f00bf198e7113b6ba
 +        });
 +
 +    let switched = Rc::new(Cell::new(false));
-+    let _pending_fallback = cx.update(|cx| {
++    let _pending_fallback = cx.update(|_, cx| {
 +        let workspace_b = workspace_b.clone();
 +        let workspace_c = workspace_c.clone();
 +        let switched = switched.clone();

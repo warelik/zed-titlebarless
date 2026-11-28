@@ -1,4 +1,4 @@
-From 1d022ab2eb4b8852645cbf8c8a646704a892aff8 Mon Sep 17 00:00:00 2001
+From 2a7cf1e4cb8e13ae6c21647c9ff5cf8038cf01dc Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 11:03:26 +0300
 Subject: [PATCH 08/10] Show project, thread and terminal tabs in the agent
@@ -3284,7 +3284,7 @@ index 50b6097771b39f10c9845d49525e5c8b8ffa345b..e86c3b64097df34ce6ee85c016f6966c
                  let weak = cx.weak_entity();
  
 diff --git a/crates/workspace/src/multi_workspace_tests.rs b/crates/workspace/src/multi_workspace_tests.rs
-index c41ca297823da63f00bf198e7113b6ba6c3d26bf..1fb0c1cf53b9624ad954fa5d5021ef1676423e3e 100644
+index 040d49270c46a761862d1ba3f8dfa50fe2cb4417..4ed13487302801e28107148072f97fea7a5bbcd7 100644
 --- a/crates/workspace/src/multi_workspace_tests.rs
 +++ b/crates/workspace/src/multi_workspace_tests.rs
 @@ -117,6 +117,90 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
