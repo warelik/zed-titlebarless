@@ -429,6 +429,10 @@
     ],
     [
       "agent_ui",
+      "test_remove_root_returns_error_and_rolls_back_on_remove_dir_failure"
+    ],
+    [
+      "agent_ui",
       "test_shpool_reservation_survives_metadata_rewrite_and_reloads"
     ],
     [
@@ -966,6 +970,10 @@
     [
       "sidebar",
       "test_worktree_archive_keeps_checkpoint_after_git_cleanup_failure"
+    ],
+    [
+      "sidebar",
+      "test_worktree_archive_keeps_checkpoint_after_partial_directory_removal"
     ],
     [
       "sidebar",

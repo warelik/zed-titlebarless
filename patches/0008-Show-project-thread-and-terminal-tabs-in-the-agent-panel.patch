@@ -1,4 +1,4 @@
-From 5aceb97e34a6afd3001a6b4e7a0e9b80a0c556b4 Mon Sep 17 00:00:00 2001
+From ac934dfe5c8ebfb8b3a249e26dbd87bd9e6f327d Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 11:03:26 +0300
 Subject: [PATCH 08/10] Show project, thread and terminal tabs in the agent
@@ -616,7 +616,7 @@ index ff3e07024f19bc94bf17c6960c6d3b386fb6cd51..aa34474c928a90731f01fee9a92bb468
      /// references `path` in its folder paths. Used to determine whether a
      /// worktree can safely be removed from disk.
 diff --git a/crates/agent_ui/src/thread_worktree_archive.rs b/crates/agent_ui/src/thread_worktree_archive.rs
-index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc23348b15fb2 100644
+index 006c7f33c9cf7380967b539768ba31b2482e7ab5..3fd606379169e1ae0e976d2caeba061cc88972f6 100644
 --- a/crates/agent_ui/src/thread_worktree_archive.rs
 +++ b/crates/agent_ui/src/thread_worktree_archive.rs
 @@ -8,7 +8,9 @@ use anyhow::{Context as _, Result, anyhow};
@@ -775,7 +775,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
      let main_repo_path = linked_snapshot.main_worktree_abs_path()?.to_path_buf();
  
      // Only archive worktrees that live inside the Zed-managed worktrees
-@@ -202,39 +268,63 @@ pub fn build_root_plan(
+@@ -202,39 +268,79 @@ pub fn build_root_plan(
          affected_projects,
          worktree_repo: repo,
          branch_name,
@@ -793,12 +793,13 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  /// This is the destructive counterpart to [`persist_worktree_state`]. It
  /// first detaches the worktree from every [`AffectedProject`], waits for
  /// each project to fully release it, then asks the main repository to
- /// delete the worktree directory. If the git removal fails, the worktree
+-/// delete the worktree directory. If the git removal fails, the worktree
 -/// is re-added to each project via [`rollback_root`].
 -pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
 -    verify_created_by_zed(&root, cx).await?;
-+/// is re-added to each project via [`rollback_root`]. A veto returns
-+/// `Ok(false)` and leaves the worktree in place.
++/// delete the worktree directory. If directory removal fails, a verified
++/// surviving worktree can be reattached without discarding its checkpoint.
++/// A veto returns `Ok(false)` and leaves the worktree in place.
 +pub async fn remove_root(
 +    root: &RootPlan,
 +    can_remove: impl Fn(&RootPlan, RootRemovalStage, &App) -> bool + 'static,
@@ -821,6 +822,22 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
 -                wait
 -            })
 +    verify_created_by_zed(root, cx).await?;
++
++    let fs = cx.update(|cx| {
++        root.affected_projects
++            .first()
++            .map(|affected| affected.project.read(cx).fs().clone())
++    });
++    let original = if let Some(fs) = fs {
++        fs.metadata(&root.root_path)
++            .await
++            .log_err()
++            .flatten()
++            .filter(|metadata| metadata.is_dir && !metadata.is_symlink)
++            .map(|metadata| (fs, metadata))
++    } else {
++        None
++    };
 +
 +    let release_tasks = cx.update(|cx| {
 +        can_remove(root, RootRemovalStage::Detach, cx).then(|| {
@@ -847,20 +864,20 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
 -        return Err(error);
 +    let result = remove_root_after_worktree_removal(root, release_tasks, can_remove, cx).await;
 +    if !matches!(&result, Ok(true)) {
-+        // A guarded removal can delete the checkout before Git reports an
-+        // error. Re-adding that path to live projects would expose a partial
-+        // tree and make a later checkpoint restore overwrite newer edits.
-+        let removal_uncertain = result
++        let uncertainty = result
 +            .as_ref()
-+            .is_err_and(|error| error.is::<WorktreeRemovalUncertain>());
-+        if !removal_uncertain {
-+            rollback_root(root, cx).await;
++            .err()
++            .and_then(|error| error.downcast_ref::<WorktreeRemovalUncertain>());
++        if matches!(uncertainty, None | Some(WorktreeRemovalUncertain::Directory))
++            && let Some((fs, original)) = original
++        {
++            reattach_surviving_root(root, fs.as_ref(), original, cx).await;
 +        }
 +        return result;
      }
  
      // The worktree is gone, so its registry record is now stale. If the
-@@ -251,7 +341,7 @@ pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
+@@ -251,7 +357,7 @@ pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
      .await
      .log_err();
  
@@ -869,7 +886,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  }
  
  /// Confirms that the worktree on disk is still the one Zed created, by
-@@ -267,7 +357,7 @@ pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
+@@ -267,7 +373,7 @@ pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
  ///   skip the worktree entirely) and an error is returned so the caller
  ///   leaves the directory untouched.
  /// - Creation time cannot be read: return an error but keep the record,
@@ -878,7 +895,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  async fn verify_created_by_zed(root: &RootPlan, cx: &mut AsyncApp) -> Result<()> {
      let receiver = root.worktree_repo.update(cx, |repo: &mut Repository, _cx| {
          repo.worktree_created_at(root.root_path.clone())
-@@ -307,35 +397,35 @@ async fn verify_created_by_zed(root: &RootPlan, cx: &mut AsyncApp) -> Result<()>
+@@ -307,35 +413,35 @@ async fn verify_created_by_zed(root: &RootPlan, cx: &mut AsyncApp) -> Result<()>
  async fn remove_root_after_worktree_removal(
      root: &RootPlan,
      release_tasks: Vec<Task<Result<()>>>,
@@ -914,7 +931,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
          .await
 -        .map_err(|_| anyhow!("git worktree metadata cleanup was canceled"))?;
 +        .context("git worktree metadata cleanup was canceled")
-+        .context(WorktreeRemovalUncertain)?;
++        .context(WorktreeRemovalUncertain::Unknown)?;
      // `project` may be a live workspace project or a temporary one created
      // by `find_or_create_repository`. In the temporary case we must keep it
      // alive until the repo removes the worktree
@@ -928,7 +945,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  }
  
  /// Finds a live `Repository` entity for the given path, or creates a temporary
-@@ -348,7 +438,7 @@ async fn remove_root_after_worktree_removal(
+@@ -348,7 +454,7 @@ async fn remove_root_after_worktree_removal(
  /// a `Project::local`; for remote paths we build a `Project::remote` through
  /// the connection pool (reusing the existing SSH transport), which requires
  /// the caller to pass the matching `RemoteConnectionOptions` so we only match
@@ -937,7 +954,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  /// caller keeps the returned `Entity<Project>` alive for the duration of the
  /// git operations, then drops it.
  ///
-@@ -359,6 +449,15 @@ async fn find_or_create_repository(
+@@ -359,6 +465,15 @@ async fn find_or_create_repository(
      repo_path: &Path,
      remote_connection: Option<&RemoteConnectionOptions>,
      cx: &mut AsyncApp,
@@ -953,7 +970,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  ) -> Result<(Entity<Repository>, Entity<Project>)> {
      let repo_path_owned = repo_path.to_path_buf();
      let remote_connection_owned = remote_connection.cloned();
-@@ -371,9 +470,9 @@ async fn find_or_create_repository(
+@@ -371,9 +486,9 @@ async fn find_or_create_repository(
              .into_iter()
              .filter_map(|workspace| {
                  let project = workspace.read(cx).project().clone();
@@ -966,7 +983,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
                      return None;
                  }
  
-@@ -405,6 +504,10 @@ async fn find_or_create_repository(
+@@ -405,6 +520,10 @@ async fn find_or_create_repository(
      // remote project. Each RemoteClient gets its own server-side headless
      // project, so there are no RPC routing conflicts with other projects.
      let temp_project = if let Some(connection) = remote_connection_owned {
@@ -977,7 +994,56 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
          let remote_client = cx
              .update(|cx| {
                  if !remote::has_active_connection(&connection, cx) {
-@@ -527,7 +630,11 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
+@@ -471,14 +590,43 @@ async fn find_or_create_repository(
+     Ok((repo, temp_project))
+ }
+ 
+-/// Re-adds the worktree to every affected project after a failed
+-/// [`remove_root`].
+-async fn rollback_root(root: &RootPlan, cx: &mut AsyncApp) {
++/// Reattaching is independent of retaining the recovery checkpoint.
++async fn reattach_surviving_root(
++    root: &RootPlan,
++    fs: &dyn fs::Fs,
++    original: fs::Metadata,
++    cx: &mut AsyncApp,
++) {
++    let receiver = root.worktree_repo.update(cx, |repo, _cx| {
++        repo.worktree_created_at(root.root_path.clone())
++    });
++    if !matches!(receiver.await, Ok(Ok(Some(created_at))) if created_at == root.recorded_created_at) {
++        return;
++    }
++
+     for affected in &root.affected_projects {
++        if !fs
++            .metadata(&root.root_path)
++            .await
++            .log_err()
++            .flatten()
++            .is_some_and(|current| {
++                current.is_dir
++                    && !current.is_symlink
++                    && current.inode == original.inode
++                    && current.mtime == original.mtime
++                    && current.len == original.len
++            })
++        {
++            return;
++        }
+         let task = affected.project.update(cx, |project, cx| {
+-            project.create_worktree(root.root_path.clone(), true, cx)
++            (!project.has_worktree_at_or_below(&root.root_path, |_| false, cx))
++                .then(|| project.create_worktree(&root.root_path, true, cx))
+         });
+-        task.await.log_err();
++        if let Some(task) = task {
++            task.await.log_err();
++        }
+     }
+ }
+ 
+@@ -527,7 +675,11 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
          })
      });
  
@@ -990,7 +1056,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
          .read_with(cx, |store, cx| {
              store.create_archived_worktree(
                  worktree_path_str.clone(),
-@@ -540,20 +647,17 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
+@@ -540,20 +692,17 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
              )
          })
          .await
@@ -1016,7 +1082,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
                      .folder_paths()
                      .paths()
                      .iter()
-@@ -570,17 +674,7 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
+@@ -570,17 +719,7 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
              })
              .await;
          if let Err(error) = link_result {
@@ -1035,7 +1101,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
              return Err(error.context("failed to link thread to archived worktree"));
          }
      }
-@@ -589,17 +683,19 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
+@@ -589,17 +728,19 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
      // This is fatal: without the ref, git gc will eventually collect the
      // WIP commits and a later restore will silently fail.
      let ref_name = archived_worktree_ref_name(archived_worktree_id);
@@ -1061,7 +1127,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
      // See note in `remove_root_after_worktree_removal`: this may be a live
      // or temporary project; dropping only matters in the temporary case.
      drop(_temp_project);
-@@ -616,21 +712,28 @@ pub async fn rollback_persist(archived_worktree_id: i64, root: &RootPlan, cx: &m
+@@ -616,21 +757,28 @@ pub async fn rollback_persist(archived_worktree_id: i64, root: &RootPlan, cx: &m
      if let Ok((main_repo, _temp_project)) =
          find_or_create_repository(&root.main_repo_path, root.remote_connection.as_ref(), cx).await
      {
@@ -1097,7 +1163,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
          .await
      {
          log::error!("Failed to delete archived worktree DB record during rollback: {error:#}");
-@@ -649,43 +752,39 @@ pub async fn restore_worktree_via_git(
+@@ -649,43 +797,39 @@ pub async fn restore_worktree_via_git(
      cx: &mut AsyncApp,
  ) -> Result<PathBuf> {
      let (main_repo, _temp_project) =
@@ -1167,7 +1233,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
                  return Err(error);
              }
          };
-@@ -786,37 +885,36 @@ pub async fn restore_worktree_via_git(
+@@ -786,37 +930,36 @@ pub async fn restore_worktree_via_git(
          .map_err(|_| anyhow!("restore_archive_checkpoint canceled"))
          .and_then(|r| r)
      {
@@ -1222,7 +1288,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  }
  
  /// Deletes the git ref and DB records for a single archived worktree.
-@@ -828,7 +926,7 @@ pub async fn cleanup_archived_worktree_record(
+@@ -828,7 +971,7 @@ pub async fn cleanup_archived_worktree_record(
  ) {
      // Delete the git ref from the main repo
      if let Ok((main_repo, _temp_project)) =
@@ -1231,7 +1297,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
      {
          let ref_name = archived_worktree_ref_name(row.id);
          let rx = main_repo.update(cx, |repo, _cx| repo.delete_ref(ref_name));
-@@ -967,6 +1065,36 @@ mod tests {
+@@ -967,6 +1110,36 @@ mod tests {
      use std::time::Duration;
      use workspace::MultiWorkspace;
  
@@ -1268,7 +1334,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
      fn init_test(cx: &mut TestAppContext) {
          cx.update(|cx| {
              let settings_store = SettingsStore::test(cx);
-@@ -1438,8 +1566,10 @@ mod tests {
+@@ -1438,8 +1611,10 @@ mod tests {
          );
  
          // Remove the root.
@@ -1281,7 +1347,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
  
          cx.run_until_parked();
  
-@@ -1534,9 +1664,13 @@ mod tests {
+@@ -1534,9 +1709,13 @@ mod tests {
          // remove_root should still succeed — fs.remove_dir with
          // ignore_if_not_exists handles NotFound, and git worktree remove
          // handles a missing working tree directory.
@@ -1298,7 +1364,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
      }
  
      #[gpui::test]
-@@ -1616,7 +1750,9 @@ mod tests {
+@@ -1616,7 +1795,9 @@ mod tests {
              })
              .expect("should produce a root plan while the record exists");
  
@@ -1309,7 +1375,7 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
          let error = task
              .await
              .expect_err("remove_root should refuse to delete a recreated worktree");
-@@ -1719,7 +1855,9 @@ mod tests {
+@@ -1719,7 +1900,9 @@ mod tests {
          let worktree_path = Path::new("/worktrees/project/feature/project");
          fs.set_remove_dir_error(worktree_path, "simulated remove_dir failure".to_string());
  
@@ -1320,11 +1386,74 @@ index 006c7f33c9cf7380967b539768ba31b2482e7ab5..7c539d124e32e79657dc2b2b783cc233
          let result = task.await;
  
          assert!(
+diff --git a/crates/fs/src/fs.rs b/crates/fs/src/fs.rs
+index e6ef06beb7095a7b4a8dea42af2cda80cf2a07a9..7f1a036e30be3dd5dc34f4764862da72bd4a24eb 100644
+--- a/crates/fs/src/fs.rs
++++ b/crates/fs/src/fs.rs
+@@ -1470,7 +1470,7 @@ struct FakeFsState {
+     path_write_counts: std::collections::HashMap<PathBuf, usize>,
+     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
+     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
+-    remove_dir_errors: std::collections::HashMap<PathBuf, String>,
++    remove_dir_errors: std::collections::HashMap<PathBuf, (String, Option<String>)>,
+     case_sensitive: bool,
+ }
+ 
+@@ -2688,7 +2688,22 @@ impl FakeFs {
+         self.state
+             .lock()
+             .remove_dir_errors
+-            .insert(Self::remove_dir_error_key(path.as_ref()), message);
++            .insert(Self::remove_dir_error_key(path.as_ref()), (message, None));
++    }
++
++    /// Deletes one child file before failing recursive directory removal.
++    pub fn set_partial_remove_dir_error(
++        &self,
++        path: impl AsRef<Path>,
++        child: &str,
++        message: String,
++    ) {
++        let mut components = Path::new(child).components();
++        assert!(matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none());
++        self.state.lock().remove_dir_errors.insert(
++            Self::remove_dir_error_key(path.as_ref()),
++            (message, Some(child.to_owned())),
++        );
+     }
+ 
+     pub fn clear_remove_dir_error(&self, path: impl AsRef<Path>) {
+@@ -2842,12 +2857,23 @@ impl FakeFs {
+         self.simulate_random_delay().await;
+ 
+         let path = normalize_path(path);
+-        if let Some(message) = self
++        let error = self
+             .state
+             .lock()
+             .remove_dir_errors
+             .get(&Self::remove_dir_error_key(&path))
+-        {
++            .cloned();
++        if let Some((message, child)) = error {
++            if let Some(child) = child.filter(|_| options.recursive) {
++                self.remove_file_inner(
++                    &path.join(child),
++                    RemoveOptions {
++                        ignore_if_not_exists: true,
++                        ..Default::default()
++                    },
++                )
++                .await?;
++            }
+             anyhow::bail!("{message}");
+         }
+         let parent_path = path.parent().context("cannot remove the root")?;
 diff --git a/crates/project/src/git_store.rs b/crates/project/src/git_store.rs
-index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2ed73fdf3b 100644
+index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..af11db8654f499257fca88a1d44e3fb70ac25153 100644
 --- a/crates/project/src/git_store.rs
 +++ b/crates/project/src/git_store.rs
-@@ -711,6 +711,33 @@ pub struct Repository {
+@@ -711,6 +711,41 @@ pub struct Repository {
      auto_fetch: AutoFetchState,
  }
  
@@ -1340,11 +1469,19 @@ index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2e
 +impl std::error::Error for WorktreeRemovalVetoed {}
 +
 +#[derive(Debug)]
-+pub struct WorktreeRemovalUncertain;
++pub enum WorktreeRemovalUncertain {
++    Directory,
++    GitCleanup,
++    Unknown,
++}
 +
 +impl std::fmt::Display for WorktreeRemovalUncertain {
 +    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        formatter.write_str("worktree removal may have changed files")
++        formatter.write_str(match self {
++            Self::Directory => "worktree directory removal may have changed files",
++            Self::GitCleanup => "Git cleanup failed after deleting the worktree directory",
++            Self::Unknown => "worktree removal may have changed files",
++        })
 +    }
 +}
 +
@@ -1358,7 +1495,7 @@ index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2e
  struct AutoFetchState {
      enabled: bool,
      interval_secs: u64,
-@@ -9643,6 +9670,31 @@ impl Repository {
+@@ -9643,6 +9678,31 @@ impl Repository {
      }
  
      pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
@@ -1390,7 +1527,7 @@ index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2e
          let id = self.id;
          let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();
          self.send_job(
-@@ -9651,6 +9703,15 @@ impl Repository {
+@@ -9651,6 +9711,15 @@ impl Repository {
              move |repo, cx| async move {
                  match repo {
                      RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
@@ -1406,11 +1543,10 @@ index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2e
                          // When forcing, delete the worktree directory ourselves before
                          // invoking git. `git worktree remove` can remove the admin
                          // metadata in `.git/worktrees/<name>` but fail to delete the
-@@ -9670,21 +9731,28 @@ impl Repository {
-                         // Non-force removals are left untouched before git runs:
+@@ -9671,20 +9740,31 @@ impl Repository {
                          // `git worktree remove` must see the dirty working tree to
                          // refuse the operation.
--                        if force {
+                         if force {
 -                            fs.remove_dir(
 -                                &path,
 -                                RemoveOptions {
@@ -1422,9 +1558,8 @@ index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2e
 -                            .with_context(|| {
 -                                format!("failed to delete worktree directory '{}'", path.display())
 -                            })?;
-+                        let removal = async {
-+                            if force {
-+                                fs.remove_dir(
++                            let result = fs
++                                .remove_dir(
 +                                    &path,
 +                                    RemoveOptions {
 +                                        recursive: true,
@@ -1434,13 +1569,17 @@ index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2e
 +                                .await
 +                                .with_context(|| {
 +                                    format!("failed to delete worktree directory '{}'", path.display())
-+                                })?;
++                                });
++                            if let Err(error) = result {
++                                if guarded {
++                                    return Err(error.context(WorktreeRemovalUncertain::Directory));
++                                }
++                                return Err(error);
 +                            }
-+                            backend.remove_worktree(path.clone(), force).await
 +                        }
-+                        .await;
++                        let removal = backend.remove_worktree(path.clone(), force).await;
 +                        if guarded {
-+                            removal.context(WorktreeRemovalUncertain)?;
++                            removal.context(WorktreeRemovalUncertain::GitCleanup)?;
 +                        } else {
 +                            removal?;
                          }
@@ -1449,7 +1588,7 @@ index a9ae9f5cd58ffa90a25f247c3abfbf9b6573d42a..20df22d03c2f72858401a3a080e5bb2e
  
                          let managed_worktree_base = cx.update(|cx| {
                              let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
-@@ -9708,6 +9776,9 @@ impl Repository {
+@@ -9708,6 +9788,9 @@ impl Repository {
                          Ok(())
                      }
                      RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
@@ -4093,7 +4232,7 @@ index 86d7f01d1108edf911ca5b0e7278ccc3d7282716..6aac95e3bfa3baaa6fad4efaa2057d04
          let serialized = SerializedSidebar {
              width: self.width_set_by_user.then(|| f32::from(self.width)),
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e877e5526 100644
+index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9c1387bbafc7ca9b9fd56210871cb89dce2161bf 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -1185,6 +1185,31 @@ async fn test_restored_width_preserves_legacy_resizes(cx: &mut TestAppContext) {
@@ -4485,13 +4624,21 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      for _ in 0..8 {
          cx.run_until_parked();
      }
-@@ -5117,6 +5383,230 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5117,6 +5383,252 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
      );
  }
  
 +#[gpui::test]
 +async fn test_worktree_archive_keeps_checkpoint_after_git_cleanup_failure(cx: &mut TestAppContext) {
 +    assert_interrupted_worktree_archive(SecondRootArchiveFailure::GitCleanup, cx).await;
++}
++
++#[gpui::test]
++async fn test_worktree_archive_keeps_checkpoint_after_partial_directory_removal(
++    cx: &mut TestAppContext,
++) {
++    assert_interrupted_worktree_archive(SecondRootArchiveFailure::PartialDirectoryRemoval, cx)
++        .await;
 +}
 +
 +#[gpui::test]
@@ -4516,6 +4663,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
 +#[derive(Clone, Copy)]
 +enum SecondRootArchiveFailure {
 +    GitCleanup,
++    PartialDirectoryRemoval,
 +    BeforeDeletion,
 +    Cancellation,
 +    QueuedOwner,
@@ -4571,6 +4719,11 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
 +        SecondRootArchiveFailure::GitCleanup => fs.set_remove_dir_error(
 +            repo_paths[1].join(".git/worktrees/feature"),
 +            "Git metadata cleanup failed".into(),
++        ),
++        SecondRootArchiveFailure::PartialDirectoryRemoval => fs.set_partial_remove_dir_error(
++            roots[1],
++            ".git",
++            "worktree directory removal failed".into(),
 +        ),
 +        SecondRootArchiveFailure::BeforeDeletion => {
 +            plans[1].recorded_created_at += Duration::from_secs(1);
@@ -4677,13 +4830,21 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
 +        "the thread must remain recoverable from the archive",
 +    );
 +    let second_deleted = matches!(failure, SecondRootArchiveFailure::GitCleanup);
++    let second_partial = matches!(failure, SecondRootArchiveFailure::PartialDirectoryRemoval);
++    let second_checkpoint_kept = second_deleted || second_partial;
 +    assert!(!fs.is_dir(roots[0]).await);
 +    assert_eq!(fs.is_dir(roots[1]).await, !second_deleted);
 +    let rows = read_rows(cx).await.unwrap();
-+    assert_eq!(rows.len(), if second_deleted { 2 } else { 1 });
++    assert_eq!(rows.len(), if second_checkpoint_kept { 2 } else { 1 });
++    if second_partial {
++        assert!(!fs.is_file(&roots[1].join(".git")).await);
++        assert!(!project.read_with(cx, |project, cx| {
++            project.has_worktree_at_or_below(roots[1], |_| false, cx)
++        }));
++    }
 +    for (index, root) in roots.into_iter().enumerate() {
 +        let row = rows.iter().find(|row| row.worktree_path.as_path() == root);
-+        assert_eq!(row.is_some(), index == 0 || second_deleted);
++        assert_eq!(row.is_some(), index == 0 || second_checkpoint_kept);
 +        fs.with_git_state(&repo_paths[index].join(".git"), false, |state| {
 +            if let Some(row) = row {
 +                let name = format!("refs/archived-worktrees/{}", row.id);
@@ -4716,7 +4877,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  #[gpui::test]
  async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -11784,11 +12274,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -11784,11 +12296,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -4729,7 +4890,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -11800,6 +12287,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -11800,6 +12309,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          .unwrap();
  
      // Move the branch to a different SHA.
@@ -4737,7 +4898,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      fs.with_git_state(Path::new("/project/.git"), false, |state| {
          state
              .refs
-@@ -11898,11 +12386,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -11898,11 +12408,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -4750,7 +4911,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -11915,6 +12400,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -11915,6 +12422,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
  
      // refs/heads/feature-b already points at "original-sha" (set by
      // add_linked_worktree_for_repo), matching original_commit_hash.
@@ -4758,7 +4919,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  
      let result = cx
          .spawn(|mut cx| async move {
-@@ -11996,11 +12482,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -11996,11 +12504,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -4771,7 +4932,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -12012,6 +12495,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12012,6 +12517,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
          .unwrap();
  
      // Remove the branch ref so change_branch will fail.
@@ -4779,7 +4940,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      fs.with_git_state(Path::new("/project/.git"), false, |state| {
          state.refs.remove("refs/heads/feature-d");
      })
-@@ -12043,6 +12527,20 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12043,6 +12549,20 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
      );
  }
  
@@ -4800,7 +4961,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  #[gpui::test]
  async fn test_restore_worktree_thread_uses_main_repo_project_group_key(cx: &mut TestAppContext) {
      // Activating an archived linked worktree thread whose directory has
-@@ -17702,6 +18200,37 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -17702,6 +18222,37 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
              .any(|worktree| worktree.read(cx).id() == replacement_worktree_id)
      }));
  
@@ -4838,7 +4999,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      let terminal_id = panel
          .update_in(cx, |panel, window, cx| {
              panel.insert_test_terminal("Feature Terminal", true, window, cx)
-@@ -18289,11 +18818,11 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -18289,11 +18840,11 @@ async fn test_remote_archive_thread_with_active_connection(
  ) {
      // End-to-end test of archiving a remote thread tied to a linked git
      // worktree. Archival should:
@@ -4855,7 +5016,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      //
      // The mock remote transport only supports one live `RemoteClient` per
      // connection at a time (each client's `start_proxy` replaces the
-@@ -18429,10 +18958,8 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -18429,10 +18980,8 @@ async fn test_remote_archive_thread_with_active_connection(
          other
      });
  
@@ -4868,7 +5029,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      let remote_connection = project.read_with(cx, |p, cx| p.remote_connection_options(cx).cloned());
  
      // Record the worktree as Zed-created on the client, keyed by the remote
-@@ -18495,9 +19022,10 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -18495,9 +19044,10 @@ async fn test_remote_archive_thread_with_active_connection(
          .expect("should open the same-path item on the other remote");
  
      let wt_thread_id = acp::SessionId::new(Arc::from("worktree-thread"));
@@ -4880,7 +5041,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
              session_id: Some(wt_thread_id.clone()),
              agent_id: agent::ZED_AGENT_ID.clone(),
              title: Some("Worktree Thread".into()),
-@@ -18507,8 +19035,8 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -18507,8 +19057,8 @@ async fn test_remote_archive_thread_with_active_connection(
              created_at: None,
              interacted_at: None,
              worktree_paths: WorktreePaths::from_path_lists(
@@ -4891,7 +5052,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
              )
              .unwrap(),
              archived: false,
-@@ -18556,13 +19084,14 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -18556,13 +19106,14 @@ async fn test_remote_archive_thread_with_active_connection(
      );
  
      assert!(
@@ -4911,7 +5072,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      );
  
      let entries = visible_entries_as_strings(&sidebar, cx);
-@@ -18570,6 +19099,50 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -18570,6 +19121,50 @@ async fn test_remote_archive_thread_with_active_connection(
          !entries.iter().any(|e| e.contains("Worktree Thread")),
          "archived worktree thread should be hidden from sidebar: {entries:?}"
      );
@@ -4962,7 +5123,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  }
  
  #[gpui::test]
-@@ -18735,15 +19308,8 @@ async fn test_remote_archive_thread_with_disconnected_remote(
+@@ -18735,15 +19330,8 @@ async fn test_remote_archive_thread_with_disconnected_remote(
      cx: &mut TestAppContext,
      server_cx: &mut TestAppContext,
  ) {
@@ -4980,7 +5141,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
      init_test(cx);
  
      cx.update(|cx| {
-@@ -19190,6 +19756,84 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
+@@ -19190,6 +19778,84 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
      );
  }
  
@@ -5065,7 +5226,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  fn set_sidebar_test_panel_alpha(alpha: f32, cx: &mut VisualTestContext) {
      cx.update(|window, cx| {
          let mut theme = cx.theme().as_ref().clone();
-@@ -19390,6 +20034,123 @@ fn header_search_offsets(
+@@ -19390,6 +20056,123 @@ fn header_search_offsets(
      }
  }
  
@@ -5189,7 +5350,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  #[gpui::test]
  async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -19423,6 +20184,290 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
+@@ -19423,6 +20206,290 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
      });
  }
  
@@ -5480,7 +5641,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  #[test]
  fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
      use remote::SshConnectionOptions;
-@@ -19456,6 +20501,75 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
+@@ -19456,6 +20523,75 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
  }
  
  
@@ -5556,7 +5717,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
  #[gpui::test]
  async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppContext) {
      let project = init_test_project_with_agent_panel("/project", cx).await;
-@@ -19494,9 +20608,10 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
+@@ -19494,9 +20630,10 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
  }
  
  #[gpui::test]
@@ -5570,7 +5731,7 @@ index 063557d000376f4fd264eb251bdcf88fe5ff1c01..9f6edd95e8866f6eeb44bdd7f857ec6e
          let current = recent_projects::RemoteSettings::get_global(cx);
          let configured = recent_projects::RemoteSettings {
              ssh_connections: settings::ExtendingVec(vec![settings::SshConnection {
-@@ -19517,7 +20632,506 @@ fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_matching
+@@ -19517,7 +20654,506 @@ fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_matching
              ..Default::default()
          });
          assert!(!same_terminal_remote_connection(Some(&restored), Some(&metadata)));
