@@ -429,6 +429,10 @@
     ],
     [
       "agent_ui",
+      "test_shpool_reservation_survives_metadata_rewrite_and_reloads"
+    ],
+    [
+      "agent_ui",
       "test_ssh_routing_arguments_scope_terminal_project_assignment"
     ],
     [
@@ -462,6 +466,10 @@
     [
       "agent_ui",
       "test_terminal_restore_working_directory_does_not_read_leased_workspace"
+    ],
+    [
+      "agent_ui",
+      "test_uncertain_shpool_generation_survives_close_until_late_create_is_accounted_for"
     ],
     [
       "auto_update",
@@ -562,6 +570,10 @@
     [
       "project",
       "test_shpool_discovery_uses_requested_root_environment"
+    ],
+    [
+      "project",
+      "test_shpool_generation_timeout_can_register_late_without_reattach_creating"
     ],
     [
       "project",
@@ -906,6 +918,10 @@
     [
       "sidebar",
       "test_terminal_remote_connection_match_distinguishes_ssh_arguments"
+    ],
+    [
+      "sidebar",
+      "test_thread_archive_rechecks_owners_before_queued_removal"
     ],
     [
       "sidebar",
