@@ -1602,7 +1602,7 @@ class SharedFinalArtifactReuseTests(unittest.TestCase):
 
 
 class SharedNativeHeavyHistoryTests(unittest.TestCase):
-    def test_unreserved_heavy_steps_without_native_start_make_history_incomplete(self):
+    def unreserved_heavy_history(self, job):
         repo = "owner/zed"
         source = {"schema": 1, "repository": repo, "upstream_sha": "a" * 40,
                   "application_sha": "b" * 40, "configuration_sha": "c" * 40,
@@ -1617,13 +1617,7 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
         native_run = {
             "id": 42, "run_attempt": 1, "path": ".github/workflows/release.yml",
             "created_at": "2026-10-19T10:01:00Z", "updated_at": "2026-10-19T10:05:00Z",
-            "status": "completed", "conclusion": "failure", "head_sha": "4" * 40,
-        }
-        job = {
-            "id": 43, "name": release.FINAL_HEAVY_JOB, "status": "completed",
-            "conclusion": "failure", "started_at": None,
-            "steps": [{"name": "Run Rust regressions", "status": "completed",
-                       "conclusion": "failure"}],
+            "status": "completed", "conclusion": job["conclusion"], "head_sha": "4" * 40,
         }
 
         def native_pages(_path, field):
@@ -1638,6 +1632,25 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
               patch.object(release, "maintenance_pages", side_effect=native_pages),
               patch.object(release, "api", return_value=native_run)):
             history, _comments = release.final_attempt_history(source, baseline_proof)
+        return history
+
+    def test_unreserved_heavy_steps_without_native_start_make_history_incomplete(self):
+        history = self.unreserved_heavy_history({
+            "id": 43, "name": release.FINAL_HEAVY_JOB, "status": "completed",
+            "conclusion": "failure", "started_at": None,
+            "steps": [{"name": "Run Rust regressions", "status": "completed",
+                       "conclusion": "failure"}],
+        })
+        self.assertFalse(history["complete"])
+        self.assertEqual(history["attempts"], [])
+
+    def test_cancelled_runnerless_heavy_job_without_receipt_makes_history_incomplete(self):
+        history = self.unreserved_heavy_history({
+            "id": 43, "name": release.FINAL_HEAVY_JOB, "status": "completed",
+            "conclusion": "cancelled", "started_at": "2026-10-19T10:02:00Z",
+            "completed_at": "2026-10-19T10:02:00Z", "steps": [],
+            "runner_id": None, "runner_name": None,
+        })
         self.assertFalse(history["complete"])
         self.assertEqual(history["attempts"], [])
 
