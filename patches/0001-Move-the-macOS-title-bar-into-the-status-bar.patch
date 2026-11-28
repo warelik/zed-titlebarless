@@ -1,4 +1,4 @@
-From 63c7657d638df8aab89229f2b6ff601bff161a06 Mon Sep 17 00:00:00 2001
+From 599a76f2505846a48efa871df2bf82af1b8dfe16 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 11:28:27 +0300
 Subject: [PATCH 01/10] Move the macOS title bar into the status bar
@@ -188,6 +188,48 @@ index 16203410e48dd3520e6f1abe3f1fa0d94e563ab3..9c8c07ea2baf6ea24035ce26825daae3
  pub struct PlatformTitleBar {
      id: ElementId,
      platform_style: PlatformStyle,
+diff --git a/crates/platform_title_bar/src/system_window_tabs.rs b/crates/platform_title_bar/src/system_window_tabs.rs
+index 55936ef68218fa56b6a5e8c6f6741a685628df87..4200718543bad8f61bf75498d9376f8b0c1a5f63 100644
+--- a/crates/platform_title_bar/src/system_window_tabs.rs
++++ b/crates/platform_title_bar/src/system_window_tabs.rs
+@@ -13,6 +13,7 @@ use ui::{
+ use workspace::{
+     CloseWindow, ItemSettings, Workspace, WorkspaceSettings,
+     item::{ClosePosition, ShowCloseButton},
++    system_window_tabs_visible,
+ };
+ 
+ actions!(
+@@ -385,13 +386,14 @@ impl SystemWindowTabs {
+ 
+ impl Render for SystemWindowTabs {
+     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+-        let use_system_window_tabs = WorkspaceSettings::get_global(cx).use_system_window_tabs;
++        if !system_window_tabs_visible(window, cx) {
++            return h_flex().into_any_element();
++        }
+         let active_background_color = cx.theme().colors().title_bar_background;
+         let inactive_background_color = cx.theme().colors().tab_bar_background;
+         let entity = cx.entity();
+ 
+         let controller = cx.global::<SystemWindowTabController>();
+-        let visible = controller.is_visible();
+         let current_window_tab = vec![SystemWindowTab::new(
+             SharedString::from(window.window_title()),
+             window.window_handle(),
+@@ -418,12 +420,6 @@ impl Render for SystemWindowTabs {
+             .collect::<Vec<_>>();
+ 
+         let number_of_tabs = tab_items.len().max(1);
+-        if (!window.tab_bar_visible() && !visible)
+-            || (!use_system_window_tabs && number_of_tabs == 1)
+-        {
+-            return h_flex().into_any_element();
+-        }
+-
+         h_flex()
+             .debug_selector(|| "system-window-tabs".into())
+             .w_full()
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
 index 60dece06bd5fcfd7bb66409a648989fdc52a664f..d79a5a4007ade9d9fab4f6446b1cb3409f014854 100644
 --- a/crates/settings/src/vscode_import.rs
@@ -431,7 +473,7 @@ index 41b3df0ad8391703af25f71cbaf4a66480bb026c..77991edef183c7321d8594ac9eac01c8
                              Axis::Vertical => this.h_full().w_full(),
                          })
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe6324322632e351e76 100644
+index 20011850842025de251ec02fcad9d4cc3bf37a91..e6699d4712271209e89b3926a6336e485aa3c67d 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -9,9 +9,11 @@ use crate::{
@@ -447,7 +489,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
      workspace_settings::{AutosaveSetting, FocusFollowsMouse, TabBarSettings, WorkspaceSettings},
  };
  use anyhow::Result;
-@@ -3605,6 +3607,27 @@ impl Pane {
+@@ -3605,6 +3607,30 @@ impl Pane {
          }
      }
  
@@ -457,6 +499,9 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
 +        traffic_lights_overlay_workspace(window, cx)
 +            && self.workspace.upgrade().is_some_and(|workspace| {
 +                let workspace = workspace.read(cx);
++                if workspace.centered_traffic_light_row(cx) {
++                    return false;
++                }
 +                let this = cx.entity();
 +                // The zoom overlay covers the left dock too, so a zoomed pane needs the spacer
 +                // whatever the dock shows.
@@ -475,7 +520,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
      fn configure_tab_bar_start(
          &mut self,
          tab_bar: TabBar,
-@@ -3613,7 +3636,15 @@ impl Pane {
+@@ -3613,7 +3639,15 @@ impl Pane {
          window: &mut Window,
          cx: &mut Context<Pane>,
      ) -> TabBar {
@@ -491,7 +536,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
              .when(
                  self.display_nav_history_buttons.unwrap_or_default(),
                  |tab_bar| {
-@@ -3669,7 +3700,7 @@ impl Pane {
+@@ -3669,7 +3703,7 @@ impl Pane {
                              .border_color(cx.theme().colors().border)
                      })
              }))
@@ -500,7 +545,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
          tab_bar.into_any_element()
      }
  
-@@ -3698,7 +3729,7 @@ impl Pane {
+@@ -3698,7 +3732,7 @@ impl Pane {
                      .overflow_x_scroll()
                      .w_full()
                      .children(pinned_tabs)
@@ -509,7 +554,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
              );
          v_flex()
              .w_full()
-@@ -3708,6 +3739,7 @@ impl Pane {
+@@ -3708,6 +3742,7 @@ impl Pane {
                  TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
                      unpinned_tabs,
                      tab_count,
@@ -517,7 +562,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
                      cx,
                  )),
              )
-@@ -3718,6 +3750,7 @@ impl Pane {
+@@ -3718,6 +3753,7 @@ impl Pane {
          &mut self,
          unpinned_tabs: Vec<AnyElement>,
          tab_count: usize,
@@ -525,7 +570,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
          cx: &mut Context<Pane>,
      ) -> impl IntoElement {
          h_flex()
-@@ -3729,16 +3762,20 @@ impl Pane {
+@@ -3729,16 +3765,20 @@ impl Pane {
                  this.suppress_scroll = true;
              }))
              .children(unpinned_tabs)
@@ -547,7 +592,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
              .min_w_6()
              .h(Tab::container_height(cx))
              .flex_grow_1()
-@@ -3779,9 +3816,16 @@ impl Pane {
+@@ -3779,9 +3819,16 @@ impl Pane {
              }))
      }
  
@@ -565,7 +610,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
              .debug_selector(|| "pinned_tabs_border".into())
              .min_w_6()
              .h(Tab::container_height(cx))
-@@ -4466,6 +4510,11 @@ impl Render for Pane {
+@@ -4466,6 +4513,11 @@ impl Render for Pane {
              let project = project.read(cx);
              project.is_local() || project.is_via_wsl(cx)
          };
@@ -577,7 +622,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..42fe231ef18944720147fbe632432263
  
          v_flex()
              .key_context(key_context)
-@@ -4629,9 +4678,10 @@ impl Render for Pane {
+@@ -4629,9 +4681,10 @@ impl Render for Pane {
                      cx.propagate();
                  }
              }))
@@ -655,10 +700,10 @@ index 0cf9e97b1360710e0eea288460797dbe785d5bba..c028e77cdbd1eaa10da6c3c3058a923e
          &mut self,
          multi_workspace: WeakEntity<MultiWorkspace>,
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1acb95755 100644
+index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..bb43d0144bc663a1ead0126608eb55782d8d772c 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -324,6 +324,108 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
+@@ -324,6 +324,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
          .and_then(parse_pixel_position_env_var)
  });
  
@@ -691,9 +736,17 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
 +    window.set_traffic_light_position(point(inset, inset));
 +}
 +
-+/// Without the title bar the traffic lights overlay the workspace's top-left corner,
-+/// unless the sidebar beside them holds them in its header.
-+pub fn traffic_lights_overlay_workspace(window: &Window, cx: &App) -> bool {
++/// Whether the system window tab row should render in this window.
++pub fn system_window_tabs_visible(window: &Window, cx: &App) -> bool {
++    let controller = cx.global::<SystemWindowTabController>();
++    (window.tab_bar_visible() || controller.is_visible())
++        && (WorkspaceSettings::get_global(cx).use_system_window_tabs
++            || controller
++                .tabs(window.window_handle().window_id())
++                .is_some_and(|tabs| tabs.len() > 1))
++}
++
++fn relocated_traffic_lights_at_workspace_corner(window: &Window, cx: &App) -> bool {
 +    if !title_bar_in_status_bar(cx)
 +        || window.is_fullscreen()
 +        || window.is_simple_fullscreen()
@@ -710,6 +763,13 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
 +        .map(|multi_workspace| multi_workspace.read(cx).sidebar_render_state(cx))
 +        .unwrap_or_default();
 +    !(sidebar.open && sidebar.side == SidebarSide::Left)
++}
++
++/// Without the title bar the traffic lights overlay the workspace body unless a
++/// higher row or the sidebar beside it holds them.
++pub fn traffic_lights_overlay_workspace(window: &Window, cx: &App) -> bool {
++    relocated_traffic_lights_at_workspace_corner(window, cx)
++        && !system_window_tabs_visible(window, cx)
 +}
 +
 +/// Lets a drag that starts on `element` move the window, as the title bar does.
@@ -767,7 +827,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
  pub trait TerminalProvider {
      fn spawn(
          &self,
-@@ -1687,6 +1789,12 @@ pub struct Workspace {
+@@ -1687,6 +1804,12 @@ pub struct Workspace {
      /// the window, used to skip title recomputation when unrelated settings
      /// change.
      last_window_title_settings: Option<(String, String)>,
@@ -780,7 +840,19 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
      dirty_items: HashMap<EntityId, Subscription>,
      active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
      leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
-@@ -2092,6 +2200,21 @@ impl Workspace {
+@@ -2077,6 +2200,11 @@ impl Workspace {
+ 
+         let subscriptions = vec![
+             cx.observe_window_activation(window, Self::on_window_activation_changed),
++            cx.observe_global::<SystemWindowTabController>(|this, cx| {
++                if this.title_bar_to_status_bar {
++                    cx.notify();
++                }
++            }),
+             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
+                 // Settings can only affect the title through these two values,
+                 // so skip the recomputation when they are unchanged.
+@@ -2092,6 +2220,21 @@ impl Workspace {
                  if last_title_settings != Some(title_settings) {
                      this.update_window_title(window, cx);
                  }
@@ -802,7 +874,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
              }),
              cx.subscribe_in(
                  &project.read(cx).git_store().clone(),
-@@ -2152,6 +2275,13 @@ impl Workspace {
+@@ -2152,6 +2295,13 @@ impl Workspace {
              this.show_initial_notifications(cx);
          });
  
@@ -816,7 +888,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
          let mut center = PaneGroup::new(center_pane.clone());
          center.set_is_center(true);
          center.mark_positions(cx);
-@@ -2189,6 +2319,9 @@ impl Workspace {
+@@ -2189,6 +2339,9 @@ impl Workspace {
              window_edited: false,
              last_window_title: None,
              last_window_title_settings: None,
@@ -826,7 +898,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
              dirty_items: Default::default(),
              active_call,
              database_id: workspace_id,
-@@ -3516,12 +3649,18 @@ impl Workspace {
+@@ -3516,12 +3669,18 @@ impl Workspace {
      }
  
      pub fn set_titlebar_item(&mut self, item: AnyView, _: &mut Window, cx: &mut Context<Self>) {
@@ -845,7 +917,33 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
              if self.titlebar_focus_handle.contains_focused(window, cx) {
                  window.focus(&self.fallback_focus_handle(window, cx), cx);
              }
-@@ -9209,7 +9348,7 @@ impl Workspace {
+@@ -9091,6 +9250,25 @@ impl Workspace {
+             )
+     }
+ 
++    fn pad_center_pane(&self, cx: &App) -> bool {
++        self.centered_layout && self.center.panes().len() == 1 && self.active_item(cx).is_some()
++    }
++
++    fn pad_zoomed_pane(&self) -> bool {
++        self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none()
++    }
++
++    fn centered_traffic_light_row(&self, cx: &App) -> bool {
++        let left_padding = WorkspaceSettings::get_global(cx)
++            .centered_layout
++            .left_padding;
++        Self::adjust_padding(left_padding.map(|padding| padding.0)) > 0.
++            && (self.pad_zoomed_pane()
++                || (self.zoomed.is_none()
++                    && self.pad_center_pane(cx)
++                    && self.left_dock.read(cx).visible_panel().is_none()))
++    }
++
+     fn render_dock(
+         &self,
+         position: DockPosition,
+@@ -9209,7 +9387,7 @@ impl Workspace {
          };
  
          let mut parts = Vec::new();
@@ -854,18 +952,32 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
              // The title bar is an ARIA toolbar, so region navigation lands on
              // its first control rather than the toolbar container.
              parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
-@@ -10155,6 +10294,10 @@ impl Render for Workspace {
-             && self.active_item(cx).is_some();
-         let pad_zoomed_pane =
-             self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none();
+@@ -10150,11 +10328,19 @@ impl Render for Workspace {
+             log::info!("Rendered first frame");
+         }
+ 
+-        let pad_center_pane = self.centered_layout
+-            && self.center.panes().len() == 1
+-            && self.active_item(cx).is_some();
+-        let pad_zoomed_pane =
+-            self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none();
++        let pad_center_pane = self.pad_center_pane(cx);
++        let pad_zoomed_pane = self.pad_zoomed_pane();
 +        let titlebar_item = self
 +            .titlebar_item
 +            .clone()
 +            .filter(|_| !self.title_bar_to_status_bar);
++        let relocated_traffic_lights = relocated_traffic_lights_at_workspace_corner(window, cx);
++        let window_tabs_hold_traffic_lights = relocated_traffic_lights
++            && self.window_tabs_item.is_some()
++            && system_window_tabs_visible(window, cx);
++        let centered_traffic_lights = relocated_traffic_lights
++            && !window_tabs_hold_traffic_lights
++            && self.centered_traffic_light_row(cx);
          let render_padding = |size| {
              (size > 0.0).then(|| {
                  div()
-@@ -10181,6 +10324,18 @@ impl Render for Workspace {
+@@ -10181,6 +10367,18 @@ impl Render for Workspace {
          };
          let centered_paddings = render_centered_paddings(pad_center_pane);
          let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
@@ -884,7 +996,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
          let ui_font = theme_settings::setup_ui_font(window, cx);
  
          let theme = cx.theme().clone();
-@@ -10218,7 +10373,7 @@ impl Render for Workspace {
+@@ -10218,7 +10416,7 @@ impl Render for Workspace {
              // a tab group: region navigation lands on the first control (per
              // the ARIA toolbar pattern), Tab steps through them, and arrow keys
              // move between them once focus is inside.
@@ -893,7 +1005,46 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
                  this.child(
                      div()
                          .id("titlebar-region")
-@@ -10271,7 +10426,7 @@ impl Render for Workspace {
+@@ -10248,7 +10446,37 @@ impl Render for Workspace {
+                         .child(item),
+                 )
+             })
+-            .children(self.window_tabs_item.clone())
++            .when_some(self.window_tabs_item.clone(), |this, item| {
++                if window_tabs_hold_traffic_lights {
++                    this.child(
++                        h_flex()
++                            .w_full()
++                            .flex_none()
++                            .child(
++                                title_bar_area(
++                                    div().id("system-tab-traffic-light-area"),
++                                    window,
++                                    cx,
++                                )
++                                .debug_selector(|| "system-tab-traffic-light-area".into())
++                                .flex_none()
++                                .w(px(ui::utils::TRAFFIC_LIGHT_PADDING))
++                                .h(ui::Tab::container_height(cx))
++                                .bg(colors.tab_bar_background),
++                            )
++                            .child(div().flex_1().min_w_0().child(item)),
++                    )
++                } else {
++                    this.child(item)
++                }
++            })
++            .when(centered_traffic_lights, |this| {
++                this.child(
++                    traffic_light_row(window, cx)
++                        .debug_selector(|| "centered-traffic-light-area".into())
++                        .w_full(),
++                )
++            })
+             .on_modifiers_changed(move |_, _, cx| {
+                 for &id in &notification_entities {
+                     cx.notify(id);
+@@ -10271,7 +10499,7 @@ impl Render for Workspace {
                              .flex()
                              .flex_col()
                              .overflow_hidden()
@@ -902,7 +1053,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
                              .border_b_1()
                              .border_color(colors.border)
                              .child({
-@@ -10622,6 +10777,17 @@ impl Render for Workspace {
+@@ -10622,6 +10850,17 @@ impl Render for Workspace {
                                          })
                                          .into_any_element(),
                                  };
@@ -920,7 +1071,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
                                  let overlay = div()
                                      .occlude()
                                      .absolute()
-@@ -10636,13 +10802,20 @@ impl Render for Workspace {
+@@ -10636,13 +10875,20 @@ impl Render for Workspace {
                                      return Some(overlay);
                                  }
  
@@ -942,7 +1093,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
                                  })
                              }))
                              .children(self.render_notifications(window, cx)),
-@@ -13818,6 +13991,139 @@ mod tests {
+@@ -13818,6 +14064,202 @@ mod tests {
          );
      }
  
@@ -1046,6 +1197,17 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
 +    #[cfg(target_os = "macos")]
 +    #[gpui::test]
 +    async fn test_title_bar_to_status_bar_reserves_traffic_lights(cx: &mut TestAppContext) {
++        struct TestWindowTabs;
++        impl Render for TestWindowTabs {
++            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++                div().when(system_window_tabs_visible(window, cx), |row| {
++                    row.w_full()
++                        .h(ui::Tab::container_height(cx))
++                        .debug_selector(|| "test-system-window-tabs".into())
++                })
++            }
++        }
++
 +        init_test(cx);
 +        let fs = FakeFs::new(cx.executor());
 +        let project = Project::test(fs, None, cx).await;
@@ -1061,6 +1223,58 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..be6292f1f65ba894e6171d4d9f9677f1
 +        };
 +        let without_spacer = first_tab_left(false, cx);
 +        assert!(first_tab_left(true, cx) >= without_spacer + px(ui::utils::TRAFFIC_LIGHT_PADDING));
++
++        workspace.update_in(cx, |workspace, window, cx| {
++            workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
++        });
++        cx.run_until_parked();
++        let centered_drag_area = |cx: &mut VisualTestContext| {
++            let drag_area = cx
++                .debug_bounds("centered-traffic-light-area")
++                .expect("centered panes need a drag area at the window edge");
++            let tab = cx.debug_bounds("TAB-0").expect("editor tab");
++            assert_eq!(drag_area.left(), px(0.));
++            assert!(tab.left() > drag_area.left());
++            assert!(tab.top() >= drag_area.bottom());
++        };
++        centered_drag_area(cx);
++        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
++        pane.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
++        cx.run_until_parked();
++        assert!(pane.read_with(cx, |pane, _| pane.is_zoomed()));
++        centered_drag_area(cx);
++        pane.update_in(cx, |pane, window, cx| pane.zoom_out(&ZoomOut, window, cx));
++        workspace.update_in(cx, |workspace, window, cx| {
++            workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
++            workspace.set_window_tabs_item(cx.new(|_| TestWindowTabs).into(), cx);
++        });
++        cx.update(|_, cx| {
++            SettingsStore::update_global(cx, |store, cx| {
++                store.update_user_settings(cx, |settings| {
++                    settings.workspace.use_system_window_tabs = Some(true);
++                })
++            });
++            SystemWindowTabController::set_visible(cx, true);
++        });
++        cx.run_until_parked();
++        let drag_area = cx
++            .debug_bounds("system-tab-traffic-light-area")
++            .expect("the system tab row needs the drag area when it is on top");
++        let system_tabs = cx.debug_bounds("test-system-window-tabs").unwrap();
++        let editor_tab = cx.debug_bounds("TAB-0").unwrap();
++        assert_eq!(drag_area.left(), px(0.));
++        assert_eq!(drag_area.top(), system_tabs.top());
++        assert!(system_tabs.left() >= drag_area.right());
++        assert!(editor_tab.top() >= system_tabs.bottom());
++        assert_eq!(editor_tab.left(), without_spacer);
++
++        cx.update(|_, cx| SystemWindowTabController::set_visible(cx, false));
++        cx.run_until_parked();
++        assert!(cx.debug_bounds("system-tab-traffic-light-area").is_none());
++        assert!(
++            cx.debug_bounds("TAB-0").unwrap().left()
++                >= without_spacer + px(ui::utils::TRAFFIC_LIGHT_PADDING)
++        );
 +
 +        cx.update(|_, cx| {
 +            SettingsStore::update_global(cx, |store, cx| {

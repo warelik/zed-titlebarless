@@ -49,6 +49,21 @@ Without any setting:
 - Manual and automatic SSH reconnect stop retrying after a password prompt is canceled or unavailable, or after an authentication failure is verified. A retry action remains available with the actual disconnect reason; transient failures continue retrying with backoff.
 - On macOS `--user-data-dir` also holds the logs, as documented, so a second instance no longer writes into the default instance's `Zed.log`.
 
+For new managed shells, shpool's `forward_env` setting controls which variables
+the shpool client passes to the shell. Terminal settings alone do not make all
+project variables available inside the session. To pass a specific variable
+already available to the client, add its name on the host running shpool (the
+SSH host for remote projects), for example `forward_env = ["MY_PROJECT_MODE"]`
+in `~/.config/shpool/config.toml` (or under `$XDG_CONFIG_HOME` when set). Shpool
+may write forwarded values to a session file; only list variables you intend
+to share this way.
+
+Zed does not auto-activate the selected Python environment in a new managed
+shpool shell or reapply it on reconnect. In a POSIX-compatible shell, activate
+an existing project `.venv` once from the project root with
+`. .venv/bin/activate`. Reconnecting to the same running shell keeps its
+activation.
+
 ### Optional density settings
 
 Every setting below defaults to stock Zed. None of them has a Settings UI entry: edit `settings.json`. They are part of the patches in [`patches/`](patches).
