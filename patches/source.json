@@ -937,6 +937,18 @@
     ],
     [
       "sidebar",
+      "test_worktree_archive_keeps_checkpoint_after_git_cleanup_failure"
+    ],
+    [
+      "sidebar",
+      "test_worktree_archive_keeps_first_checkpoint_after_second_root_cancellation"
+    ],
+    [
+      "sidebar",
+      "test_worktree_archive_keeps_first_checkpoint_after_second_root_failure"
+    ],
+    [
+      "sidebar",
       "test_worktree_info_branch_names_for_linked_worktrees"
     ],
     [

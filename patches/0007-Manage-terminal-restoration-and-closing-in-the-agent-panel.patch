@@ -1,4 +1,4 @@
-From 3fff992946a8c8e256b38844f692db2de9e5ae15 Mon Sep 17 00:00:00 2001
+From 8d669735487357debe6f89e653386e7f9848ee48 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 11:03:26 +0300
 Subject: [PATCH 07/10] Manage terminal restoration and closing in the agent
@@ -19,7 +19,7 @@ index 3d57d3c41dd13ddd0ee2c2ed17ffe0eddb0e5f3d..6fe21e0dc24b0aee8720c0ae56308e53
   "theme_settings",
   "ui",
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715db9d3296 100644
+index c9cabad8d4239344baa9313978655171d22c5151..7557561aa1e8dc8c76fa2e92dc0c9b1dabac30fe 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -75,19 +75,21 @@ use fs::Fs;
@@ -196,7 +196,24 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
  impl AgentTerminal {
      fn terminal_title_for_view(view: &TerminalView, cx: &App) -> SharedString {
          let terminal = view.terminal().read(cx);
-@@ -1130,13 +1213,24 @@ pub struct AgentPanel {
+@@ -1085,6 +1168,11 @@ enum BaseView {
+     },
+ }
+ 
++struct SidebarTerminalSelection {
++    terminal_id: TerminalId,
++    focus_generation: Option<u64>,
++}
++
+ impl From<AgentThread> for BaseView {
+     fn from(thread: AgentThread) -> Self {
+         BaseView::AgentThread {
+@@ -1126,17 +1214,29 @@ pub struct AgentPanel {
+     context_server_registry: Entity<ContextServerRegistry>,
+     focus_handle: FocusHandle,
+     base_view: BaseView,
++    sidebar_terminal_selection: Option<SidebarTerminalSelection>,
+     last_created_entry_kind: AgentPanelEntryKind,
      draft_thread: Option<Entity<ConversationView>>,
      retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
      terminals: HashMap<TerminalId, AgentTerminal>,
@@ -222,7 +239,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      zoomed: bool,
      pending_serialization: Option<Task<Result<()>>>,
      persist_selected_agent_task: Task<()>,
-@@ -1156,6 +1250,13 @@ pub struct AgentPanel {
+@@ -1156,6 +1256,13 @@ pub struct AgentPanel {
      is_active: bool,
  }
  
@@ -236,7 +253,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
  impl AgentPanel {
      fn serialize(&mut self, cx: &mut App) {
          let Some(workspace_id) = self.workspace_id else {
-@@ -1166,7 +1267,15 @@ impl AgentPanel {
+@@ -1166,7 +1273,15 @@ impl AgentPanel {
          let last_created_entry_kind = self.last_created_entry_kind;
          let last_active_terminal_id = self
              .active_terminal_id()
@@ -253,7 +270,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
  
          let last_active_thread = if last_active_terminal_id.is_some() {
              None
-@@ -1200,20 +1309,26 @@ impl AgentPanel {
+@@ -1200,20 +1315,26 @@ impl AgentPanel {
                      if is_draft_active {
                          return None;
                      }
@@ -294,7 +311,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                  })
          };
  
-@@ -1222,6 +1337,8 @@ impl AgentPanel {
+@@ -1222,6 +1343,8 @@ impl AgentPanel {
              .as_ref()
              .map(|draft| draft.read(cx).thread_id);
  
@@ -303,7 +320,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          let kvp = KeyValueStore::global(cx);
          self.pending_serialization = Some(cx.background_spawn(async move {
              save_serialized_panel(
-@@ -1232,6 +1349,7 @@ impl AgentPanel {
+@@ -1232,6 +1355,7 @@ impl AgentPanel {
                      last_active_thread,
                      last_active_terminal_id,
                      new_draft_thread_id,
@@ -311,7 +328,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                  },
                  kvp,
              )
-@@ -1267,9 +1385,15 @@ impl AgentPanel {
+@@ -1267,9 +1391,15 @@ impl AgentPanel {
                  })
                  .await;
  
@@ -330,7 +347,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              let terminal_id_to_restore = if has_open_project {
                  serialized_panel
                      .as_ref()
-@@ -1286,36 +1410,34 @@ impl AgentPanel {
+@@ -1286,36 +1416,34 @@ impl AgentPanel {
              } else {
                  None
              };
@@ -391,7 +408,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              } else {
                  None
              };
-@@ -1389,6 +1511,7 @@ impl AgentPanel {
+@@ -1389,6 +1517,7 @@ impl AgentPanel {
  
                      if let Some(serialized_panel) = &serialized_panel {
                          panel.last_created_entry_kind = serialized_panel.last_created_entry_kind;
@@ -399,7 +416,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                      } else if let Some(entry_kind) = global_last_created_entry_kind {
                          panel.last_created_entry_kind = entry_kind;
                      }
-@@ -1421,6 +1544,16 @@ impl AgentPanel {
+@@ -1421,6 +1550,16 @@ impl AgentPanel {
                          panel.selected_agent = agent;
                      }
  
@@ -416,7 +433,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                      if let Some(metadata) = terminal_to_restore {
                          panel.restore_terminal_for_panel_load(
                              metadata,
-@@ -1459,7 +1592,7 @@ impl AgentPanel {
+@@ -1459,7 +1598,7 @@ impl AgentPanel {
          })
      }
  
@@ -425,7 +442,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          let fs = workspace.app_state().fs.clone();
          let user_store = workspace.app_state().user_store.clone();
          let project = workspace.project();
-@@ -1510,6 +1643,7 @@ impl AgentPanel {
+@@ -1510,6 +1649,7 @@ impl AgentPanel {
                  | project::Event::WorktreePathsChanged { .. } => {
                      this.ensure_native_agent_connection(cx);
                      this.update_thread_work_dirs(cx);
@@ -433,7 +450,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                      this.persist_all_terminal_metadata(cx);
                      cx.notify();
                  }
-@@ -1526,6 +1660,14 @@ impl AgentPanel {
+@@ -1526,6 +1666,14 @@ impl AgentPanel {
              },
          );
  
@@ -448,7 +465,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
              this.cleanup_retained_threads(cx);
          });
-@@ -1535,7 +1677,7 @@ impl AgentPanel {
+@@ -1535,9 +1683,10 @@ impl AgentPanel {
          })
          .detach();
  
@@ -456,8 +473,11 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +        let mut panel = Self {
              workspace_id,
              base_view,
++            sidebar_terminal_selection: None,
              last_created_entry_kind: AgentPanelEntryKind::Thread,
-@@ -1551,7 +1693,9 @@ impl AgentPanel {
+             workspace,
+             user_store,
+@@ -1551,7 +1700,9 @@ impl AgentPanel {
              persist_selected_agent_task: Task::ready(()),
              retained_threads: HashMap::default(),
              terminals: HashMap::default(),
@@ -468,7 +488,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              #[cfg(test)]
              test_terminal_spawn_gate: None,
              new_thread_menu_handle: PopoverMenuHandle::default(),
-@@ -1559,6 +1703,14 @@ impl AgentPanel {
+@@ -1559,6 +1710,14 @@ impl AgentPanel {
  
              _extension_subscription: extension_subscription,
              _project_subscription,
@@ -483,7 +503,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              zoomed: false,
              pending_serialization: None,
              new_user_onboarding: onboarding,
-@@ -1577,6 +1729,15 @@ impl AgentPanel {
+@@ -1577,6 +1736,15 @@ impl AgentPanel {
              is_active: false,
          };
  
@@ -499,7 +519,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          panel.ensure_native_agent_connection(cx);
          panel
      }
-@@ -1971,6 +2132,44 @@ impl AgentPanel {
+@@ -1971,6 +2139,44 @@ impl AgentPanel {
          }
      }
  
@@ -544,7 +564,15 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      pub fn new_terminal(
          &mut self,
          workspace: Option<&Workspace>,
-@@ -1989,7 +2188,8 @@ impl AgentPanel {
+@@ -1982,6 +2188,7 @@ impl AgentPanel {
+             return;
+         }
+         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
++        self.sidebar_terminal_selection = None;
+         let working_directory = self.terminal_working_directory(workspace, cx);
+         self.spawn_terminal(
+             TerminalId::new(),
+@@ -1989,7 +2196,8 @@ impl AgentPanel {
              None,
              None,
              None,
@@ -554,7 +582,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              true,
              true,
              source,
-@@ -1998,6 +2198,15 @@ impl AgentPanel {
+@@ -1998,6 +2206,15 @@ impl AgentPanel {
          );
      }
  
@@ -570,7 +598,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      fn terminal_working_directory(
          &self,
          workspace: Option<&Workspace>,
-@@ -2009,7 +2218,8 @@ impl AgentPanel {
+@@ -2009,7 +2226,8 @@ impl AgentPanel {
      }
  
      pub fn supports_terminal(&self, cx: &App) -> bool {
@@ -580,7 +608,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      }
  
      pub fn should_create_terminal_for_new_entry(&self, cx: &App) -> bool {
-@@ -2036,6 +2246,20 @@ impl AgentPanel {
+@@ -2036,6 +2254,20 @@ impl AgentPanel {
          .detach();
      }
  
@@ -601,7 +629,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      fn spawn_terminal(
          &mut self,
          terminal_id: TerminalId,
-@@ -2043,7 +2267,8 @@ impl AgentPanel {
+@@ -2043,7 +2275,8 @@ impl AgentPanel {
          custom_title: Option<SharedString>,
          initial_title: Option<SharedString>,
          created_at: Option<DateTime<Utc>>,
@@ -611,7 +639,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          focus: bool,
          run_init_command: bool,
          source: AgentThreadSource,
-@@ -2054,33 +2279,196 @@ impl AgentPanel {
+@@ -2054,33 +2287,232 @@ impl AgentPanel {
          // the terminal lands. Marking the spawn as pending stops
          // `ensure_thread_initialized` from treating a still-uninitialized panel
          // as empty and spawning a second, "initial" terminal on activation.
@@ -653,6 +681,36 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +        let mut window_cx = window.to_async(cx);
 +        cx.spawn(async move |this, cx| {
 +            let result = terminal_task.await;
++            let selection_and_focus = |panel: &mut Self,
++                                       workspace: &WeakEntity<Workspace>,
++                                       window: &Window,
++                                       cx: &App| {
++                let active_workspace = workspace
++                    .read_with(cx, |workspace, _| workspace.is_active_in_window())
++                    .unwrap_or(false);
++                if let Some(selection) = panel
++                    .sidebar_terminal_selection
++                    .take_if(|selection| selection.terminal_id == terminal_id)
++                {
++                    if active_workspace
++                        && selection.focus_generation.is_some_and(|generation| {
++                            window.focus_generation() != generation
++                        })
++                    {
++                        return (TerminalSelectMode::Never, false);
++                    }
++                    return (
++                        TerminalSelectMode::Always,
++                        active_workspace && selection.focus_generation.is_some(),
++                    );
++                }
++                if select_mode == TerminalSelectMode::IfUninitialized
++                    && panel.sidebar_terminal_selection.is_some()
++                {
++                    return (TerminalSelectMode::Never, false);
++                }
++                (select_mode, focus && active_workspace)
++            };
 +            let closed = cx.update(|cx| {
 +                let store = TerminalThreadMetadataStore::try_global(cx);
 +                if let Some(context) = spawn_project.read(cx)
@@ -697,7 +755,15 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +                }
 +                closed
 +            });
-+            if closed { return anyhow::Ok(()); }
++            if closed {
++                this
++                    .update(cx, |this, _| {
++                        this.sidebar_terminal_selection
++                            .take_if(|selection| selection.terminal_id == terminal_id);
++                    })
++                    .ok();
++                return anyhow::Ok(());
++            }
 +            let PersistentTerminal { terminal, session } = match result {
                  Ok(terminal) => terminal,
                  Err(error) => {
@@ -710,6 +776,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 -                            this.pending_terminal_spawn = None;
 -                            cx.notify();
 +                    let displayed = this.update_in(&mut window_cx, |this, window, cx| {
++                        let (select_mode, _) = selection_and_focus(this, &workspace, window, cx);
 +                        this.pending_terminal_spawns.remove(&terminal_id);
 +                        cx.notify();
 +                        log::error!("failed to spawn agent panel terminal: {error:#}");
@@ -814,16 +881,13 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +                created_at
 +            };
 +            let displayed = this.update_in(&mut window_cx, |this, window, cx| {
-+                let focus = focus
-+                    && workspace
-+                        .read_with(cx, |workspace, _| workspace.is_active_in_window())
-+                        .unwrap_or(false);
++                let (select_mode, focus) = selection_and_focus(this, &workspace, window, cx);
 +                this.pending_terminal_spawns.remove(&terminal_id);
 +                cx.notify();
                  let terminal_for_init_command = terminal.clone();
                  let terminal_view = cx.new(|cx| {
                      let mut view =
-@@ -2095,14 +2483,22 @@ impl AgentPanel {
+@@ -2095,14 +2527,22 @@ impl AgentPanel {
                      custom_title,
                      initial_title,
                      created_at,
@@ -848,7 +912,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              anyhow::Ok(())
          })
          .detach_and_log_err(cx);
-@@ -2110,25 +2506,91 @@ impl AgentPanel {
+@@ -2110,25 +2550,91 @@ impl AgentPanel {
  
      fn create_terminal_shell(
          &mut self,
@@ -946,7 +1010,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      fn terminal_init_command(run_init_command: bool, cx: &App) -> Option<String> {
          run_init_command
              .then(|| AgentSettings::get_global(cx).terminal_init_command.clone())
-@@ -2200,7 +2662,8 @@ impl AgentPanel {
+@@ -2200,7 +2706,8 @@ impl AgentPanel {
          custom_title: Option<SharedString>,
          initial_title: Option<SharedString>,
          created_at: Option<DateTime<Utc>>,
@@ -956,7 +1020,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          focus: bool,
          source: AgentThreadSource,
          window: &mut Window,
-@@ -2234,8 +2697,13 @@ impl AgentPanel {
+@@ -2234,8 +2741,13 @@ impl AgentPanel {
                      this.report_terminal_program(terminal_id, source, cx);
                  }
                  TerminalEvent::Bell => this.mark_terminal_notification(terminal_id, window, cx),
@@ -971,7 +1035,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                  }
                  TerminalEvent::BlinkChanged(_)
                  | TerminalEvent::OutputReplaced
-@@ -2257,28 +2725,74 @@ impl AgentPanel {
+@@ -2257,28 +2769,74 @@ impl AgentPanel {
              last_known_terminal_title,
              last_observed_program: None,
              working_directory,
@@ -1049,7 +1113,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      pub fn activate_terminal(
          &mut self,
          terminal_id: TerminalId,
-@@ -2319,6 +2833,115 @@ impl AgentPanel {
+@@ -2319,6 +2877,115 @@ impl AgentPanel {
          self.close_terminal_internal(terminal_id, false, window, cx);
      }
  
@@ -1165,7 +1229,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      fn close_terminal_internal(
          &mut self,
          terminal_id: TerminalId,
-@@ -2326,20 +2949,47 @@ impl AgentPanel {
+@@ -2326,20 +2993,47 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1224,7 +1288,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          if was_active {
              self.base_view = BaseView::Uninitialized;
              self.refresh_base_view_subscriptions(window, cx);
-@@ -2352,14 +3002,129 @@ impl AgentPanel {
+@@ -2352,14 +3046,129 @@ impl AgentPanel {
          cx.notify();
      }
  
@@ -1357,7 +1421,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      }
  
      fn emit_terminal_thread_started(
-@@ -2399,6 +3164,85 @@ impl AgentPanel {
+@@ -2399,6 +3208,85 @@ impl AgentPanel {
          }
      }
  
@@ -1443,7 +1507,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      fn persist_all_terminal_metadata(&self, cx: &mut Context<Self>) {
          let terminal_ids = self.terminals.keys().copied().collect::<Vec<_>>();
          for terminal_id in terminal_ids {
-@@ -2422,21 +3266,57 @@ impl AgentPanel {
+@@ -2422,21 +3310,57 @@ impl AgentPanel {
          &self,
          terminal_id: TerminalId,
          cx: &App,
@@ -1504,7 +1568,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      pub fn restore_terminal(
          &mut self,
          metadata: TerminalThreadMetadata,
-@@ -2446,12 +3326,74 @@ impl AgentPanel {
+@@ -2446,12 +3370,87 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1551,8 +1615,18 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +    ) {
 +        if TerminalThreadMetadataStore::try_global(cx).is_some_and(|store| {
 +            store.read(cx).is_restore_blocked(metadata.terminal_id)
-+        }) || self.is_terminal_spawn_pending(metadata.terminal_id)
-+        {
++        }) {
++            return;
++        }
++        let select_from_sidebar =
++            source == AgentThreadSource::Sidebar && select_mode == TerminalSelectMode::Always;
++        if select_from_sidebar {
++            self.sidebar_terminal_selection = Some(SidebarTerminalSelection {
++                terminal_id: metadata.terminal_id,
++                focus_generation: focus.then(|| window.focus_generation()),
++            });
++        }
++        if self.is_terminal_spawn_pending(metadata.terminal_id) {
 +            return;
 +        }
 +        if self.has_terminal(metadata.terminal_id)
@@ -1575,23 +1649,32 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          }
  
          if !self.supports_terminal(cx) {
++            if select_from_sidebar {
++                self.sidebar_terminal_selection = None;
++            }
 +            if self.restored_active_terminal_id == Some(metadata.terminal_id) {
 +                self.restored_active_terminal_id = None;
 +            }
              return;
          }
  
-@@ -2463,7 +3405,8 @@ impl AgentPanel {
+@@ -2463,8 +3462,13 @@ impl AgentPanel {
              metadata.custom_title.clone(),
              initial_title,
              Some(metadata.created_at),
 -            true,
+-            focus,
 +            metadata.shpool_context.clone(),
-+            select_mode,
-             focus,
++            if select_from_sidebar {
++                TerminalSelectMode::Never
++            } else {
++                select_mode
++            },
++            focus && !select_from_sidebar,
              true,
              source,
-@@ -2481,12 +3424,15 @@ impl AgentPanel {
+             window,
+@@ -2481,12 +3485,15 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1613,7 +1696,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      }
  
      fn terminal_restore_working_directory(
-@@ -3646,7 +4592,7 @@ impl AgentPanel {
+@@ -3646,7 +4653,7 @@ impl AgentPanel {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -1622,9 +1705,11 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              return;
          }
  
-@@ -4351,6 +5297,10 @@ impl AgentPanel {
+@@ -4350,7 +5357,12 @@ impl AgentPanel {
+         window: &mut Window,
          cx: &mut Context<Self>,
      ) {
++        self.sidebar_terminal_selection = None;
          let old_view = std::mem::replace(&mut self.base_view, new_view);
 +        if !matches!(self.base_view, BaseView::Uninitialized) {
 +            self.restored_active_terminal_id = None;
@@ -1633,7 +1718,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          self.retain_running_thread(old_view, cx);
  
          if let BaseView::AgentThread { conversation_view } = &self.base_view {
-@@ -5178,15 +6128,37 @@ impl Panel for AgentPanel {
+@@ -5178,15 +6190,37 @@ impl Panel for AgentPanel {
  impl AgentPanel {
      fn ensure_thread_initialized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
          if matches!(self.base_view, BaseView::Uninitialized) {
@@ -1674,7 +1759,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                          && this.should_create_terminal_for_new_entry(cx)
                      {
                          this.create_initial_terminal(
-@@ -5195,8 +6167,16 @@ impl AgentPanel {
+@@ -5195,8 +6229,16 @@ impl AgentPanel {
                              window,
                              cx,
                          );
@@ -1693,7 +1778,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                      }
                  });
              } else {
-@@ -5213,9 +6193,7 @@ impl AgentPanel {
+@@ -5213,9 +6255,7 @@ impl AgentPanel {
          cx: &mut Context<Self>,
      ) {
          if !self.supports_terminal(cx) {
@@ -1704,7 +1789,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              return;
          }
          let working_directory = self.terminal_working_directory(None, cx);
-@@ -5237,7 +6215,8 @@ impl AgentPanel {
+@@ -5237,7 +6277,8 @@ impl AgentPanel {
              None,
              None,
              None,
@@ -1714,7 +1799,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              false,
              true,
              source,
-@@ -5264,15 +6243,14 @@ impl AgentPanel {
+@@ -5264,15 +6305,14 @@ impl AgentPanel {
              true,
              false,
              true,
@@ -1733,7 +1818,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          }
      }
  
-@@ -6251,7 +7229,9 @@ impl AgentPanel {
+@@ -6251,7 +7291,9 @@ impl AgentPanel {
                          .flex_none()
                          .gap_1()
                          .children(sandbox_status)
@@ -1744,7 +1829,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                          .child(full_screen_button)
                          .child(self.render_panel_options_menu(window, cx)),
                  )
-@@ -6503,6 +7483,16 @@ impl AgentPanel {
+@@ -6503,6 +7545,16 @@ impl AgentPanel {
          });
      }
  
@@ -1761,7 +1846,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      fn handle_dragged_terminal_tab(
          &mut self,
          tab: &DraggedTab,
-@@ -6531,6 +7521,11 @@ impl AgentPanel {
+@@ -6531,6 +7583,11 @@ impl AgentPanel {
              return true;
          }
  
@@ -1773,7 +1858,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          let (working_directory, custom_title, initial_title) = {
              let terminal_view = terminal_view.read(cx);
              let working_directory = terminal_view.terminal().read(cx).working_directory();
-@@ -6559,7 +7554,8 @@ impl AgentPanel {
+@@ -6559,7 +7616,8 @@ impl AgentPanel {
              custom_title,
              initial_title,
              None,
@@ -1783,7 +1868,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              true,
              AgentThreadSource::AgentPanel,
              window,
-@@ -6686,6 +7682,12 @@ impl Render for AgentPanel {
+@@ -6686,6 +7744,12 @@ impl Render for AgentPanel {
                          .active_terminal_id()
                          .and_then(|terminal_id| self.terminals.get(&terminal_id))
                          .and_then(|terminal| terminal.search_bar.clone());
@@ -1796,7 +1881,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                      let terminal_content = v_flex()
                          .size_full()
                          .when_some(search_bar, |this, search_bar| {
-@@ -6705,7 +7707,30 @@ impl Render for AgentPanel {
+@@ -6705,7 +7769,30 @@ impl Render for AgentPanel {
                                  )
                              })
                          })
@@ -1828,7 +1913,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
  
                      parent
                          .child(terminal_content)
-@@ -6865,6 +7890,18 @@ impl AgentPanel {
+@@ -6865,6 +7952,18 @@ impl AgentPanel {
          focus: bool,
          window: &mut Window,
          cx: &mut Context<Self>,
@@ -1847,7 +1932,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      ) -> Result<TerminalId> {
          let terminal_id = TerminalId::new();
          self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
-@@ -6877,6 +7914,7 @@ impl AgentPanel {
+@@ -6877,6 +7976,7 @@ impl AgentPanel {
              focus,
              focus,
              true,
@@ -1855,7 +1940,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              AgentThreadSource::AgentPanel,
              window,
              cx,
-@@ -6914,27 +7952,13 @@ impl AgentPanel {
+@@ -6914,27 +8014,13 @@ impl AgentPanel {
              true,
              focus,
              true,
@@ -1884,7 +1969,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      #[cfg(any(test, feature = "test-support"))]
      fn insert_display_only_terminal(
          &mut self,
-@@ -6946,11 +7970,19 @@ impl AgentPanel {
+@@ -6946,11 +8032,19 @@ impl AgentPanel {
          select: bool,
          focus: bool,
          run_init_command: bool,
@@ -1904,7 +1989,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          let terminal = self.build_display_only_terminal(cx);
          let terminal_for_init_command = terminal.clone();
          let terminal_view = cx.new(|cx| {
-@@ -6972,12 +8004,24 @@ impl AgentPanel {
+@@ -6972,12 +8066,24 @@ impl AgentPanel {
              custom_title,
              initial_title,
              created_at,
@@ -1930,7 +2015,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          Self::write_terminal_init_command(&terminal_for_init_command, init_command, cx);
          Ok(())
      }
-@@ -6996,6 +8040,21 @@ impl AgentPanel {
+@@ -6996,6 +8102,21 @@ impl AgentPanel {
          });
      }
  
@@ -1952,7 +2037,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      #[cfg(any(test, feature = "test-support"))]
      pub fn emit_test_terminal_close(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
          let Some(terminal_entity) = self
-@@ -7026,9 +8085,12 @@ mod tests {
+@@ -7026,9 +8147,12 @@ mod tests {
      use anyhow::{Result, anyhow};
      use feature_flags::FeatureFlagAppExt;
      use fs::FakeFs;
@@ -1966,7 +2051,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      use settings::{SettingsStore, WorkingDirectory};
      use std::any::Any;
  
-@@ -7617,6 +8679,7 @@ mod tests {
+@@ -7617,6 +8741,7 @@ mod tests {
          fs.insert_tree("/project", json!({ "file.txt": "" })).await;
          cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
          let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
@@ -1974,7 +2059,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
  
          let multi_workspace =
              cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-@@ -7689,6 +8752,101 @@ mod tests {
+@@ -7689,6 +8814,101 @@ mod tests {
          });
      }
  
@@ -2076,7 +2161,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      #[gpui::test]
      async fn test_terminal_restore_working_directory_does_not_read_leased_workspace(
          cx: &mut TestAppContext,
-@@ -7738,6 +8896,7 @@ mod tests {
+@@ -7738,6 +8958,7 @@ mod tests {
          );
  
          let metadata = TerminalThreadMetadata {
@@ -2084,7 +2169,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              terminal_id: TerminalId::new(),
              title: "Dev Server".into(),
              custom_title: None,
-@@ -7745,7 +8904,6 @@ mod tests {
+@@ -7745,7 +8966,6 @@ mod tests {
              worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
              remote_connection: None,
              working_directory: None,
@@ -2092,7 +2177,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          };
          assert_eq!(metadata.working_directory, None);
  
-@@ -7766,7 +8924,13 @@ mod tests {
+@@ -7766,7 +8986,13 @@ mod tests {
  
          panel.update_in(&mut cx, |panel, window, cx| {
              panel.last_created_entry_kind = AgentPanelEntryKind::Terminal;
@@ -2107,7 +2192,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              panel.set_active(true, window, cx);
          });
          for _ in 0..4 {
-@@ -7814,6 +8978,24 @@ mod tests {
+@@ -7814,6 +9040,24 @@ mod tests {
      #[gpui::test]
      async fn test_new_terminal_prevents_initial_terminal_creation(cx: &mut TestAppContext) {
          let (panel, mut cx) = setup_panel(cx).await;
@@ -2132,7 +2217,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
  
          let (terminal_landed, spawn_gate) = futures::channel::oneshot::channel::<()>();
  
-@@ -7824,8 +9006,9 @@ mod tests {
+@@ -7824,8 +9068,9 @@ mod tests {
          panel.update_in(&mut cx, |panel, window, cx| {
              panel.test_terminal_spawn_gate = Some(spawn_gate);
              panel.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
@@ -2143,7 +2228,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                  "a new terminal spawn should be marked pending until it lands"
              );
              panel.set_active(true, window, cx);
-@@ -7838,7 +9021,7 @@ mod tests {
+@@ -7838,7 +9083,7 @@ mod tests {
                  "no terminal should land while the spawn is held"
              );
              assert!(
@@ -2152,7 +2237,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                  "the in-flight spawn should still be pending after activation"
              );
          });
-@@ -7861,10 +9044,18 @@ mod tests {
+@@ -7861,10 +9106,18 @@ mod tests {
                  "the terminal that was spawned should be the active one"
              );
              assert!(
@@ -2172,7 +2257,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      }
  
      #[gpui::test]
-@@ -7877,6 +9068,7 @@ mod tests {
+@@ -7877,6 +9130,7 @@ mod tests {
          });
  
          let metadata = TerminalThreadMetadata {
@@ -2180,7 +2265,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              terminal_id: TerminalId::new(),
              title: "Restored Terminal".into(),
              custom_title: None,
-@@ -7886,7 +9078,6 @@ mod tests {
+@@ -7886,7 +9140,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2188,7 +2273,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          };
          let terminal_id = metadata.terminal_id;
          panel
-@@ -7974,7 +9165,8 @@ mod tests {
+@@ -7974,7 +9227,8 @@ mod tests {
                  None,
                  None,
                  None,
@@ -2198,7 +2283,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                  true,
                  true,
                  AgentThreadSource::AgentPanel,
-@@ -8051,6 +9243,7 @@ mod tests {
+@@ -8051,6 +9305,7 @@ mod tests {
          });
  
          let metadata = TerminalThreadMetadata {
@@ -2206,7 +2291,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              terminal_id: TerminalId::new(),
              title: "Restored Terminal".into(),
              custom_title: None,
-@@ -8060,7 +9253,6 @@ mod tests {
+@@ -8060,7 +9315,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2214,7 +2299,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          };
          panel
              .update_in(&mut cx, |panel, window, cx| {
-@@ -8102,7 +9294,9 @@ mod tests {
+@@ -8102,7 +9356,9 @@ mod tests {
          cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
          let project_a = Project::test(fs.clone(), [Path::new("/project-a")], cx).await;
@@ -2224,7 +2309,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          let multi_workspace =
              cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
          let multi_workspace_entity = multi_workspace.root(cx).unwrap();
-@@ -9737,6 +10931,7 @@ mod tests {
+@@ -9737,6 +10993,7 @@ mod tests {
                      true,
                      true,
                      false,
@@ -2232,7 +2317,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
                      AgentThreadSource::AgentPanel,
                      window,
                      cx,
-@@ -10089,6 +11284,331 @@ mod tests {
+@@ -10089,6 +11346,331 @@ mod tests {
          });
      }
  
@@ -2564,7 +2649,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
      #[gpui::test]
      async fn test_external_file_drop_on_thread_does_not_paste_into_later_terminal(
          cx: &mut TestAppContext,
-@@ -10488,6 +12008,7 @@ mod tests {
+@@ -10488,6 +12070,7 @@ mod tests {
          let terminal_id = TerminalId::new();
          let now = Utc::now();
          let metadata = TerminalThreadMetadata {
@@ -2572,7 +2657,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              terminal_id,
              title: "Persisted Shell Title".into(),
              custom_title: None,
-@@ -10497,7 +12018,6 @@ mod tests {
+@@ -10497,7 +12080,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2580,7 +2665,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -10540,6 +12060,7 @@ mod tests {
+@@ -10540,6 +12122,7 @@ mod tests {
          let terminal_id = TerminalId::new();
          let now = Utc::now();
          let metadata = TerminalThreadMetadata {
@@ -2588,7 +2673,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
              terminal_id,
              title: "Persisted Shell Title".into(),
              custom_title: None,
-@@ -10549,7 +12070,6 @@ mod tests {
+@@ -10549,7 +12132,6 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -2596,7 +2681,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -14935,4 +16455,2841 @@ mod tests {
+@@ -14935,4 +16517,2888 @@ mod tests {
              );
          });
      }
@@ -4519,7 +4604,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +
 +    #[gpui::test]
 +    async fn test_late_terminal_restore_preserves_workspace_focus(app: &mut TestAppContext) {
-+        let (_workspace, panel, mut cx) = setup_workspace_panel(app).await;
++        let (workspace, panel, mut cx) = setup_workspace_panel(app).await;
 +        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
 +        let fs = project.read_with(&cx, |project, _| project.fs().clone());
 +        let other_project = Project::test(fs, [], app).await;
@@ -4527,33 +4612,80 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +        let multi_workspace =
 +            cx.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
 +
-+        let terminal_id = TerminalId::new();
-+        let session_name = terminal_id.session_name();
-+        let metadata = TerminalThreadMetadata {
-+            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
-+            terminal_id,
-+            title: "Restored terminal".into(),
-+            custom_title: None,
-+            created_at: Utc::now(),
-+            worktree_paths: WorktreePaths::default(),
-+            remote_connection: None,
-+            working_directory: None,
-+        };
-+        fake.add_session(&session_name);
-+        let (release_tx, spawn_gate) = futures::channel::oneshot::channel::<()>();
-+        panel.update_in(&mut cx, |panel, window, cx| {
-+            panel.test_terminal_spawn_gate = Some(spawn_gate);
-+            panel.restore_terminal(
-+                metadata,
-+                true,
-+                AgentThreadSource::Sidebar,
-+                None,
-+                window,
-+                cx,
-+            );
++        workspace
++            .update_in(&mut cx, |workspace, window, cx| {
++                workspace.open_paths(
++                    vec![PathBuf::from("/project/file.txt")],
++                    workspace::OpenOptions::default(),
++                    None,
++                    window,
++                    cx,
++                )
++            })
++            .await;
++        let editor_focus = workspace.read_with(&cx, |workspace, cx| {
++            workspace.active_item(cx).unwrap().item_focus_handle(cx)
++        });
++        let previous = panel.update_in(&mut cx, |panel, window, cx| {
++            panel
++                .insert_test_terminal("Previous terminal", true, window, cx)
++                .unwrap()
 +        });
 +
-+        assert!(panel.read_with(&cx, |panel, _| panel.is_terminal_spawn_pending(terminal_id)));
++        let start_restore = |cx: &mut VisualTestContext| {
++            let terminal_id = TerminalId::new();
++            let metadata = TerminalThreadMetadata {
++                shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
++                terminal_id,
++                title: "Restored terminal".into(),
++                custom_title: None,
++                created_at: Utc::now(),
++                worktree_paths: WorktreePaths::default(),
++                remote_connection: None,
++                working_directory: None,
++            };
++            fake.add_session(terminal_id.session_name());
++            let (release, gate) = futures::channel::oneshot::channel::<()>();
++            panel.update_in(cx, |panel, window, cx| {
++                panel.test_terminal_spawn_gate = Some(gate);
++                panel.restore_terminal(metadata, true, AgentThreadSource::Sidebar, None, window, cx);
++            });
++            assert!(panel.read_with(cx, |panel, _| panel.is_terminal_spawn_pending(terminal_id)));
++            (terminal_id, release)
++        };
++
++        let (terminal_id, release_tx) = start_restore(&mut cx);
++        let chosen = panel.update_in(&mut cx, |panel, window, cx| {
++            let chosen = panel
++                .insert_test_terminal("Chosen terminal", true, window, cx)
++                .unwrap();
++            editor_focus.focus(window, cx);
++            chosen
++        });
++        release_tx.send(()).unwrap();
++        cx.run_until_parked();
++        panel.read_with(&cx, |panel, _| {
++            assert!(panel.has_terminal(terminal_id));
++            assert_eq!(panel.active_terminal_id(), Some(chosen));
++        });
++        assert!(fake.attach_history().contains(&terminal_id.session_name()));
++        cx.update(|window, _| assert!(editor_focus.is_focused(window)));
++
++        panel.update_in(&mut cx, |panel, window, cx| {
++            panel.activate_terminal(previous, true, window, cx);
++        });
++        let (terminal_id, release_tx) = start_restore(&mut cx);
++        cx.update(|window, cx| editor_focus.focus(window, cx));
++        release_tx.send(()).unwrap();
++        cx.run_until_parked();
++        panel.read_with(&cx, |panel, _| {
++            assert!(panel.has_terminal(terminal_id));
++            assert_eq!(panel.active_terminal_id(), Some(previous));
++        });
++        assert!(fake.attach_history().contains(&terminal_id.session_name()));
++        cx.update(|window, _| assert!(editor_focus.is_focused(window)));
++
++        let (terminal_id, release_tx) = start_restore(&mut cx);
 +        let (selected, selected_focus) =
 +            multi_workspace.update_in(&mut cx, |multi_workspace, window, cx| {
 +                multi_workspace.retain_active_workspace(cx);
@@ -4568,7 +4700,7 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +            panel.read_with(&cx, |panel, _| panel.active_terminal_id()),
 +            Some(terminal_id)
 +        );
-+        assert!(fake.attach_history().contains(&session_name));
++        assert!(fake.attach_history().contains(&terminal_id.session_name()));
 +        assert_eq!(
 +            multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.workspace().clone()),
 +            selected
@@ -5438,6 +5570,22 @@ index c9cabad8d4239344baa9313978655171d22c5151..b2e4c31f42d91b94a8cab7421e926715
 +    }
 +
  }
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 43f243b6770e78724b769a7e63617819f1c2640a..94e8ab53c29b5e1cfbbda3789470d633f911e5fd 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -2708,6 +2708,11 @@ impl Window {
+             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+     }
+ 
++    /// Changes whenever focus moves, even if it later returns to the same element.
++    pub fn focus_generation(&self) -> u64 {
++        self.focus_generation
++    }
++
+     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
+     /// previously focused element that can still receive focus, making it a suitable target
+     /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.
 diff --git a/crates/recent_projects/src/disconnected_overlay.rs b/crates/recent_projects/src/disconnected_overlay.rs
 index 7755fc476fd9a111a824eba91c49f0c460a2f9c6..adf6445a5e945dd4918d11a094c0abec934aa144 100644
 --- a/crates/recent_projects/src/disconnected_overlay.rs
