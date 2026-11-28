@@ -1,4 +1,4 @@
-From e6273938775fcbfe41877a024a73ecdb9789deeb Mon Sep 17 00:00:00 2001
+From 7abe4bceb9ca7b959038b07ec7ca20c492af7a34 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Thu, 15 Oct 2026 00:00:00 +0000
 Subject: [PATCH 05/10] Preserve workspace groups and close consent
@@ -1951,6 +1951,19 @@ index a422f05a06d6b669d0a9b1ce210052c294ebafff..f9924b28bcb50809245fb2f66812669c
          };
          SerializedProjectGroupState {
              key: ProjectGroupKey::new(host, path_list),
+diff --git a/crates/workspace/src/tasks.rs b/crates/workspace/src/tasks.rs
+index c53629406e4661ac63b282645585365b267b8d00..8043a3849147e2991b13972996864bf00bf24849 100644
+--- a/crates/workspace/src/tasks.rs
++++ b/crates/workspace/src/tasks.rs
+@@ -186,7 +186,7 @@ impl Workspace {
+         let save_action = match save_strategy {
+             SaveStrategy::All => {
+                 let save_all = workspace.update_in(cx, |workspace, window, cx| {
+-                    let task = workspace.save_all_internal(SaveIntent::SaveAll, true, window, cx);
++                    let task = workspace.save_all_internal(SaveIntent::SaveAll, true, None, window, cx);
+                     cx.background_spawn(async { task.await.map(|_| ()) })
+                 });
+                 save_all.ok()
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
 index 855b64a06156ab233df67dec1b1aba77f7c2037c..5932178bc7fcc95c1e47cd98d17b0c2ff7467616 100644
 --- a/crates/workspace/src/workspace.rs

@@ -1,4 +1,4 @@
-From 5a1d8de3f99461cbafa76cc08e8a526c98c94873 Mon Sep 17 00:00:00 2001
+From aaee99c8d91eff64039ae31ed58813ed7a5fb7ef Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 11:03:26 +0300
 Subject: [PATCH 07/10] Manage terminal restoration and closing in the agent
