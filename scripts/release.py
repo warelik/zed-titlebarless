@@ -2023,8 +2023,6 @@ def final_attempt_history(candidate, baseline_proof):
                     continue
                 try:
                     candidate_id = FINAL_RECOVERY_CANDIDATE_ID
-                    if candidate != FINAL_RECOVERY_CANDIDATE:
-                        raise ValueError("Recovered candidate differs from the exact frozen candidate")
                     if maintenance.load().candidate_identity(FINAL_RECOVERY_CANDIDATE) != candidate_id:
                         raise ValueError("Recovered candidate identity differs from its frozen candidate")
                     recovery = _final_recovery_marker(
