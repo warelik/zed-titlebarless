@@ -1654,6 +1654,143 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
         self.assertFalse(history["complete"])
         self.assertEqual(history["attempts"], [])
 
+    def recovery_history(self, comment, *, candidate_identity=None, extra_comments=(), published_at="2026-10-19T10:00:00Z"):
+        repo = "warelik/zed-titlebarless"
+        candidate = dict(release.FINAL_RECOVERY_CANDIDATE)
+        native_run = {
+            "id": release.FINAL_RECOVERY_RUN,
+            "run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+            "path": ".github/workflows/release.yml",
+            "created_at": release.FINAL_RECOVERY_CREATED,
+            "updated_at": release.FINAL_RECOVERY_UPDATED,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "head_sha": release.FINAL_RECOVERY_CONFIGURATION,
+            "event": "issue_comment",
+        }
+        job = {
+            "id": release.FINAL_RECOVERY_JOB,
+            "name": release.FINAL_HEAVY_JOB,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "started_at": release.FINAL_RECOVERY_JOB_TIME,
+            "completed_at": release.FINAL_RECOVERY_JOB_TIME,
+            "runner_id": None,
+            "runner_name": None,
+            "steps": [],
+        }
+
+        def native_pages(_path, field):
+            if field == "workflow_runs":
+                return [native_run]
+            if field == "jobs":
+                return [job]
+            self.fail(f"Unexpected native history field: {field}")
+
+        lifecycle = Mock()
+        lifecycle.candidate_identity.return_value = (
+            candidate_identity or release.FINAL_RECOVERY_CANDIDATE_ID)
+        baseline = {"variable": {"value": json.dumps({
+            "schema": 1, "repository": repo, "candidate": candidate,
+            "publication": {"published_at": published_at}})}}
+        with (patch.dict(os.environ, {"GITHUB_RUN_ID": "90", "GITHUB_RUN_ATTEMPT": "1"}, clear=True),
+              patch.object(release.maintenance, "load", return_value=lifecycle),
+              patch.object(release, "api", return_value=native_run),
+              patch.object(release, "maintenance_pages", side_effect=native_pages),
+              patch.object(release, "pages", return_value=[comment, *extra_comments])):
+            return release.final_attempt_history(candidate, baseline)[0]
+
+    def recovery_comment(self, **changes):
+        run = {
+            "id": release.FINAL_RECOVERY_RUN,
+            "run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+            "path": ".github/workflows/release.yml",
+            "head_sha": release.FINAL_RECOVERY_CONFIGURATION,
+            "event": "issue_comment",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "created_at": release.FINAL_RECOVERY_CREATED,
+            "updated_at": release.FINAL_RECOVERY_UPDATED,
+        }
+        job = {
+            "id": release.FINAL_RECOVERY_JOB, "name": release.FINAL_HEAVY_JOB,
+            "status": "completed", "conclusion": "cancelled",
+            "started_at": release.FINAL_RECOVERY_JOB_TIME,
+            "completed_at": release.FINAL_RECOVERY_JOB_TIME,
+            "runner_id": None, "runner_name": None, "steps": [],
+        }
+        marker = {
+            "schema": 1, "candidate_id": release.FINAL_RECOVERY_CANDIDATE_ID,
+            "run_id": release.FINAL_RECOVERY_RUN,
+            "run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+            "job_id": release.FINAL_RECOVERY_JOB,
+            "missing_reservation_id": release.FINAL_RECOVERY_RESERVATION,
+            "missing_grant_id": release.FINAL_RECOVERY_GRANT,
+            "incident": release.FINAL_RECOVERY_INCIDENT,
+            "evidence_sha256": release._final_recovery_evidence(run, job),
+            "review_pr": release.FINAL_RECOVERY_REVIEW_PR,
+            "review_context_sha": release.FINAL_RECOVERY_REVIEW_CONTEXT,
+            "review_base_sha": release.FINAL_RECOVERY_UPSTREAM,
+        }
+        marker.update(changes)
+        return {
+            "id": 800,
+            "created_at": "2026-11-29T12:40:00Z",
+            "updated_at": "2026-11-29T12:40:00Z",
+            "issue_url": "https://api.github.com/repos/warelik/zed-titlebarless/issues/70",
+            "author_association": "OWNER",
+            "performed_via_github_app": None,
+            "user": {"login": "warelik", "type": "User"},
+            "body": "<!-- fork-final-recovery:v1 "
+                    + json.dumps(marker, sort_keys=True, separators=(",", ":")) + " -->",
+        }
+
+    def test_owner_recovery_marker_preserves_cancelled_attempt_without_reservation(self):
+        history = self.recovery_history(self.recovery_comment())
+        self.assertTrue(history["complete"])
+        self.assertEqual(len(history["attempts"]), 1)
+        attempt = history["attempts"][0]
+        self.assertNotIn("reservation", attempt)
+        self.assertEqual(attempt["recovery"]["marker"]["missing_reservation_id"],
+                         release.FINAL_RECOVERY_RESERVATION)
+
+    def test_recovery_marker_mismatch_or_foreign_marker_does_not_complete_history(self):
+        for comment in (
+                self.recovery_comment(job_id=release.FINAL_RECOVERY_JOB + 1),
+                {**self.recovery_comment(),
+                 "user": {"login": "someone-else", "type": "User"}}):
+            with self.subTest(comment=comment):
+                history = self.recovery_history(comment)
+                self.assertFalse(history["complete"])
+                self.assertEqual(history["attempts"], [])
+
+    def test_recovery_marker_from_before_the_new_baseline_does_not_orphan_the_new_cycle(self):
+        history = self.recovery_history(
+            self.recovery_comment(), published_at="2026-11-29T12:30:00Z")
+        self.assertTrue(history["complete"])
+        self.assertEqual(history["attempts"], [])
+
+    def test_recovery_identity_and_missing_comment_ids_must_be_unique(self):
+        with self.subTest(reason="candidate identity"):
+            history = self.recovery_history(
+                self.recovery_comment(), candidate_identity="0" * 64)
+            self.assertFalse(history["complete"])
+            self.assertEqual(history["attempts"], [])
+        with self.subTest(reason="reserved comment id collision"):
+            collision = {"id": release.FINAL_RECOVERY_RESERVATION,
+                         "body": "unrelated comment",
+                         "created_at": "2026-11-29T12:41:00Z",
+                         "updated_at": "2026-11-29T12:41:00Z",
+                         "user": {"login": "someone-else", "type": "User"}}
+            history = self.recovery_history(
+                self.recovery_comment(), extra_comments=(collision,))
+            self.assertFalse(history["complete"])
+
+    def test_edited_recovery_marker_is_rejected(self):
+        comment = {**self.recovery_comment(), "updated_at": "2026-11-29T12:40:01Z"}
+        with self.assertRaisesRegex(ValueError, "Native final comment identity"):
+            self.recovery_history(comment)
+
     def test_reserved_heavy_steps_without_native_start_are_rejected_before_activation(self):
         repo, candidate_id, workflow_sha = "owner/zed", "f" * 64, "4" * 40
         source = {"schema": 1, "repository": repo, "upstream_sha": "1" * 40,

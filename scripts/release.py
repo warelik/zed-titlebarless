@@ -1865,6 +1865,13 @@ def final_attempt_history(candidate, baseline_proof):
     recovery_comments = {}
     consumed = []
     complete = True
+    comment_ids = [item.get("id") for item in comments if isinstance(item, dict)]
+    if (any(type(comment_id) is not int or comment_id <= 0 for comment_id in comment_ids)
+            or len(comment_ids) != len(set(comment_ids))
+            or FINAL_RECOVERY_RESERVATION in comment_ids
+            or FINAL_RECOVERY_GRANT in comment_ids):
+        complete = False
+    grant_ids = set()
     for item in comments:
         user = item.get("user") or {}
         if not _final_comment_actor(item, owner):
@@ -1877,6 +1884,7 @@ def final_attempt_history(candidate, baseline_proof):
                 complete = False
             else:
                 grants.append(item)
+                grant_ids.add(item["id"])
         recovery_markers = FINAL_RECOVERY.findall(body)
         if recovery_markers and user.get("login") == owner and user.get("type") == "User":
             _validate_final_comment_record(item)
@@ -1893,6 +1901,10 @@ def final_attempt_history(candidate, baseline_proof):
                             or type(key[1]) is not int or key[1] <= 0
                             or key in recovery_comments):
                         complete = False
+                    elif (cutoff is not None
+                          and key == (FINAL_RECOVERY_RUN, FINAL_RECOVERY_RUN_ATTEMPT)
+                          and datetime.fromisoformat(FINAL_RECOVERY_UPDATED.replace("Z", "+00:00")) < cutoff):
+                        continue
                     else:
                         recovery_comments[key] = item
         final_markers = FINAL_RESERVATION.findall(body)
@@ -1921,8 +1933,13 @@ def final_attempt_history(candidate, baseline_proof):
             complete = False
             continue
         reservations[key] = (item, final, source)
-        if final.get("retry_grant_id") is not None:
-            consumed.append(final["retry_grant_id"])
+        retry_id = final.get("retry_grant_id")
+        if retry_id is not None:
+            if (type(retry_id) is not int or retry_id <= 0
+                    or retry_id not in grant_ids or retry_id in consumed):
+                complete = False
+            else:
+                consumed.append(retry_id)
 
     attempts = []
     workflow_sources = {}
@@ -2006,6 +2023,10 @@ def final_attempt_history(candidate, baseline_proof):
                     continue
                 try:
                     candidate_id = FINAL_RECOVERY_CANDIDATE_ID
+                    if candidate != FINAL_RECOVERY_CANDIDATE:
+                        raise ValueError("Recovered candidate differs from the exact frozen candidate")
+                    if maintenance.load().candidate_identity(FINAL_RECOVERY_CANDIDATE) != candidate_id:
+                        raise ValueError("Recovered candidate identity differs from its frozen candidate")
                     recovery = _final_recovery_marker(
                         recovery_comment, owner, FINAL_RECOVERY_CANDIDATE, candidate_id,
                         attempt_run, heavy_jobs[0])
