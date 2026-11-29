@@ -2049,6 +2049,8 @@ def final_attempt_history(candidate, baseline_proof):
                 consumed.remove(retry_id)
     if set(reservations) - seen:
         complete = False
+    if set(recovery_comments) - seen:
+        complete = False
     history = {
         "complete": complete,
         "repository": repo,
