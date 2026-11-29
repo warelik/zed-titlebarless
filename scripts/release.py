@@ -54,10 +54,40 @@ DISPOSITION_EVIDENCE = re.compile(
 FINAL_CANDIDATE = re.compile(r"<!-- fork-candidate:v1 (\{[^\n]*\}) -->")
 FINAL_RESERVATION = re.compile(r"<!-- fork-final:v1 (\{[^\n]*\}) -->")
 FINAL_RETRY_GRANT = re.compile(r"<!-- fork-final-retry:v1 (\{[^\n]*\}) -->")
+FINAL_RECOVERY = re.compile(r"<!-- fork-final-recovery:v1 (\{[^\n]*\}) -->")
+FINAL_RECOVERY_REVIEW_PR = 70
+FINAL_RECOVERY_REVIEW_CONTEXT = "cc37866ad922046c0c3a54fcd5b867a32f189ac0"
+FINAL_RECOVERY_INCIDENT = "zed-issue-72"
+FINAL_RECOVERY_RUN = 46261696546
+FINAL_RECOVERY_RUN_ATTEMPT = 1
+FINAL_RECOVERY_JOB = 141343127451
+FINAL_RECOVERY_RESERVATION = 7255749947
+FINAL_RECOVERY_GRANT = 7255733413
+FINAL_RECOVERY_CREATED = "2026-11-29T12:19:52Z"
+FINAL_RECOVERY_UPDATED = "2026-11-29T12:21:44Z"
+FINAL_RECOVERY_JOB_TIME = "2026-11-29T12:21:44Z"
+FINAL_RECOVERY_CANDIDATE_ID = (
+    "6e082f28cc24c07cd9534f966f2c1ea260c3ccdf34823f732b6e0b0c334ab8d0")
+FINAL_RECOVERY_APPLICATION = "07fc0e3221469f59812572ff4d50cd7293c15b3f"
+FINAL_RECOVERY_CONFIGURATION = "8899409d30cdbf2cedc9a43d61b9909c8315421b"
+FINAL_RECOVERY_UPSTREAM = "610ea4b8de1c6e887f03563f067278002f41256e"
+FINAL_RECOVERY_PATCHSET = "c2017443ff85fec328aadca0703a57c2bf90332b92a6eded9b46ec38cd1677d0"
+FINAL_RECOVERY_RECIPE = "c88342ac66b8c2e403dea85fd41e05bfc7d54be313b4e309bb7b160378d73753"
+FINAL_RECOVERY_EVIDENCE_SHA256 = "ba9f88f04646ad24c61232e4e019e9b96f86a1db87bd9deaf5d3ddfcee668efe"
+FINAL_RECOVERY_CANDIDATE = {
+    "schema": 1, "repository": "warelik/zed-titlebarless",
+    "application_sha": FINAL_RECOVERY_APPLICATION,
+    "configuration_sha": FINAL_RECOVERY_CONFIGURATION,
+    "upstream_sha": FINAL_RECOVERY_UPSTREAM,
+    "patchset_sha256": FINAL_RECOVERY_PATCHSET,
+    "recipe_sha256": FINAL_RECOVERY_RECIPE,
+    "platform": "macos/aarch64",
+}
 STRUCTURED_METADATA_PREFIXES = (
     "<!-- fork-review-history:v1", "<!-- fork-review-disposition:v1",
     "<!-- fork-review:v1", "<!-- fork-candidate:v1",
     "<!-- fork-final:v1", "<!-- fork-final-retry:v1",
+    "<!-- fork-final-recovery:v1",
 )
 FINAL_HEAVY_JOB = "Test, Build And Inspect One macOS Application"
 PRODUCT_RECIPE_FUNCTIONS = (
@@ -1745,6 +1775,70 @@ def _validate_final_comment_record(comment):
         raise ValueError("Native final comment timestamp must include a timezone")
 
 
+def _final_recovery_evidence(run, job):
+    run_fields = ("id", "run_attempt", "path", "head_sha", "event", "status",
+                  "conclusion", "created_at", "updated_at")
+    job_fields = ("id", "name", "status", "conclusion", "started_at",
+                  "completed_at", "runner_id", "runner_name", "steps")
+    evidence = {"run": {key: run.get(key) for key in run_fields},
+                "job": {key: job.get(key) for key in job_fields}}
+    encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _final_recovery_marker(comment, owner, candidate, candidate_id, run, job):
+    markers = FINAL_RECOVERY.findall(_metadata_scan_body(comment, owner))
+    if not markers:
+        return None
+    _validate_final_comment_record(comment)
+    user = comment.get("user") or {}
+    if (len(markers) != 1 or user.get("login") != owner or user.get("type") != "User"
+            or comment.get("author_association") != "OWNER"
+            or comment.get("performed_via_github_app") is not None
+            or comment.get("issue_url") != f"https://api.github.com/repos/{candidate['repository']}/issues/70"):
+        raise ValueError("Native final recovery record is not an immutable owner record on PR #70")
+    marker = strict_json(markers[0], "Final recovery record")
+    expected = {
+        "schema": 1,
+        "candidate_id": FINAL_RECOVERY_CANDIDATE_ID,
+        "run_id": FINAL_RECOVERY_RUN,
+        "run_attempt": FINAL_RECOVERY_RUN_ATTEMPT,
+        "job_id": FINAL_RECOVERY_JOB,
+        "missing_reservation_id": FINAL_RECOVERY_RESERVATION,
+        "missing_grant_id": FINAL_RECOVERY_GRANT,
+        "incident": FINAL_RECOVERY_INCIDENT,
+        "evidence_sha256": FINAL_RECOVERY_EVIDENCE_SHA256,
+        "review_pr": FINAL_RECOVERY_REVIEW_PR,
+        "review_context_sha": FINAL_RECOVERY_REVIEW_CONTEXT,
+        "review_base_sha": FINAL_RECOVERY_UPSTREAM,
+    }
+    if marker != expected:
+        raise ValueError("Native final recovery record does not match the exact reviewed incident")
+    if (candidate_id != FINAL_RECOVERY_CANDIDATE_ID
+            or candidate.get("repository") != "warelik/zed-titlebarless"
+            or run.get("id") != FINAL_RECOVERY_RUN
+            or run.get("run_attempt") != FINAL_RECOVERY_RUN_ATTEMPT
+            or run.get("path", "").split("@", 1)[0] != ".github/workflows/release.yml"
+            or run.get("head_sha") != FINAL_RECOVERY_CONFIGURATION
+            or run.get("event") != "issue_comment"
+            or run.get("status") != "completed" or run.get("conclusion") != "cancelled"
+            or run.get("created_at") != FINAL_RECOVERY_CREATED
+            or run.get("updated_at") != FINAL_RECOVERY_UPDATED
+            or job.get("id") != FINAL_RECOVERY_JOB or job.get("name") != FINAL_HEAVY_JOB
+            or job.get("status") != "completed" or job.get("conclusion") != "cancelled"
+            or job.get("started_at") != FINAL_RECOVERY_JOB_TIME
+            or job.get("completed_at") != FINAL_RECOVERY_JOB_TIME
+            or job.get("runner_id") is not None or job.get("runner_name") is not None
+            or job.get("steps") != []
+            or _final_recovery_evidence(run, job) != marker["evidence_sha256"]):
+        raise ValueError("Native final recovery evidence differs from the exact cancelled incident")
+    created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))
+    run_updated = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+    if created <= run_updated:
+        raise ValueError("Native final recovery record predates or overlaps the stopped incident")
+    return {"comment": comment, "marker": marker, "run": run, "job": job}
+
+
 def final_attempt_history(candidate, baseline_proof):
     """Collect every native run attempt, its exact jobs endpoint and owner receipt."""
     repo = candidate["repository"]
@@ -1768,6 +1862,7 @@ def final_attempt_history(candidate, baseline_proof):
     owner = repo.split("/")[0]
     grants = []
     reservations = {}
+    recovery_comments = {}
     consumed = []
     complete = True
     for item in comments:
@@ -1782,6 +1877,24 @@ def final_attempt_history(candidate, baseline_proof):
                 complete = False
             else:
                 grants.append(item)
+        recovery_markers = FINAL_RECOVERY.findall(body)
+        if recovery_markers and user.get("login") == owner and user.get("type") == "User":
+            _validate_final_comment_record(item)
+            if len(recovery_markers) != 1:
+                complete = False
+            else:
+                try:
+                    recovery = strict_json(recovery_markers[0], "Final recovery record")
+                except ValueError:
+                    complete = False
+                else:
+                    key = (recovery.get("run_id"), recovery.get("run_attempt"))
+                    if (type(key[0]) is not int or key[0] <= 0
+                            or type(key[1]) is not int or key[1] <= 0
+                            or key in recovery_comments):
+                        complete = False
+                    else:
+                        recovery_comments[key] = item
         final_markers = FINAL_RESERVATION.findall(body)
         candidate_markers = FINAL_CANDIDATE.findall(body)
         if not final_markers and not candidate_markers:
@@ -1857,12 +1970,14 @@ def final_attempt_history(candidate, baseline_proof):
                 complete = False
                 continue
             started = False
+            heavy_jobs = []
             for job in jobs:
                 if not isinstance(job, dict):
                     complete = False
                     continue
                 if job.get("name") != FINAL_HEAVY_JOB:
                     continue
+                heavy_jobs.append(job)
                 steps = job.get("steps")
                 if not isinstance(steps, list):
                     complete = False
@@ -1885,7 +2000,31 @@ def final_attempt_history(candidate, baseline_proof):
             if not started and receipt is None:
                 continue
             if receipt is None:
-                complete = False
+                recovery_comment = recovery_comments.get(key)
+                if recovery_comment is None or len(heavy_jobs) != 1:
+                    complete = False
+                    continue
+                try:
+                    candidate_id = FINAL_RECOVERY_CANDIDATE_ID
+                    recovery = _final_recovery_marker(
+                        recovery_comment, owner, FINAL_RECOVERY_CANDIDATE, candidate_id,
+                        attempt_run, heavy_jobs[0])
+                except (ValueError, TypeError, KeyError):
+                    complete = False
+                    continue
+                if recovery is None:
+                    complete = False
+                    continue
+                attempts.append({
+                    "candidate": FINAL_RECOVERY_CANDIDATE,
+                    "candidate_id": candidate_id,
+                    "run": attempt_run,
+                    "jobs": jobs,
+                    "jobs_context": {"endpoint": jobs_endpoint, "run_id": run_id,
+                                     "run_attempt": number},
+                    "recovery": recovery,
+                    "workflow_source": None,
+                })
                 continue
             comment, final, source = receipt
             workflow_source = native_workflow_source(
