@@ -1,11 +1,11 @@
-From 49c95f5462feb2db580313797bc008372fd07acf Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 11:28:27 +0300
 Subject: [PATCH 03/11] Add compact styling and the Mono Light theme
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index c1dc6d06858088ad5d6489b301b2a55a33c6d008..f78e38d4eed0c9197c7e5f02f447a015373a59f1 100644
+index c1dc6d0685..f78e38d4ee 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -12,6 +12,9 @@
@@ -52,7 +52,7 @@ index c1dc6d06858088ad5d6489b301b2a55a33c6d008..f78e38d4eed0c9197c7e5f02f447a015
      // `flexible` is false.
 diff --git a/assets/themes/mono/mono.json b/assets/themes/mono/mono.json
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd2223f2f9537f2c86da514f3d25dd724987c594
+index 0000000000..bd2223f2f9
 --- /dev/null
 +++ b/assets/themes/mono/mono.json
 @@ -0,0 +1,99 @@
@@ -156,7 +156,7 @@ index 0000000000000000000000000000000000000000..bd2223f2f9537f2c86da514f3d25dd72
 +  ]
 +}
 diff --git a/crates/agent/src/tool_permissions.rs b/crates/agent/src/tool_permissions.rs
-index c28f51e122d89fc2dd627939bfea018e60e83c98..f2429195d8b4d08356f38e294b750533e4c87ce4 100644
+index c28f51e122..f2429195d8 100644
 --- a/crates/agent/src/tool_permissions.rs
 +++ b/crates/agent/src/tool_permissions.rs
 @@ -634,6 +634,7 @@ mod tests {
@@ -168,7 +168,7 @@ index c28f51e122d89fc2dd627939bfea018e60e83c98..f2429195d8b4d08356f38e294b750533
              thinking_display: Default::default(),
          }
 diff --git a/crates/agent_settings/src/agent_settings.rs b/crates/agent_settings/src/agent_settings.rs
-index f5ae752b271ae2567038c81ae007cfbe159966ad..93d6c99bd9984550204b173c355107664185f5a6 100644
+index f5ae752b27..93d6c99bd9 100644
 --- a/crates/agent_settings/src/agent_settings.rs
 +++ b/crates/agent_settings/src/agent_settings.rs
 @@ -34,7 +34,7 @@ pub const COMPACTION_PROMPT: &str = include_str!("prompts/compaction_prompt.txt"
@@ -220,7 +220,7 @@ index f5ae752b271ae2567038c81ae007cfbe159966ad..93d6c99bd9984550204b173c35510766
      fn test_threads_sidebar_settings_edit_and_reset_clears_legacy_keys(cx: &mut gpui::App) {
          let store = SettingsStore::test(cx);
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 78a91d1c99143542066377ea82c94b5a39467ea3..f59e6ff2c93e0651b5548e150001da1d0c4b13a3 100644
+index 78a91d1c99..f59e6ff2c9 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -99,7 +99,7 @@ use ui::{
@@ -244,7 +244,7 @@ index 78a91d1c99143542066377ea82c94b5a39467ea3..f59e6ff2c93e0651b5548e150001da1d
                                          .border_b_1()
                                          .border_color(cx.theme().colors().border_variant)
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index 6b6e1f991532bd7b5a7a3b9cbbab57ca8d21ad67..99e115ec2a738cf28122bb1aeae0c57044a5f4e1 100644
+index 6b6e1f9915..99e115ec2a 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
 @@ -1091,6 +1091,7 @@ mod tests {
@@ -256,7 +256,7 @@ index 6b6e1f991532bd7b5a7a3b9cbbab57ca8d21ad67..99e115ec2a738cf28122bb1aeae0c570
              thinking_display: Default::default(),
          };
 diff --git a/crates/breadcrumbs/src/breadcrumbs.rs b/crates/breadcrumbs/src/breadcrumbs.rs
-index b981e17c33a50d379048755f90734bc4b85021f1..68b331fcc730875ece42aa81cbc56a5a24ed41ac 100644
+index b981e17c33..68b331fcc7 100644
 --- a/crates/breadcrumbs/src/breadcrumbs.rs
 +++ b/crates/breadcrumbs/src/breadcrumbs.rs
 @@ -3,7 +3,7 @@ use gpui::{
@@ -278,7 +278,7 @@ index b981e17c33a50d379048755f90734bc4b85021f1..68b331fcc730875ece42aa81cbc56a5a
              .text_ui(cx);
  
 diff --git a/crates/editor/src/element.rs b/crates/editor/src/element.rs
-index afc15a19b05eb3f927a6bdf22c853d47fbabe2f9..14fb7146a5d8152c1e1074a25f1cfaa34f1721bf 100644
+index afc15a19b0..14fb7146a5 100644
 --- a/crates/editor/src/element.rs
 +++ b/crates/editor/src/element.rs
 @@ -87,7 +87,7 @@ use std::{
@@ -318,7 +318,7 @@ index afc15a19b05eb3f927a6bdf22c853d47fbabe2f9..14fb7146a5d8152c1e1074a25f1cfaa3
                      let editor_margins = EditorMargins {
                          gutter: gutter_dimensions,
 diff --git a/crates/git_ui/src/git_panel.rs b/crates/git_ui/src/git_panel.rs
-index b401a1d204d11b3f4c2ef1da444c9a9eb275c722..056a7cfe2993c94620793f19dd9b9f0b8ea4d8d0 100644
+index b401a1d204..056a7cfe29 100644
 --- a/crates/git_ui/src/git_panel.rs
 +++ b/crates/git_ui/src/git_panel.rs
 @@ -8787,7 +8787,7 @@ impl GitPanel {
@@ -389,7 +389,7 @@ index b401a1d204d11b3f4c2ef1da444c9a9eb275c722..056a7cfe2993c94620793f19dd9b9f0b
              .w_full()
              .pl_2p5()
 diff --git a/crates/language_onboarding/src/python.rs b/crates/language_onboarding/src/python.rs
-index 64b6502327f71e7a68f40b5a7690f308ecbf8c40..d477b47e40d6988a076b625a8bb2e1a4a4219e61 100644
+index 64b6502327..d477b47e40 100644
 --- a/crates/language_onboarding/src/python.rs
 +++ b/crates/language_onboarding/src/python.rs
 @@ -66,6 +66,11 @@ impl Render for BasedPyrightBanner {
@@ -405,7 +405,7 @@ index 64b6502327f71e7a68f40b5a7690f308ecbf8c40..d477b47e40d6988a076b625a8bb2e1a4
                                      }),
                                  ))
 diff --git a/crates/onboarding/src/multibuffer_hint.rs b/crates/onboarding/src/multibuffer_hint.rs
-index 56092863c8b5ae1a18694a23419fc2127c5bdc81..a0bc7c6ab8c6e1cca8539a58b4eaaae7bd7e3907 100644
+index 56092863c8..a0bc7c6ab8 100644
 --- a/crates/onboarding/src/multibuffer_hint.rs
 +++ b/crates/onboarding/src/multibuffer_hint.rs
 @@ -6,7 +6,7 @@ use db::kvp::KeyValueStore;
@@ -429,7 +429,7 @@ index 56092863c8b5ae1a18694a23419fc2127c5bdc81..a0bc7c6ab8c6e1cca8539a58b4eaaae7
              .bg(cx.theme().status().info_background.opacity(0.5))
              .border_1()
 diff --git a/crates/outline_panel/src/outline_panel.rs b/crates/outline_panel/src/outline_panel.rs
-index e86dc4602300413049e2447fe06a16aa2886713b..050c6b0e5c1968d067a060e82516af37a8bfdbb6 100644
+index e86dc46023..050c6b0e5c 100644
 --- a/crates/outline_panel/src/outline_panel.rs
 +++ b/crates/outline_panel/src/outline_panel.rs
 @@ -3031,9 +3031,11 @@ impl OutlinePanel {
@@ -453,7 +453,7 @@ index e86dc4602300413049e2447fe06a16aa2886713b..050c6b0e5c1968d067a060e82516af37
                      .indent_step_size(px(settings.indent_size))
                      .toggle_state(is_active)
 diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
-index 52cd7bc9fcd0c661c7137f8dd8006dc10b381251..97dc8f4eaacc2eb30f93dcb889eb3dfbd7fcea34 100644
+index 52cd7bc9fc..97dc8f4eaa 100644
 --- a/crates/project_panel/src/project_panel.rs
 +++ b/crates/project_panel/src/project_panel.rs
 @@ -6248,8 +6248,11 @@ impl ProjectPanel {
@@ -494,7 +494,7 @@ index 52cd7bc9fcd0c661c7137f8dd8006dc10b381251..97dc8f4eaacc2eb30f93dcb889eb3dfb
                      let shadow_color_bottom = hsla(0.0, 0.0, 0.0, 0.);
                      let sticky_shadow = div()
 diff --git a/crates/search/src/buffer_search.rs b/crates/search/src/buffer_search.rs
-index ff893cc107ab48536100aaf7f8cbf1f896efc29c..ea567d13a0ef1affb46b965fbfc6f767b4d7c646 100644
+index ff893cc107..ea567d13a0 100644
 --- a/crates/search/src/buffer_search.rs
 +++ b/crates/search/src/buffer_search.rs
 @@ -6,9 +6,9 @@ use crate::{
@@ -575,7 +575,7 @@ index ff893cc107ab48536100aaf7f8cbf1f896efc29c..ea567d13a0ef1affb46b965fbfc6f767
              .track_scroll(&self.scroll_handle)
              .key_context(key_context)
 diff --git a/crates/search/src/project_search.rs b/crates/search/src/project_search.rs
-index 25202647fa76ad4cb827e925de05760a7450e5c8..7893a6313d579bc14a88088d98353c42a9d6d420 100644
+index 25202647fa..7893a6313d 100644
 --- a/crates/search/src/project_search.rs
 +++ b/crates/search/src/project_search.rs
 @@ -5,8 +5,9 @@ use crate::{
@@ -675,7 +675,7 @@ index 25202647fa76ad4cb827e925de05760a7450e5c8..7893a6313d579bc14a88088d98353c42
              .key_context(key_context)
              .on_action(cx.listener(|this, _: &ToggleFocus, window, cx| {
 diff --git a/crates/search/src/search_bar.rs b/crates/search/src/search_bar.rs
-index fb4c9de6494f703885583df0c02a44b932f52637..93b481c2250cb49bad71662cbbd1a1fd5afef566 100644
+index fb4c9de649..93b481c225 100644
 --- a/crates/search/src/search_bar.rs
 +++ b/crates/search/src/search_bar.rs
 @@ -6,6 +6,7 @@ use settings::Settings;
@@ -738,7 +738,7 @@ index fb4c9de6494f703885583df0c02a44b932f52637..93b481c2250cb49bad71662cbbd1a1fd
              .mr_2()
              .px_2()
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 602819191c87bf41eab62a63bf05f3180ea78615..b92bc0cc3a28666ef90bd32cb91f633d58c65be1 100644
+index 602819191c..b92bc0cc3a 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
 @@ -1047,7 +1047,9 @@ impl VsCodeSettings {
@@ -752,7 +752,7 @@ index 602819191c87bf41eab62a63bf05f3180ea78615..b92bc0cc3a28666ef90bd32cb91f633d
              experimental_theme_overrides: None,
              theme_overrides: Default::default(),
 diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
-index 7a966494de67d98c99051aef3e28d0ad434c48b5..6519343b36b794067ac4dd571257977363dae3ae 100644
+index 7a966494de..6519343b36 100644
 --- a/crates/settings_content/src/agent.rs
 +++ b/crates/settings_content/src/agent.rs
 @@ -51,12 +51,17 @@ pub struct ThreadsSidebarSettingsContent {
@@ -776,7 +776,7 @@ index 7a966494de67d98c99051aef3e28d0ad434c48b5..6519343b36b794067ac4dd5712579773
  
  #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 diff --git a/crates/settings_content/src/editor.rs b/crates/settings_content/src/editor.rs
-index b3822991ede0396af5401da50f31c34db2922e8c..9d59c731373cacd576210bc6599274e5874bf273 100644
+index b3822991ed..9d59c73137 100644
 --- a/crates/settings_content/src/editor.rs
 +++ b/crates/settings_content/src/editor.rs
 @@ -400,6 +400,10 @@ pub struct ToolbarContent {
@@ -791,7 +791,7 @@ index b3822991ede0396af5401da50f31c34db2922e8c..9d59c731373cacd576210bc6599274e5
  
  /// Scrollbar related settings
 diff --git a/crates/settings_content/src/theme.rs b/crates/settings_content/src/theme.rs
-index 0b2b7106091ea01e5de8cb2635d3bc5178491a4e..1ae62495c013bf95412d55459c421d8cefaed961 100644
+index 0b2b710609..1ae62495c0 100644
 --- a/crates/settings_content/src/theme.rs
 +++ b/crates/settings_content/src/theme.rs
 @@ -221,6 +221,10 @@ pub struct ThemeSettingsContent {
@@ -837,7 +837,7 @@ index 0b2b7106091ea01e5de8cb2635d3bc5178491a4e..1ae62495c013bf95412d55459c421d8c
  #[derive(
      Clone,
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index 9e59d848626e80573a3f1466028ad63c9f3e5cbe..a8758df6cbfe7a1e02a4e675ddbac5e2a4342e20 100644
+index 9e59d84862..a8758df6cb 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
 @@ -2409,7 +2409,13 @@ impl Sidebar {
@@ -952,7 +952,7 @@ index 9e59d848626e80573a3f1466028ad63c9f3e5cbe..a8758df6cbfe7a1e02a4e675ddbac5e2
                                      IconButton::new("clear_filter", IconName::Close)
                                          .icon_size(IconSize::Small)
 diff --git a/crates/theme_settings/src/settings.rs b/crates/theme_settings/src/settings.rs
-index 0a587340f5b7cb3473b6a4fecaf92c3ae7f0a5aa..43a4414794ed0872001a4067427793877caec892 100644
+index 0a587340f5..43a4414794 100644
 --- a/crates/theme_settings/src/settings.rs
 +++ b/crates/theme_settings/src/settings.rs
 @@ -96,13 +96,26 @@ pub struct ThemeSettings {
@@ -1026,7 +1026,7 @@ index 0a587340f5b7cb3473b6a4fecaf92c3ae7f0a5aa..43a4414794ed0872001a406742779387
          crate::refine_theme(&crate::ThemeContent {
              name: "Test".into(),
 diff --git a/crates/theme_settings/src/theme_settings.rs b/crates/theme_settings/src/theme_settings.rs
-index c18212c597fbf07ce81bbfaf9c96221da37ebe1b..33c88067a0e75b76e9e82b3c7f000b9f4ef07f1e 100644
+index c18212c597..33c88067a0 100644
 --- a/crates/theme_settings/src/theme_settings.rs
 +++ b/crates/theme_settings/src/theme_settings.rs
 @@ -30,8 +30,8 @@ use crate::settings::adjust_buffer_font_size;
@@ -1041,7 +1041,7 @@ index c18212c597fbf07ce81bbfaf9c96221da37ebe1b..33c88067a0e75b76e9e82b3c7f000b9f
      buffer_line_height_from_settings, clamp_font_size, default_theme,
      observe_buffer_font_size_adjustment, reset_agent_buffer_font_size, reset_agent_ui_font_size,
 diff --git a/crates/ui/src/components/ai/thread_item.rs b/crates/ui/src/components/ai/thread_item.rs
-index 3df79d9fbf47c653b7a9f62c6d0e7acee06ecf63..8a9dcbcf0dd737007092ed9be0f5d5ee67811ded 100644
+index 3df79d9fbf..8a9dcbcf0d 100644
 --- a/crates/ui/src/components/ai/thread_item.rs
 +++ b/crates/ui/src/components/ai/thread_item.rs
 @@ -65,6 +65,7 @@ pub struct ThreadItem {
@@ -1209,7 +1209,7 @@ index 3df79d9fbf47c653b7a9f62c6d0e7acee06ecf63..8a9dcbcf0dd737007092ed9be0f5d5ee
                  let status = self.status;
                  this.tooltip(Tooltip::element(move |_, _| match status {
 diff --git a/crates/workspace/src/toolbar.rs b/crates/workspace/src/toolbar.rs
-index b14775f289d27d31e57ef554478a8ddfcd5cfe86..c7213d027532c1e79a73301a03f63ce0cb969456 100644
+index b14775f289..c7213d0275 100644
 --- a/crates/workspace/src/toolbar.rs
 +++ b/crates/workspace/src/toolbar.rs
 @@ -1,9 +1,10 @@
@@ -1311,7 +1311,7 @@ index b14775f289d27d31e57ef554478a8ddfcd5cfe86..c7213d027532c1e79a73301a03f63ce0
  }
  
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index bbd36f4a6caa2db32c1319049760805738027807..ef93a8e3cc781fb2d326dcc2abfe9714d0fede3d 100644
+index bbd36f4a6c..ef93a8e3cc 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -335,6 +335,12 @@ pub fn title_bar_in_status_bar(cx: &App) -> bool {
@@ -1328,7 +1328,7 @@ index bbd36f4a6caa2db32c1319049760805738027807..ef93a8e3cc781fb2d326dcc2abfe9714
  /// bottom border of the tab-height header beside them, as far from the left edge as from the top.
  /// The button size depends on the macOS SDK, so it is only known once the window exists; until
 diff --git a/crates/workspace/src/workspace_settings.rs b/crates/workspace/src/workspace_settings.rs
-index c9bb9e377adba19714bc32e12a90ab13348fec30..5ffdc24d2e056b38cc24ce73965767c680e49bc3 100644
+index c9bb9e377a..5ffdc24d2e 100644
 --- a/crates/workspace/src/workspace_settings.rs
 +++ b/crates/workspace/src/workspace_settings.rs
 @@ -49,6 +49,7 @@ pub struct WorkspaceSettings {
@@ -1369,7 +1369,7 @@ index c9bb9e377adba19714bc32e12a90ab13348fec30..5ffdc24d2e056b38cc24ce73965767c6
          assert!(!tab_settings.pinned_tab_chips);
          assert!(!tab_settings.unpinned_tab_chips);
 diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
-index 45feb28d6fc69703d172224d0e971ddf0252ed66..972b878705bbc7f6c8fe3c71634272b9b61d02d2 100644
+index 45feb28d6f..972b878705 100644
 --- a/docs/src/reference/all-settings.md
 +++ b/docs/src/reference/all-settings.md
 @@ -175,7 +175,7 @@ Open the Settings Editor and search for “Threads Sidebar Position”. Or add t

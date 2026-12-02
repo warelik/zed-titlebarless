@@ -381,6 +381,10 @@
     ],
     [
       "agent_ui",
+      "test_created_worktrees_separate_docker_and_podman_routes"
+    ],
+    [
+      "agent_ui",
       "test_empty_workspace_keeps_agent_toolbar_with_threads_in_panel"
     ],
     [
@@ -417,7 +421,15 @@
     ],
     [
       "agent_ui",
+      "test_kill_terminal_session_rejects_podman_vs_docker_route_mismatch"
+    ],
+    [
+      "agent_ui",
       "test_late_terminal_restore_preserves_workspace_focus"
+    ],
+    [
+      "agent_ui",
+      "test_legacy_shpool_reservation_routes_migrate_before_reload"
     ],
     [
       "agent_ui",
@@ -453,6 +465,10 @@
     ],
     [
       "agent_ui",
+      "test_shpool_reservation_persists_route_fingerprint_without_raw_ssh_args"
+    ],
+    [
+      "agent_ui",
       "test_shpool_reservation_survives_metadata_rewrite_and_reloads"
     ],
     [
@@ -466,6 +482,10 @@
     [
       "agent_ui",
       "test_terminal_daemon_locator_remains_immutable_in_cache_and_database"
+    ],
+    [
+      "agent_ui",
+      "test_terminal_entry_kind_controls_new_entry"
     ],
     [
       "agent_ui",
@@ -629,6 +649,10 @@
     ],
     [
       "project",
+      "test_shpool_generation_spawn_failure_rolls_back_not_dispatched"
+    ],
+    [
+      "project",
       "test_shpool_generation_timeout_can_register_late_without_reattach_creating"
     ],
     [
@@ -653,6 +677,14 @@
     ],
     [
       "recent_projects",
+      "test_embedded_add_ssh_server_prompt_focuses_only_active_workspace"
+    ],
+    [
+      "recent_projects",
+      "test_find_or_create_remote_workspace_propagates_metadata_errors_without_fallback"
+    ],
+    [
+      "recent_projects",
       "test_fresh_ssh_open_marks_direct_route_after_settings_resolution"
     ],
     [
@@ -669,6 +701,58 @@
     ],
     [
       "recent_projects",
+      "test_recent_projects_keep_distinct_named_ssh_routes_for_same_endpoint"
+    ],
+    [
+      "recent_projects",
+      "test_recent_projects_separate_docker_and_podman_while_deduping_docker_names"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_cancel_empty_and_live_selection_keep_origin_workspace"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_db_write_failure_keeps_origin_workspace"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_delayed_askpass_switch_preserves_selected_workspace_focus"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_partial_root_failure_keeps_origin_and_sibling_workspace"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_preserves_dirty_editors_and_active_split_without_hot_exit"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_preserves_user_read_only_override_across_temporary_policy_restriction"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_rejects_clean_file_rename_during_staged_reconnect"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_rejects_live_fold_change_without_rewriting_persisted_folds"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_rejects_mutable_fallback_item_change_and_restores_origin_db"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_unnamed_custom_ssh_route_preserves_workspace_state"
+    ],
+    [
+      "recent_projects",
+      "test_reconnect_validates_clean_file_folds_against_remote_changes"
+    ],
+    [
+      "recent_projects",
       "test_remove_project_group_waits_for_close_consent"
     ],
     [
@@ -682,6 +766,10 @@
     [
       "recent_projects",
       "test_restore_ssh_connection_timeout_from_matching_settings"
+    ],
+    [
+      "remote",
+      "test_ssh_master_delayed_exit_after_stdout_close_is_non_retryable"
     ],
     [
       "sidebar",
@@ -706,6 +794,18 @@
     [
       "sidebar",
       "test_archive_removes_worktree_even_when_workspace_paths_diverge"
+    ],
+    [
+      "sidebar",
+      "test_archive_selected_thread_archives_closed_linked_worktree"
+    ],
+    [
+      "sidebar",
+      "test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_has_no_archive_root"
+    ],
+    [
+      "sidebar",
+      "test_archive_thread_with_deleted_closed_linked_worktree"
     ],
     [
       "sidebar",
@@ -845,6 +945,10 @@
     ],
     [
       "sidebar",
+      "test_local_archive_restore_cancel_and_timeout_allow_retry"
+    ],
+    [
+      "sidebar",
       "test_local_sidebar_thread_skips_collab_workspace_with_same_paths"
     ],
     [
@@ -885,6 +989,10 @@
     ],
     [
       "sidebar",
+      "test_remote_archive_restore_cancel_aborts_hung_git_and_allows_retry"
+    ],
+    [
+      "sidebar",
       "test_remote_archive_restore_retries_at_pinned_head"
     ],
     [
@@ -910,6 +1018,10 @@
     [
       "sidebar",
       "test_rename_thread_from_sidebar_updates_title_override"
+    ],
+    [
+      "sidebar",
+      "test_restore_worktree_thread_uses_main_repo_project_group_key"
     ],
     [
       "sidebar",
@@ -1140,6 +1252,10 @@
       "test_write_init_command_after_startup_skips_after_keyboard_input"
     ],
     [
+      "terminal_view",
+      "test_terminal_view_reconnect_fingerprint_and_reserialize"
+    ],
+    [
       "ui",
       "test_tab_row_capacity_and_ranges"
     ],
@@ -1154,6 +1270,10 @@
     [
       "workspace",
       "test_cancel_project_close_preserves_transient_retention"
+    ],
+    [
+      "workspace",
+      "test_docker_and_podman_workspace_routes_stay_distinct"
     ],
     [
       "workspace",
@@ -1174,6 +1294,10 @@
     [
       "workspace",
       "test_persisted_custom_ssh_workspace_route"
+    ],
+    [
+      "workspace",
+      "test_persisted_docker_and_podman_workspace_routes"
     ],
     [
       "workspace",

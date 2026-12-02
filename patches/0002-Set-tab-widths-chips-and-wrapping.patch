@@ -1,11 +1,11 @@
-From a9189d41fb343dc8656dfb099a7933b10f8b9699 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 16:05:02 +0300
 Subject: [PATCH 02/11] Set tab widths, chips and wrapping
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index f2d7b7a607e7812b1c0a0848c1b0169d8267661b..c1dc6d06858088ad5d6489b301b2a55a33c6d008 100644
+index f2d7b7a607..c1dc6d0685 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -1499,9 +1499,15 @@
@@ -38,7 +38,7 @@ index f2d7b7a607e7812b1c0a0848c1b0169d8267661b..c1dc6d06858088ad5d6489b301b2a55a
    // Settings related to preview tabs.
    "preview_tabs": {
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index d79a5a4007ade9d9fab4f6446b1cb3409f014854..602819191c87bf41eab62a63bf05f3180ea78615 100644
+index d79a5a4007..602819191c 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
 @@ -804,6 +804,8 @@ impl VsCodeSettings {
@@ -61,7 +61,7 @@ index d79a5a4007ade9d9fab4f6446b1cb3409f014854..602819191c87bf41eab62a63bf05f318
      }
  
 diff --git a/crates/settings_content/src/workspace.rs b/crates/settings_content/src/workspace.rs
-index ea9acd411f2f3645eea658eb05e5fd459fea3316..e3ff5c16b3349425cdbf70484f9d6a93c8c7882d 100644
+index ea9acd411f..e3ff5c16b3 100644
 --- a/crates/settings_content/src/workspace.rs
 +++ b/crates/settings_content/src/workspace.rs
 @@ -211,6 +211,15 @@ pub struct ItemSettingsContent {
@@ -100,7 +100,7 @@ index ea9acd411f2f3645eea658eb05e5fd459fea3316..e3ff5c16b3349425cdbf70484f9d6a93
  
  #[with_fallible_options]
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index cc121674c161dc24c3b3de5517d0e75f2d55edc7..3b862dbc40600e814622096413981238bc0c5ab0 100644
+index cc121674c1..3b862dbc40 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
 @@ -53,7 +53,8 @@ use workspace::{
@@ -145,7 +145,7 @@ index cc121674c161dc24c3b3de5517d0e75f2d55edc7..3b862dbc40600e814622096413981238
                      )
                      .when_some(self.rename_editor.clone(), |this, editor| {
 diff --git a/crates/ui/src/components/tab.rs b/crates/ui/src/components/tab.rs
-index 6a25ad4345752c223f29c0111913303adfe550e9..8b197a91d145a07462bcf497581b5fcc00dcb0c8 100644
+index 6a25ad4345..8b197a91d1 100644
 --- a/crates/ui/src/components/tab.rs
 +++ b/crates/ui/src/components/tab.rs
 @@ -38,6 +38,8 @@ pub struct Tab {
@@ -264,7 +264,7 @@ index 6a25ad4345752c223f29c0111913303adfe550e9..8b197a91d145a07462bcf497581b5fcc
              .h(Tab::container_height(cx))
              .bg(tab_bg)
 diff --git a/crates/ui/src/components/tab_bar.rs b/crates/ui/src/components/tab_bar.rs
-index 524f880398b9af1e088ed06271b018902cdcdbf1..b659a441a1a22f284e28790443451780ae6aaa12 100644
+index 524f880398..b659a441a1 100644
 --- a/crates/ui/src/components/tab_bar.rs
 +++ b/crates/ui/src/components/tab_bar.rs
 @@ -1,9 +1,141 @@
@@ -507,7 +507,7 @@ index 524f880398b9af1e088ed06271b018902cdcdbf1..b659a441a1a22f284e28790443451780
 +    }
 +}
 diff --git a/crates/workspace/src/item.rs b/crates/workspace/src/item.rs
-index a1785f01106f0343c39bd7335cf20d951c0238a1..846c01288c1ef3bba57c1e450795ad312151703a 100644
+index a1785f0110..846c01288c 100644
 --- a/crates/workspace/src/item.rs
 +++ b/crates/workspace/src/item.rs
 @@ -61,6 +61,8 @@ pub struct ItemSettings {
@@ -529,7 +529,7 @@ index a1785f01106f0343c39bd7335cf20d951c0238a1..846c01288c1ef3bba57c1e450795ad31
      }
  }
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index e6699d4712271209e89b3926a6336e485aa3c67d..e555df41d58c67a62d1624dcd053196f95744034 100644
+index e6699d4712..e555df41d5 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -436,6 +436,9 @@ pub struct Pane {
@@ -1720,7 +1720,7 @@ index e6699d4712271209e89b3926a6336e485aa3c67d..e555df41d58c67a62d1624dcd053196f
          use super::*;
          use proptest::prelude::*;
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index bb43d0144bc663a1ead0126608eb55782d8d772c..bbd36f4a6caa2db32c1319049760805738027807 100644
+index bb43d0144b..bbd36f4a6c 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -14260,6 +14260,45 @@ mod tests {
@@ -1770,7 +1770,7 @@ index bb43d0144bc663a1ead0126608eb55782d8d772c..bbd36f4a6caa2db32c13190497608057
      async fn test_window_title_format_empty_project(cx: &mut TestAppContext) {
          init_test(cx);
 diff --git a/crates/workspace/src/workspace_settings.rs b/crates/workspace/src/workspace_settings.rs
-index 8a0a0bf1f2a8d3a623569f15f53a5fc1f3aee847..c9bb9e377adba19714bc32e12a90ab13348fec30 100644
+index 8a0a0bf1f2..c9bb9e377a 100644
 --- a/crates/workspace/src/workspace_settings.rs
 +++ b/crates/workspace/src/workspace_settings.rs
 @@ -94,6 +94,9 @@ pub struct TabBarSettings {
@@ -1832,7 +1832,7 @@ index 8a0a0bf1f2a8d3a623569f15f53a5fc1f3aee847..c9bb9e377adba19714bc32e12a90ab13
 +    }
 +}
 diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
-index 745080047c0eb243c93bfd3b05c5f2344b1844d5..45feb28d6fc69703d172224d0e971ddf0252ed66 100644
+index 745080047c..45feb28d6f 100644
 --- a/docs/src/reference/all-settings.md
 +++ b/docs/src/reference/all-settings.md
 @@ -1981,7 +1981,10 @@ or

@@ -1,11 +1,11 @@
-From 599a76f2505846a48efa871df2bf82af1b8dfe16 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 11:28:27 +0300
 Subject: [PATCH 01/11] Move the macOS title bar into the status bar
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index ef5e8444744b549a508b4cc169ea3e82dc882ffd..f2d7b7a607e7812b1c0a0848c1b0169d8267661b 100644
+index ef5e844474..f2d7b7a607 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -616,6 +616,9 @@
@@ -19,7 +19,7 @@ index ef5e8444744b549a508b4cc169ea3e82dc882ffd..f2d7b7a607e7812b1c0a0848c1b0169d
    "title_bar": {
      // When to show the title bar: "always" | "never" | "hide_in_full_screen".
 diff --git a/crates/agent_ui/src/threads_archive_view.rs b/crates/agent_ui/src/threads_archive_view.rs
-index 15ed40e93d16ed947f9e26a9328c275eaee078d2..1dbdae2f8045d15834697a85f22e142d673f3ead 100644
+index 15ed40e93d..1dbdae2f80 100644
 --- a/crates/agent_ui/src/threads_archive_view.rs
 +++ b/crates/agent_ui/src/threads_archive_view.rs
 @@ -28,14 +28,16 @@ use picker::{
@@ -83,7 +83,7 @@ index 15ed40e93d16ed947f9e26a9328c275eaee078d2..1dbdae2f8045d15834697a85f22e142d
              .gap_1()
              .justify_between()
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index 86520ab049857499e9be13d2b18e715d4ac83c24..f13f4045b9ff45f750ab95bc0f2309bbbfc1575f 100644
+index 86520ab049..f13f4045b9 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -1392,6 +1392,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -98,7 +98,7 @@ index 86520ab049857499e9be13d2b18e715d4ac83c24..f13f4045b9ff45f750ab95bc0f2309bb
      fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
      fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 9432b5db092e14f21ad9f311eaef9ab57d273054..43f243b6770e78724b769a7e63617819f1c2640a 100644
+index 9432b5db09..43f243b677 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -3409,6 +3409,12 @@ impl Window {
@@ -115,7 +115,7 @@ index 9432b5db092e14f21ad9f311eaef9ab57d273054..43f243b6770e78724b769a7e63617819
      pub fn set_app_id(&mut self, app_id: &str) {
          self.platform_window.set_app_id(app_id);
 diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index b3492c084c172083449076cfe68d6b300177df33..45cbf5bb27eb0cd7b808968bea0ab9e21be2a7e1 100644
+index b3492c084c..45cbf5bb27 100644
 --- a/crates/gpui_macos/src/window.rs
 +++ b/crates/gpui_macos/src/window.rs
 @@ -1721,6 +1721,15 @@ impl PlatformWindow for MacWindow {
@@ -135,7 +135,7 @@ index b3492c084c172083449076cfe68d6b300177df33..45cbf5bb27eb0cd7b808968bea0ab9e2
          self.0.as_ref().lock().scale_factor()
      }
 diff --git a/crates/platform_title_bar/src/platform_title_bar.rs b/crates/platform_title_bar/src/platform_title_bar.rs
-index 16203410e48dd3520e6f1abe3f1fa0d94e563ab3..9c8c07ea2baf6ea24035ce26825daae3e4c64ba0 100644
+index 16203410e4..9c8c07ea2b 100644
 --- a/crates/platform_title_bar/src/platform_title_bar.rs
 +++ b/crates/platform_title_bar/src/platform_title_bar.rs
 @@ -3,15 +3,16 @@ mod system_window_tabs;
@@ -189,7 +189,7 @@ index 16203410e48dd3520e6f1abe3f1fa0d94e563ab3..9c8c07ea2baf6ea24035ce26825daae3
      id: ElementId,
      platform_style: PlatformStyle,
 diff --git a/crates/platform_title_bar/src/system_window_tabs.rs b/crates/platform_title_bar/src/system_window_tabs.rs
-index 55936ef68218fa56b6a5e8c6f6741a685628df87..4200718543bad8f61bf75498d9376f8b0c1a5f63 100644
+index 55936ef682..4200718543 100644
 --- a/crates/platform_title_bar/src/system_window_tabs.rs
 +++ b/crates/platform_title_bar/src/system_window_tabs.rs
 @@ -13,6 +13,7 @@ use ui::{
@@ -231,7 +231,7 @@ index 55936ef68218fa56b6a5e8c6f6741a685628df87..4200718543bad8f61bf75498d9376f8b
              .debug_selector(|| "system-window-tabs".into())
              .w_full()
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 60dece06bd5fcfd7bb66409a648989fdc52a664f..d79a5a4007ade9d9fab4f6446b1cb3409f014854 100644
+index 60dece06bd..d79a5a4007 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
 @@ -1099,6 +1099,7 @@ impl VsCodeSettings {
@@ -243,7 +243,7 @@ index 60dece06bd5fcfd7bb66409a648989fdc52a664f..d79a5a4007ade9d9fab4f6446b1cb340
              use_system_path_prompts: self.read_bool("files.simpleDialog.enable").map(|b| !b),
              use_system_prompts: None,
 diff --git a/crates/settings_content/src/workspace.rs b/crates/settings_content/src/workspace.rs
-index ff17532f57d6be3d841c624943e06c09bbe19888..ea9acd411f2f3645eea658eb05e5fd459fea3316 100644
+index ff17532f57..ea9acd411f 100644
 --- a/crates/settings_content/src/workspace.rs
 +++ b/crates/settings_content/src/workspace.rs
 @@ -173,6 +173,11 @@ pub struct WorkspaceSettingsContent {
@@ -259,7 +259,7 @@ index ff17532f57d6be3d841c624943e06c09bbe19888..ea9acd411f2f3645eea658eb05e5fd45
      /// Default: false
      pub focus_follows_mouse: Option<FocusFollowsMouse>,
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index da0dc357306d73843bafe0d62382332c56cf3545..9e59d848626e80573a3f1466028ad63c9f3e5cbe 100644
+index da0dc35730..9e59d84862 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
 @@ -39,11 +39,13 @@ use menu::{
@@ -320,7 +320,7 @@ index da0dc357306d73843bafe0d62382332c56cf3545..9e59d848626e80573a3f1466028ad63c
              .gap_1()
              .when(!no_open_projects, |this| {
 diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
-index ba50023f1bbba43be3fcc834b40808a53c588fce..73cabd31c498a3c63a7e7a534f2908b2e925c445 100644
+index ba50023f1b..73cabd31c4 100644
 --- a/crates/title_bar/src/title_bar.rs
 +++ b/crates/title_bar/src/title_bar.rs
 @@ -54,6 +54,7 @@ use util::ResultExt;
@@ -421,7 +421,7 @@ index ba50023f1bbba43be3fcc834b40808a53c588fce..73cabd31c498a3c63a7e7a534f2908b2
  }
  
 diff --git a/crates/workspace/src/dock.rs b/crates/workspace/src/dock.rs
-index 41b3df0ad8391703af25f71cbaf4a66480bb026c..77991edef183c7321d8594ac9eac01c8274f81a2 100644
+index 41b3df0ad8..77991edef1 100644
 --- a/crates/workspace/src/dock.rs
 +++ b/crates/workspace/src/dock.rs
 @@ -1,7 +1,10 @@
@@ -473,7 +473,7 @@ index 41b3df0ad8391703af25f71cbaf4a66480bb026c..77991edef183c7321d8594ac9eac01c8
                              Axis::Vertical => this.h_full().w_full(),
                          })
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 20011850842025de251ec02fcad9d4cc3bf37a91..e6699d4712271209e89b3926a6336e485aa3c67d 100644
+index 2001185084..e6699d4712 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -9,9 +9,11 @@ use crate::{
@@ -635,7 +635,7 @@ index 20011850842025de251ec02fcad9d4cc3bf37a91..e6699d4712271209e89b3926a6336e48
                  let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
                  // main content
 diff --git a/crates/workspace/src/status_bar.rs b/crates/workspace/src/status_bar.rs
-index 0cf9e97b1360710e0eea288460797dbe785d5bba..c028e77cdbd1eaa10da6c3c3058a923e32dbb231 100644
+index 0cf9e97b13..c028e77cdb 100644
 --- a/crates/workspace/src/status_bar.rs
 +++ b/crates/workspace/src/status_bar.rs
 @@ -1,6 +1,6 @@
@@ -700,7 +700,7 @@ index 0cf9e97b1360710e0eea288460797dbe785d5bba..c028e77cdbd1eaa10da6c3c3058a923e
          &mut self,
          multi_workspace: WeakEntity<MultiWorkspace>,
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..bb43d0144bc663a1ead0126608eb55782d8d772c 100644
+index 0dbfd52ceb..bb43d0144b 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -324,6 +324,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
@@ -1297,7 +1297,7 @@ index 0dbfd52ceb5a96d52fcd79caf6359a6c54ff006f..bb43d0144bc663a1ead0126608eb5578
      async fn test_window_title_format_empty_project(cx: &mut TestAppContext) {
          init_test(cx);
 diff --git a/crates/workspace/src/workspace_settings.rs b/crates/workspace/src/workspace_settings.rs
-index 7bb4189d9908972f07911286712d786781d2e075..8a0a0bf1f2a8d3a623569f15f53a5fc1f3aee847 100644
+index 7bb4189d99..8a0a0bf1f2 100644
 --- a/crates/workspace/src/workspace_settings.rs
 +++ b/crates/workspace/src/workspace_settings.rs
 @@ -46,6 +46,8 @@ pub struct WorkspaceSettings {
@@ -1319,7 +1319,7 @@ index 7bb4189d9908972f07911286712d786781d2e075..8a0a0bf1f2a8d3a623569f15f53a5fc1
                  enabled: workspace
                      .focus_follows_mouse
 diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
-index 4f6f54711b2d09c9ecdf69a60a10d53e0af36e76..5e6c45254d2f6feedd97356bd07e4be008c3f288 100644
+index 4f6f54711b..5e6c45254d 100644
 --- a/crates/zed/src/zed.rs
 +++ b/crates/zed/src/zed.rs
 @@ -394,7 +394,10 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
@@ -1335,7 +1335,7 @@ index 4f6f54711b2d09c9ecdf69a60a10d53e0af36e76..5e6c45254d2f6feedd97356bd07e4be0
          window_bounds: None,
          focus: false,
 diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
-index 818ddaee97dd54230e2f6b29110f3978dd8114e6..745080047c0eb243c93bfd3b05c5f2344b1844d5 100644
+index 818ddaee97..745080047c 100644
 --- a/docs/src/reference/all-settings.md
 +++ b/docs/src/reference/all-settings.md
 @@ -6473,6 +6473,25 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a
@@ -1365,7 +1365,7 @@ index 818ddaee97dd54230e2f6b29110f3978dd8114e6..745080047c0eb243c93bfd3b05c5f234
  
  - Description: Template for the window title. Use `${separator}` to insert a
 diff --git a/docs/src/visual-customization.md b/docs/src/visual-customization.md
-index c6be9dd5c4fe6e314f0c057ed3b914e48ea63701..ded8a40e06dbfed2c3f71dabcaf9efc481c61107 100644
+index c6be9dd5c4..ded8a40e06 100644
 --- a/docs/src/visual-customization.md
 +++ b/docs/src/visual-customization.md
 @@ -139,7 +139,13 @@ To disable this behavior use:

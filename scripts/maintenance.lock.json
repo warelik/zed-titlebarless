@@ -1,7 +1,7 @@
 {
   "api_version": 1,
-  "module_sha256": "75b8b78fb438c238d5c900d362cbe521886cf176d44837a2a37e96c628e6e244",
+  "module_sha256": "18fe0d71e1102d2102a236ed36049677aaddf981651e51b6c8449f11cdec9de8",
   "repository": "warelik/machine-maintenance",
-  "revision": "e8bcc4b9fa8185179da51a285978b718c9cd5ced",
+  "revision": "581f98852b0c1bea0cb828126c34dcc69db4f503",
   "schema": 1
 }

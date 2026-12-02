@@ -1417,6 +1417,76 @@ class SharedFinalArtifactReuseTests(unittest.TestCase):
         self.assertEqual(len(reads), 2)
         pause.assert_called_once_with(1)
 
+    def test_retry_grant_must_be_recorded_on_exact_full_review_pr(self):
+        repo, full_pr, grant_id = "owner/zed", 7, 41
+        candidate = {"schema": 1, "repository": repo, "upstream_sha": "a" * 40,
+                     "application_sha": "b" * 40, "configuration_sha": "c" * 40,
+                     "patchset_sha256": "d" * 64, "recipe_sha256": "e" * 64,
+                     "platform": "macos/aarch64"}
+        expected_url = f"https://api.github.com/repos/{repo}/issues/{full_pr}"
+        wrong_url = f"https://api.github.com/repos/{repo}/issues/8"
+        user = {"login": "owner", "type": "User"}
+        grant = {"id": grant_id, "user": user, "issue_url": expected_url,
+                 "created_at": "2026-10-19T13:15:00Z", "updated_at": "2026-10-19T13:15:00Z"}
+        history = {"baseline": {"publication": {"published_at": "2026-10-19T10:00:00Z"}},
+                   "grants": [grant]}
+        candidate_id, workflow_sha = "1" * 64, "9" * 40
+        env = {"GITHUB_REPOSITORY": repo, "GITHUB_SHA": workflow_sha,
+               "GITHUB_RUN_ID": "90", "GITHUB_RUN_ATTEMPT": "1", "CANDIDATE_PR": str(full_pr)}
+        freeze = {"candidate_id": candidate_id, "run_id": "90", "run_attempt": "1",
+                  "workflow_sha": workflow_sha}
+        decision = {"decision": "allow", "candidate_id": candidate_id, "grant_id": grant_id}
+        module = Mock()
+        module.authorize_final.side_effect = lambda *_: dict(decision)
+        created = {}
+
+        def native_api(path, *, method="GET", data=None, token=None):
+            if method == "GET":
+                self.assertEqual(path, f"repos/{repo}/actions/runs/90/attempts/1")
+                return {"id": 90, "run_attempt": 1}
+            self.assertEqual(method, "POST")
+            self.assertEqual(path, f"repos/{repo}/issues/{full_pr}/comments")
+            created.update({"id": 51, "body": data["body"], "user": user,
+                            "issue_url": expected_url, "created_at": "2026-10-19T13:20:00Z",
+                            "updated_at": "2026-10-19T13:20:00Z"})
+            return created
+
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(release, "final_attempt_history", return_value=(history, [])),
+              patch.object(release.maintenance, "load", return_value=module),
+              patch.object(release, "native_workflow_source"),
+              patch.object(release, "owner_token", return_value="owner-token"),
+              patch.object(release, "api", side_effect=native_api) as native,
+              patch.object(release, "pages", side_effect=lambda _: [created]),
+              patch.object(release, "verify_shared_final_reservation", return_value=created) as verify):
+            self.assertEqual(release.authorize_shared_final(candidate, {}, full_pr=full_pr),
+                             {**decision, "artifact_workflow_sha": workflow_sha})
+            self.assertEqual(release.reauthorize_reserved_final(candidate, {}, **freeze), decision)
+            native.reset_mock()
+            for grants, error in (
+                ([{**grant, "issue_url": wrong_url}], "exact full-review PR"),
+                ([{**grant, "updated_at": "2026-10-19T13:15:01Z"}], "missing or edited"),
+                ([{**grant, "user": {"login": "other", "type": "User"}}], "exact full-review PR"),
+                ([], "missing or duplicated"),
+                ([grant, grant], "missing or duplicated"),
+            ):
+                with self.subTest(grants=grants):
+                    history["grants"] = grants
+                    with self.assertRaisesRegex(ValueError, error):
+                        release.authorize_shared_final(candidate, {}, full_pr=full_pr)
+                    with self.assertRaisesRegex(ValueError, error):
+                        release.reauthorize_reserved_final(candidate, {}, **freeze)
+            native.assert_not_called()
+            history["grants"] = [grant]
+            verify.return_value = {**created, "issue_url": wrong_url}
+            with self.assertRaisesRegex(ValueError, "reservation is not recorded on the exact full-review PR"):
+                release.reauthorize_reserved_final(candidate, {}, **freeze)
+            verify.reset_mock()
+            del os.environ["CANDIDATE_PR"]
+            with self.assertRaisesRegex(ValueError, "requires the exact full-review PR number"):
+                release.reauthorize_reserved_final(candidate, {}, **freeze)
+            verify.assert_not_called()
+
     def test_a_changed_product_does_not_match_the_prior_repair_attempt(self):
         candidate = {"schema": 1, "repository": "owner/zed", "upstream_sha": "a" * 40,
                      "application_sha": "b" * 40, "configuration_sha": "c" * 40,
@@ -1654,7 +1724,9 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
         self.assertFalse(history["complete"])
         self.assertEqual(history["attempts"], [])
 
-    def recovery_history(self, comment, *, candidate_identity=None, extra_comments=(), published_at="2026-10-19T10:00:00Z"):
+    def recovery_history(self, comment, *, candidate_identity=None, extra_comments=(),
+                         published_at="2026-10-19T10:00:00Z", missing_job_field=None,
+                         missing_record=None):
         repo = "warelik/zed-titlebarless"
         candidate = dict(release.FINAL_RECOVERY_CANDIDATE)
         native_run = {
@@ -1679,12 +1751,14 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
             "runner_name": None,
             "steps": [],
         }
+        if missing_job_field is not None:
+            del job[missing_job_field]
 
         def native_pages(_path, field):
             if field == "workflow_runs":
-                return [native_run]
+                return [] if missing_record == "run" else [native_run]
             if field == "jobs":
-                return [job]
+                return [] if missing_record == "job" else [job]
             self.fail(f"Unexpected native history field: {field}")
 
         lifecycle = Mock()
@@ -1693,11 +1767,14 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
         baseline = {"variable": {"value": json.dumps({
             "schema": 1, "repository": repo, "candidate": candidate,
             "publication": {"published_at": published_at}})}}
+        comments = list(extra_comments)
+        if missing_record != "comment":
+            comments.insert(0, comment)
         with (patch.dict(os.environ, {"GITHUB_RUN_ID": "90", "GITHUB_RUN_ATTEMPT": "1"}, clear=True),
               patch.object(release.maintenance, "load", return_value=lifecycle),
               patch.object(release, "api", return_value=native_run),
               patch.object(release, "maintenance_pages", side_effect=native_pages),
-              patch.object(release, "pages", return_value=[comment, *extra_comments])):
+              patch.object(release, "pages", return_value=comments)):
             return release.final_attempt_history(candidate, baseline)[0]
 
     def recovery_comment(self, **changes):
@@ -1753,6 +1830,53 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
         self.assertNotIn("reservation", attempt)
         self.assertEqual(attempt["recovery"]["marker"]["missing_reservation_id"],
                          release.FINAL_RECOVERY_RESERVATION)
+
+    def test_recovery_at_publication_cutoff_is_kept_and_verified(self):
+        cutoff = release.FINAL_RECOVERY_UPDATED
+        result = self.recovery_history(self.recovery_comment(), published_at=cutoff)
+        self.assertTrue(result["complete"])
+        self.assertEqual(len(result["attempts"]), 1)
+        self.assertEqual(result["attempts"][0]["run"]["id"], release.FINAL_RECOVERY_RUN)
+        bad = self.recovery_comment(job_id=release.FINAL_RECOVERY_JOB + 1)
+        result = self.recovery_history(bad, published_at=cutoff)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["attempts"], [])
+
+    def test_recovery_requires_native_comment_run_and_job_through_publication_cutoff(self):
+        for cutoff in ("2026-10-19T10:00:00Z", release.FINAL_RECOVERY_UPDATED):
+            for record in ("comment", "run", "job"):
+                with self.subTest(published_at=cutoff, missing=record):
+                    result = self.recovery_history(
+                        self.recovery_comment(), published_at=cutoff, missing_record=record)
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(result["attempts"], [])
+
+    def test_recovery_marker_rejects_boolean_and_fractional_integer_aliases(self):
+        for field, value in (("schema", True), ("review_pr", 70.0),
+                             ("missing_grant_id", float(release.FINAL_RECOVERY_GRANT))):
+            with self.subTest(field=field):
+                result = self.recovery_history(self.recovery_comment(**{field: value}))
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["attempts"], [])
+
+    def test_recovery_requires_explicit_runner_fields(self):
+        for field in ("runner_id", "runner_name"):
+            with self.subTest(field=field):
+                result = self.recovery_history(self.recovery_comment(), missing_job_field=field)
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["attempts"], [])
+
+    def test_comment_cannot_be_both_retry_grant_and_recovery(self):
+        comment = self.recovery_comment()
+        comment["body"] += "\n<!-- fork-final-retry:v1 " + json.dumps({
+            "schema": 1, "candidate_id": release.FINAL_RECOVERY_CANDIDATE_ID,
+            "previous_run_id": release.FINAL_RECOVERY_RUN,
+            "previous_run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+        }) + " -->"
+        result = self.recovery_history(comment)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["attempts"], [])
+        self.assertEqual(result["grants"], [])
 
     def test_recovery_marker_mismatch_or_foreign_marker_does_not_complete_history(self):
         for comment in (
