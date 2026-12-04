@@ -5,7 +5,7 @@ Subject: [PATCH 01/11] Move the macOS title bar into the status bar
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index ef5e844474..f2d7b7a607 100644
+index 42e347291d..aed99db41a 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -616,6 +616,9 @@
@@ -19,7 +19,7 @@ index ef5e844474..f2d7b7a607 100644
    "title_bar": {
      // When to show the title bar: "always" | "never" | "hide_in_full_screen".
 diff --git a/crates/agent_ui/src/threads_archive_view.rs b/crates/agent_ui/src/threads_archive_view.rs
-index 15ed40e93d..1dbdae2f80 100644
+index 1732ae50e1..76b86e3ece 100644
 --- a/crates/agent_ui/src/threads_archive_view.rs
 +++ b/crates/agent_ui/src/threads_archive_view.rs
 @@ -28,14 +28,16 @@ use picker::{
@@ -41,7 +41,7 @@ index 15ed40e93d..1dbdae2f80 100644
  };
  use util::ResultExt;
  use util::paths::PathExt;
-@@ -857,7 +859,7 @@ impl ThreadsArchiveView {
+@@ -853,7 +855,7 @@ impl ThreadsArchiveView {
          .detach_and_log_err(cx);
      }
  
@@ -50,7 +50,7 @@ index 15ed40e93d..1dbdae2f80 100644
          let has_query = !self.filter_editor.read(cx).text(cx).is_empty();
          let SidebarWindowControls {
              traffic_lights,
-@@ -865,11 +867,8 @@ impl ThreadsArchiveView {
+@@ -861,11 +863,8 @@ impl ThreadsArchiveView {
              right: right_window_controls,
          } = SidebarWindowControls::new(AgentSettings::get_global(cx).sidebar_side(), window, cx);
          let title_bar_visible = TitleBarSettings::is_title_bar_visible(window, cx);
@@ -64,7 +64,7 @@ index 15ed40e93d..1dbdae2f80 100644
          let show_focus_keybinding =
              self.selection.is_some() && !self.filter_editor.focus_handle(cx).is_focused(window);
  
-@@ -887,6 +886,7 @@ impl ThreadsArchiveView {
+@@ -883,6 +882,7 @@ impl ThreadsArchiveView {
                          right_window_controls,
                          false,
                      ),
@@ -72,7 +72,7 @@ index 15ed40e93d..1dbdae2f80 100644
                      Decorations::Server => header.mt_px().pb_px(),
                  }
              })
-@@ -902,6 +902,9 @@ impl ThreadsArchiveView {
+@@ -898,6 +898,9 @@ impl ThreadsArchiveView {
                      this
                  }
              })
@@ -83,10 +83,10 @@ index 15ed40e93d..1dbdae2f80 100644
              .gap_1()
              .justify_between()
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index 86520ab049..f13f4045b9 100644
+index ae10f6da44..f7e70eab9f 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
-@@ -1392,6 +1392,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+@@ -1439,6 +1439,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
      fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
      #[cfg(target_os = "macos")]
      fn set_native_titlebar_visibility(&self, _visible: bool) {}
@@ -98,10 +98,10 @@ index 86520ab049..f13f4045b9 100644
      fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
      fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 9432b5db09..43f243b677 100644
+index 0ff98bb4a6..cfb946e081 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -3409,6 +3409,12 @@ impl Window {
+@@ -3465,6 +3465,12 @@ impl Window {
          self.platform_window.set_native_titlebar_visibility(visible);
      }
  
@@ -115,10 +115,10 @@ index 9432b5db09..43f243b677 100644
      pub fn set_app_id(&mut self, app_id: &str) {
          self.platform_window.set_app_id(app_id);
 diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index b3492c084c..45cbf5bb27 100644
+index 2601fc55ee..957b17b5a9 100644
 --- a/crates/gpui_macos/src/window.rs
 +++ b/crates/gpui_macos/src/window.rs
-@@ -1721,6 +1721,15 @@ impl PlatformWindow for MacWindow {
+@@ -1727,6 +1727,15 @@ impl PlatformWindow for MacWindow {
          state.move_traffic_light();
      }
  
@@ -259,10 +259,10 @@ index ff17532f57..ea9acd411f 100644
      /// Default: false
      pub focus_follows_mouse: Option<FocusFollowsMouse>,
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index da0dc35730..9e59d84862 100644
+index 306122bc62..f33dcf43e6 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
-@@ -39,11 +39,13 @@ use menu::{
+@@ -39,12 +39,14 @@ use menu::{
      Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
  };
  use notifications::status_toast::StatusToast;
@@ -271,6 +271,7 @@ index da0dc35730..9e59d84862 100644
 +    SidebarWindowControls, TitleBarSettings, apply_title_bar_insets, sidebar_header_height,
 +    traffic_light_drag_area,
 +};
+ use project::project_settings::ProjectSettings;
  use project::{AgentId, AgentRegistryStore, Event as ProjectEvent, WorktreeId};
  use recent_projects::sidebar_recent_projects::SidebarRecentProjects;
  use remote::RemoteConnectionOptions;
@@ -278,7 +279,7 @@ index da0dc35730..9e59d84862 100644
  
  use serde::{Deserialize, Serialize};
  use settings::{Settings as _, SettingsStore};
-@@ -7371,7 +7373,7 @@ impl Sidebar {
+@@ -7601,7 +7603,7 @@ impl Sidebar {
      fn render_sidebar_header(
          &self,
          no_open_projects: bool,
@@ -287,7 +288,7 @@ index da0dc35730..9e59d84862 100644
          cx: &mut Context<Self>,
      ) -> impl IntoElement {
          let has_query = self.has_filter_query(cx);
-@@ -7381,11 +7383,8 @@ impl Sidebar {
+@@ -7611,11 +7613,8 @@ impl Sidebar {
              right: right_window_controls,
          } = SidebarWindowControls::new(self.side(cx), window, cx);
          let title_bar_visible = TitleBarSettings::is_title_bar_visible(window, cx);
@@ -301,7 +302,7 @@ index da0dc35730..9e59d84862 100644
  
          h_flex()
              .debug_selector(|| "sidebar-header".into())
-@@ -7402,6 +7401,7 @@ impl Sidebar {
+@@ -7632,6 +7631,7 @@ impl Sidebar {
                          right_window_controls,
                          no_open_projects,
                      ),
@@ -309,7 +310,7 @@ index da0dc35730..9e59d84862 100644
                      Decorations::Server => header.mt_px().pb_px(),
                  }
              })
-@@ -7417,6 +7417,9 @@ impl Sidebar {
+@@ -7647,6 +7647,9 @@ impl Sidebar {
                      this
                  }
              })
@@ -320,10 +321,10 @@ index da0dc35730..9e59d84862 100644
              .gap_1()
              .when(!no_open_projects, |this| {
 diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
-index ba50023f1b..73cabd31c4 100644
+index 4295f3ca06..77c01fd236 100644
 --- a/crates/title_bar/src/title_bar.rs
 +++ b/crates/title_bar/src/title_bar.rs
-@@ -54,6 +54,7 @@ use util::ResultExt;
+@@ -57,6 +57,7 @@ use util::ResultExt;
  use workspace::{
      AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace,
      notifications::{NotifyResultExt, NotifyTaskExt as _},
@@ -331,7 +332,7 @@ index ba50023f1b..73cabd31c4 100644
  };
  
  use zed_actions::OpenRemote;
-@@ -218,6 +219,15 @@ fn set_window_layout(layout: WindowLayout, cx: &App) {
+@@ -215,6 +216,15 @@ fn set_window_layout(layout: WindowLayout, cx: &App) {
      drop(AgentSettings::set_layout(layout, fs, cx));
  }
  
@@ -347,7 +348,7 @@ index ba50023f1b..73cabd31c4 100644
  pub struct TitleBar {
      platform_titlebar: Entity<PlatformTitleBar>,
      project: Entity<Project>,
-@@ -420,6 +430,18 @@ impl Render for TitleBar {
+@@ -428,6 +438,18 @@ impl Render for TitleBar {
                  .into_any_element(),
          );
  
@@ -366,7 +367,7 @@ index ba50023f1b..73cabd31c4 100644
          if show_menus {
              self.platform_titlebar.update(cx, |this, _| {
                  this.set_button_layout(button_layout);
-@@ -706,7 +728,7 @@ impl TitleBar {
+@@ -714,7 +736,7 @@ impl TitleBar {
                          )
                      },
                  )
@@ -375,7 +376,7 @@ index ba50023f1b..73cabd31c4 100644
                  .into_any_element(),
          )
      }
-@@ -880,7 +902,7 @@ impl TitleBar {
+@@ -888,7 +910,7 @@ impl TitleBar {
                      Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
                  },
              )
@@ -384,7 +385,7 @@ index ba50023f1b..73cabd31c4 100644
              .into_any_element()
      }
  
-@@ -932,7 +954,7 @@ impl TitleBar {
+@@ -940,7 +962,7 @@ impl TitleBar {
                      Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
                  },
              )
@@ -393,7 +394,7 @@ index ba50023f1b..73cabd31c4 100644
      }
  
      fn render_worktree_and_branch(
-@@ -1038,7 +1060,7 @@ impl TitleBar {
+@@ -1046,7 +1068,7 @@ impl TitleBar {
                          )
                      },
                  )
@@ -402,7 +403,7 @@ index ba50023f1b..73cabd31c4 100644
          });
  
          let branch_picker = branch_name.and_then(|branch_name| {
-@@ -1095,7 +1117,7 @@ impl TitleBar {
+@@ -1103,7 +1125,7 @@ impl TitleBar {
                              cx,
                          )
                      })
@@ -411,7 +412,7 @@ index ba50023f1b..73cabd31c4 100644
              })
          });
  
-@@ -1444,7 +1466,7 @@ impl TitleBar {
+@@ -1452,7 +1474,7 @@ impl TitleBar {
                  })
                  .into()
              })
@@ -421,7 +422,7 @@ index ba50023f1b..73cabd31c4 100644
  }
  
 diff --git a/crates/workspace/src/dock.rs b/crates/workspace/src/dock.rs
-index 41b3df0ad8..77991edef1 100644
+index f6b96adad5..49a5acfba3 100644
 --- a/crates/workspace/src/dock.rs
 +++ b/crates/workspace/src/dock.rs
 @@ -1,7 +1,10 @@
@@ -436,7 +437,7 @@ index 41b3df0ad8..77991edef1 100644
  use crate::{Workspace, status_bar::StatusItemView};
  use anyhow::Context as _;
  use client::proto;
-@@ -1274,10 +1277,14 @@ impl Dock {
+@@ -1260,10 +1263,14 @@ impl Dock {
  }
  
  impl Render for Dock {
@@ -452,7 +453,7 @@ index 41b3df0ad8..77991edef1 100644
              let create_resize_handle = || {
                  let handle = div()
                      .id("resize-handle")
-@@ -1349,6 +1356,7 @@ impl Render for Dock {
+@@ -1335,6 +1342,7 @@ impl Render for Dock {
                  .map(|this| match self.position().axis() {
                      // Width and height are always set on the workspace wrapper in
                      // render_dock, so fill whatever space the wrapper provides.
@@ -460,7 +461,7 @@ index 41b3df0ad8..77991edef1 100644
                      Axis::Horizontal => this.w_full().h_full().flex_row(),
                      Axis::Vertical => this.h_full().w_full().flex_col(),
                  })
-@@ -1357,9 +1365,11 @@ impl Render for Dock {
+@@ -1343,9 +1351,11 @@ impl Render for Dock {
                      DockPosition::Right => this.border_l_1(),
                      DockPosition::Bottom => this.border_t_1(),
                  })
@@ -473,7 +474,7 @@ index 41b3df0ad8..77991edef1 100644
                              Axis::Vertical => this.h_full().w_full(),
                          })
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 2001185084..e6699d4712 100644
+index 2f73cffb95..5a77bb9baa 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -9,9 +9,11 @@ use crate::{
@@ -489,7 +490,7 @@ index 2001185084..e6699d4712 100644
      workspace_settings::{AutosaveSetting, FocusFollowsMouse, TabBarSettings, WorkspaceSettings},
  };
  use anyhow::Result;
-@@ -3605,6 +3607,30 @@ impl Pane {
+@@ -3582,6 +3584,30 @@ impl Pane {
          }
      }
  
@@ -520,7 +521,7 @@ index 2001185084..e6699d4712 100644
      fn configure_tab_bar_start(
          &mut self,
          tab_bar: TabBar,
-@@ -3613,7 +3639,15 @@ impl Pane {
+@@ -3590,7 +3616,15 @@ impl Pane {
          window: &mut Window,
          cx: &mut Context<Pane>,
      ) -> TabBar {
@@ -536,7 +537,7 @@ index 2001185084..e6699d4712 100644
              .when(
                  self.display_nav_history_buttons.unwrap_or_default(),
                  |tab_bar| {
-@@ -3669,7 +3703,7 @@ impl Pane {
+@@ -3646,7 +3680,7 @@ impl Pane {
                              .border_color(cx.theme().colors().border)
                      })
              }))
@@ -545,7 +546,7 @@ index 2001185084..e6699d4712 100644
          tab_bar.into_any_element()
      }
  
-@@ -3698,7 +3732,7 @@ impl Pane {
+@@ -3675,7 +3709,7 @@ impl Pane {
                      .overflow_x_scroll()
                      .w_full()
                      .children(pinned_tabs)
@@ -554,7 +555,7 @@ index 2001185084..e6699d4712 100644
              );
          v_flex()
              .w_full()
-@@ -3708,6 +3742,7 @@ impl Pane {
+@@ -3685,6 +3719,7 @@ impl Pane {
                  TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
                      unpinned_tabs,
                      tab_count,
@@ -562,7 +563,7 @@ index 2001185084..e6699d4712 100644
                      cx,
                  )),
              )
-@@ -3718,6 +3753,7 @@ impl Pane {
+@@ -3695,6 +3730,7 @@ impl Pane {
          &mut self,
          unpinned_tabs: Vec<AnyElement>,
          tab_count: usize,
@@ -570,7 +571,7 @@ index 2001185084..e6699d4712 100644
          cx: &mut Context<Pane>,
      ) -> impl IntoElement {
          h_flex()
-@@ -3729,16 +3765,20 @@ impl Pane {
+@@ -3706,16 +3742,20 @@ impl Pane {
                  this.suppress_scroll = true;
              }))
              .children(unpinned_tabs)
@@ -592,7 +593,7 @@ index 2001185084..e6699d4712 100644
              .min_w_6()
              .h(Tab::container_height(cx))
              .flex_grow_1()
-@@ -3779,9 +3819,16 @@ impl Pane {
+@@ -3756,9 +3796,16 @@ impl Pane {
              }))
      }
  
@@ -610,7 +611,7 @@ index 2001185084..e6699d4712 100644
              .debug_selector(|| "pinned_tabs_border".into())
              .min_w_6()
              .h(Tab::container_height(cx))
-@@ -4466,6 +4513,11 @@ impl Render for Pane {
+@@ -4435,6 +4482,11 @@ impl Render for Pane {
              let project = project.read(cx);
              project.is_local() || project.is_via_wsl(cx)
          };
@@ -622,7 +623,7 @@ index 2001185084..e6699d4712 100644
  
          v_flex()
              .key_context(key_context)
-@@ -4629,9 +4681,10 @@ impl Render for Pane {
+@@ -4598,9 +4650,10 @@ impl Render for Pane {
                      cx.propagate();
                  }
              }))
@@ -635,7 +636,7 @@ index 2001185084..e6699d4712 100644
                  let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
                  // main content
 diff --git a/crates/workspace/src/status_bar.rs b/crates/workspace/src/status_bar.rs
-index 0cf9e97b13..c028e77cdb 100644
+index 3d95d1efe4..e849fa779e 100644
 --- a/crates/workspace/src/status_bar.rs
 +++ b/crates/workspace/src/status_bar.rs
 @@ -1,6 +1,6 @@
@@ -646,7 +647,7 @@ index 0cf9e97b13..c028e77cdb 100644
  };
  use gpui::{
      Anchor, AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement,
-@@ -100,6 +100,7 @@ impl SidebarStatus {
+@@ -99,6 +99,7 @@ impl SidebarStatus {
  pub struct StatusBar {
      left_items: Vec<Box<dyn StatusItemViewHandle>>,
      right_items: Vec<Box<dyn StatusItemViewHandle>>,
@@ -654,7 +655,7 @@ index 0cf9e97b13..c028e77cdb 100644
      active_pane: Entity<Pane>,
      multi_workspace: Option<WeakEntity<MultiWorkspace>>,
      focus_handle: FocusHandle,
-@@ -182,6 +183,20 @@ impl Render for StatusBar {
+@@ -181,6 +182,20 @@ impl Render for StatusBar {
                      .border_color(cx.theme().colors().status_bar_background),
              })
              .child(self.render_left_tools(&sidebar, cx))
@@ -675,7 +676,7 @@ index 0cf9e97b13..c028e77cdb 100644
              .child(self.render_right_tools(&sidebar, cx))
      }
  }
-@@ -333,6 +348,7 @@ impl StatusBar {
+@@ -332,6 +347,7 @@ impl StatusBar {
          let mut this = Self {
              left_items: Default::default(),
              right_items: Default::default(),
@@ -683,7 +684,7 @@ index 0cf9e97b13..c028e77cdb 100644
              active_pane: active_pane.clone(),
              multi_workspace,
              focus_handle: cx.focus_handle(),
-@@ -344,6 +360,15 @@ impl StatusBar {
+@@ -343,6 +359,15 @@ impl StatusBar {
          this
      }
  
@@ -700,7 +701,7 @@ index 0cf9e97b13..c028e77cdb 100644
          &mut self,
          multi_workspace: WeakEntity<MultiWorkspace>,
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 0dbfd52ceb..bb43d0144b 100644
+index d59891d3b3..e6d73fe2f3 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -324,6 +324,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
@@ -827,7 +828,7 @@ index 0dbfd52ceb..bb43d0144b 100644
  pub trait TerminalProvider {
      fn spawn(
          &self,
-@@ -1687,6 +1804,12 @@ pub struct Workspace {
+@@ -1685,6 +1802,12 @@ pub struct Workspace {
      /// the window, used to skip title recomputation when unrelated settings
      /// change.
      last_window_title_settings: Option<(String, String)>,
@@ -840,7 +841,7 @@ index 0dbfd52ceb..bb43d0144b 100644
      dirty_items: HashMap<EntityId, Subscription>,
      active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
      leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
-@@ -2077,6 +2200,11 @@ impl Workspace {
+@@ -2074,6 +2197,11 @@ impl Workspace {
  
          let subscriptions = vec![
              cx.observe_window_activation(window, Self::on_window_activation_changed),
@@ -852,7 +853,7 @@ index 0dbfd52ceb..bb43d0144b 100644
              cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                  // Settings can only affect the title through these two values,
                  // so skip the recomputation when they are unchanged.
-@@ -2092,6 +2220,21 @@ impl Workspace {
+@@ -2089,6 +2217,21 @@ impl Workspace {
                  if last_title_settings != Some(title_settings) {
                      this.update_window_title(window, cx);
                  }
@@ -874,7 +875,7 @@ index 0dbfd52ceb..bb43d0144b 100644
              }),
              cx.subscribe_in(
                  &project.read(cx).git_store().clone(),
-@@ -2152,6 +2295,13 @@ impl Workspace {
+@@ -2149,6 +2292,13 @@ impl Workspace {
              this.show_initial_notifications(cx);
          });
  
@@ -885,10 +886,10 @@ index 0dbfd52ceb..bb43d0144b 100644
 +            }
 +        }
 +
-         let mut center = PaneGroup::new(center_pane.clone());
-         center.set_is_center(true);
-         center.mark_positions(cx);
-@@ -2189,6 +2339,9 @@ impl Workspace {
+         let center = PaneGroup::new(center_pane.clone());
+ 
+         Workspace {
+@@ -2184,6 +2334,9 @@ impl Workspace {
              window_edited: false,
              last_window_title: None,
              last_window_title_settings: None,
@@ -898,7 +899,7 @@ index 0dbfd52ceb..bb43d0144b 100644
              dirty_items: Default::default(),
              active_call,
              database_id: workspace_id,
-@@ -3516,12 +3669,18 @@ impl Workspace {
+@@ -3489,12 +3642,18 @@ impl Workspace {
      }
  
      pub fn set_titlebar_item(&mut self, item: AnyView, _: &mut Window, cx: &mut Context<Self>) {
@@ -917,7 +918,7 @@ index 0dbfd52ceb..bb43d0144b 100644
              if self.titlebar_focus_handle.contains_focused(window, cx) {
                  window.focus(&self.fallback_focus_handle(window, cx), cx);
              }
-@@ -9091,6 +9250,25 @@ impl Workspace {
+@@ -9042,6 +9201,25 @@ impl Workspace {
              )
      }
  
@@ -943,7 +944,7 @@ index 0dbfd52ceb..bb43d0144b 100644
      fn render_dock(
          &self,
          position: DockPosition,
-@@ -9209,7 +9387,7 @@ impl Workspace {
+@@ -9160,7 +9338,7 @@ impl Workspace {
          };
  
          let mut parts = Vec::new();
@@ -952,7 +953,7 @@ index 0dbfd52ceb..bb43d0144b 100644
              // The title bar is an ARIA toolbar, so region navigation lands on
              // its first control rather than the toolbar container.
              parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
-@@ -10150,11 +10328,19 @@ impl Render for Workspace {
+@@ -10101,11 +10279,19 @@ impl Render for Workspace {
              log::info!("Rendered first frame");
          }
  
@@ -977,7 +978,7 @@ index 0dbfd52ceb..bb43d0144b 100644
          let render_padding = |size| {
              (size > 0.0).then(|| {
                  div()
-@@ -10181,6 +10367,18 @@ impl Render for Workspace {
+@@ -10132,6 +10318,18 @@ impl Render for Workspace {
          };
          let centered_paddings = render_centered_paddings(pad_center_pane);
          let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
@@ -996,7 +997,7 @@ index 0dbfd52ceb..bb43d0144b 100644
          let ui_font = theme_settings::setup_ui_font(window, cx);
  
          let theme = cx.theme().clone();
-@@ -10218,7 +10416,7 @@ impl Render for Workspace {
+@@ -10169,7 +10367,7 @@ impl Render for Workspace {
              // a tab group: region navigation lands on the first control (per
              // the ARIA toolbar pattern), Tab steps through them, and arrow keys
              // move between them once focus is inside.
@@ -1005,7 +1006,7 @@ index 0dbfd52ceb..bb43d0144b 100644
                  this.child(
                      div()
                          .id("titlebar-region")
-@@ -10248,7 +10446,37 @@ impl Render for Workspace {
+@@ -10199,7 +10397,37 @@ impl Render for Workspace {
                          .child(item),
                  )
              })
@@ -1044,7 +1045,7 @@ index 0dbfd52ceb..bb43d0144b 100644
              .on_modifiers_changed(move |_, _, cx| {
                  for &id in &notification_entities {
                      cx.notify(id);
-@@ -10271,7 +10499,7 @@ impl Render for Workspace {
+@@ -10222,7 +10450,7 @@ impl Render for Workspace {
                              .flex()
                              .flex_col()
                              .overflow_hidden()
@@ -1053,7 +1054,7 @@ index 0dbfd52ceb..bb43d0144b 100644
                              .border_b_1()
                              .border_color(colors.border)
                              .child({
-@@ -10622,6 +10850,17 @@ impl Render for Workspace {
+@@ -10573,6 +10801,17 @@ impl Render for Workspace {
                                          })
                                          .into_any_element(),
                                  };
@@ -1071,7 +1072,7 @@ index 0dbfd52ceb..bb43d0144b 100644
                                  let overlay = div()
                                      .occlude()
                                      .absolute()
-@@ -10636,13 +10875,20 @@ impl Render for Workspace {
+@@ -10587,13 +10826,20 @@ impl Render for Workspace {
                                      return Some(overlay);
                                  }
  
@@ -1093,7 +1094,7 @@ index 0dbfd52ceb..bb43d0144b 100644
                                  })
                              }))
                              .children(self.render_notifications(window, cx)),
-@@ -13818,6 +14064,202 @@ mod tests {
+@@ -13768,6 +14014,202 @@ mod tests {
          );
      }
  
@@ -1319,10 +1320,10 @@ index 7bb4189d99..8a0a0bf1f2 100644
                  enabled: workspace
                      .focus_follows_mouse
 diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
-index 4f6f54711b..5e6c45254d 100644
+index 4d13f97def..68868b0055 100644
 --- a/crates/zed/src/zed.rs
 +++ b/crates/zed/src/zed.rs
-@@ -394,7 +394,10 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
+@@ -390,7 +390,10 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
          titlebar: Some(TitlebarOptions {
              title: None,
              appears_transparent: true,

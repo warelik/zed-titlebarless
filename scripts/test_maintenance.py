@@ -361,6 +361,51 @@ class SharedZedReviewTests(unittest.TestCase):
         self.assertEqual(result, (91, base, head, True, "complete"))
         self.assertTrue(check.call_args.kwargs["allow_closed"])
 
+    def test_policy_only_activation_allows_closed_reviews_only_with_verified_bundle(self):
+        repo, config, sha, upstream, patchset = (
+            "owner/zed", "a" * 40, "b" * 40, "c" * 40, "d" * 64)
+        candidate = {"schema": 1, "repository": repo, "configuration_sha": config,
+                     "application_sha": sha, "upstream_sha": upstream,
+                     "patchset_sha256": patchset, "recipe_sha256": "e" * 64,
+                     "platform": "macos/aarch64"}
+        published_product = {**candidate, "configuration_sha": "1" * 40}
+        publication = {"kind": "github-release", "id": 9,
+                       "published_at": "2026-10-20T12:00:00Z", "metadata_sha256": "2" * 64}
+        base_env = {"REVIEW_CONFIG_SHA": config, "CANDIDATE_PR": "95",
+                    "MAINTENANCE_CANDIDATE": json.dumps(candidate)}
+        for extra_env, bundle_ok, published, expected in (
+            ({"FORK_FINAL_CANDIDATE": ""}, True, published_product, True),
+            ({"FORK_FINAL_CANDIDATE": ""}, True,
+             {**published_product, "application_sha": "f" * 40}, False),
+            ({"FORK_FINAL_CANDIDATE": ""}, True,
+             {**published_product, "recipe_sha256": "0" * 64}, False),
+            ({"FORK_FINAL_CANDIDATE": ""}, True, None, False),
+            ({"FORK_FINAL_CANDIDATE": ""}, False, published_product, False),
+            ({"FORK_FINAL_CANDIDATE": "f" * 64}, True, published_product, False),
+            ({"FORK_FINAL_CANDIDATE": "", "RELEASE_ID": "9"}, True, published_product, False),
+            ({"FORK_FINAL_CANDIDATE": "", "REPAIR_PR": "12"}, True, published_product, False),
+        ):
+            if published is None:
+                baseline = release.initial_baseline_proof(repo)
+            else:
+                baseline = {"endpoint": f"repos/{repo}/actions/variables/FORK_ACCEPTED_BASELINE",
+                            "variable": {"name": "FORK_ACCEPTED_BASELINE",
+                                         "created_at": publication["published_at"],
+                                         "updated_at": publication["published_at"],
+                                         "value": json.dumps({"schema": 1, "repository": repo,
+                                             "candidate": published, "publication": publication})}}
+            env = {**base_env, **extra_env, "MAINTENANCE_BASELINE": json.dumps(baseline)}
+            with self.subTest(extra_env=extra_env, bundle_ok=bundle_ok, published=published), \
+                    patch.dict(os.environ, env, clear=True), \
+                    patch.object(release.maintenance, "load", return_value=Mock()), \
+                    patch.object(release, "accepted_baseline",
+                                 return_value=(baseline, published, publication if published else None)), \
+                    patch.object(release, "verified_policy_bundle", return_value=bundle_ok), \
+                    patch.object(release, "_shared_pair_from_environment",
+                                 return_value={"state": "ready"}) as pair:
+                release.check_shared_publication(repo, config, sha, upstream, patchset)
+                self.assertEqual(pair.call_args.kwargs["allow_closed"], expected)
+
     def test_candidate_identity_covers_the_exact_recipe_source_and_configuration(self):
         with patch.object(release, "product_recipe_sha256", return_value="e" * 64):
             first = release.maintenance_candidate(

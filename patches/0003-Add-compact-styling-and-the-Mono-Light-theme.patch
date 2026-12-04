@@ -5,7 +5,7 @@ Subject: [PATCH 03/11] Add compact styling and the Mono Light theme
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index c1dc6d0685..f78e38d4ee 100644
+index b7d4aef5e0..f35377b1af 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -12,6 +12,9 @@
@@ -168,7 +168,7 @@ index c28f51e122..f2429195d8 100644
              thinking_display: Default::default(),
          }
 diff --git a/crates/agent_settings/src/agent_settings.rs b/crates/agent_settings/src/agent_settings.rs
-index f5ae752b27..93d6c99bd9 100644
+index 48325b1573..d70e9b1fc0 100644
 --- a/crates/agent_settings/src/agent_settings.rs
 +++ b/crates/agent_settings/src/agent_settings.rs
 @@ -34,7 +34,7 @@ pub const COMPACTION_PROMPT: &str = include_str!("prompts/compaction_prompt.txt"
@@ -188,7 +188,7 @@ index f5ae752b27..93d6c99bd9 100644
  }
  
  impl AgentSettings {
-@@ -786,6 +787,7 @@ impl Settings for AgentSettings {
+@@ -779,6 +780,7 @@ impl Settings for AgentSettings {
                      .unwrap()
                      .into_gpui()
                      .clamp(THREADS_LIST_MIN_WIDTH, THREADS_LIST_MAX_WIDTH),
@@ -196,7 +196,7 @@ index f5ae752b27..93d6c99bd9 100644
              },
              default_width: agent.default_width.unwrap().into_gpui(),
              default_height: agent.default_height.unwrap().into_gpui(),
-@@ -1205,6 +1207,22 @@ mod tests {
+@@ -1197,6 +1199,22 @@ mod tests {
          }
      }
  
@@ -220,7 +220,7 @@ index f5ae752b27..93d6c99bd9 100644
      fn test_threads_sidebar_settings_edit_and_reset_clears_legacy_keys(cx: &mut gpui::App) {
          let store = SettingsStore::test(cx);
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 78a91d1c99..f59e6ff2c9 100644
+index 74db026ec4..88b2d43583 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -99,7 +99,7 @@ use ui::{
@@ -231,8 +231,8 @@ index 78a91d1c99..f59e6ff2c9 100644
 +    ToggleWorkspaceSidebar, ToggleZoom, Toolbar, ToolbarItemView, Workspace, WorkspaceId,
      dock::{DockPosition, Panel, PanelEvent},
      item::{ItemEvent, ItemHandle},
- };
-@@ -6693,7 +6693,9 @@ impl Render for AgentPanel {
+     notifications::NotifyTaskExt as _,
+@@ -6796,7 +6796,9 @@ impl Render for AgentPanel {
                                      v_flex()
                                          .group("toolbar")
                                          .relative()
@@ -244,10 +244,10 @@ index 78a91d1c99..f59e6ff2c9 100644
                                          .border_b_1()
                                          .border_color(cx.theme().colors().border_variant)
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index 6b6e1f9915..99e115ec2a 100644
+index c55646c5b2..2b071f195c 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
-@@ -1091,6 +1091,7 @@ mod tests {
+@@ -1218,6 +1218,7 @@ mod tests {
                  auto_open: true,
                  default_width: px(300.),
                  position: settings::SidebarDockPosition::Left,
@@ -278,7 +278,7 @@ index b981e17c33..68b331fcc7 100644
              .text_ui(cx);
  
 diff --git a/crates/editor/src/element.rs b/crates/editor/src/element.rs
-index afc15a19b0..14fb7146a5 100644
+index e7038226c2..b1c14b4d13 100644
 --- a/crates/editor/src/element.rs
 +++ b/crates/editor/src/element.rs
 @@ -87,7 +87,7 @@ use std::{
@@ -318,10 +318,10 @@ index afc15a19b0..14fb7146a5 100644
                      let editor_margins = EditorMargins {
                          gutter: gutter_dimensions,
 diff --git a/crates/git_ui/src/git_panel.rs b/crates/git_ui/src/git_panel.rs
-index b401a1d204..056a7cfe29 100644
+index 5dd4210f54..1d7f14efaf 100644
 --- a/crates/git_ui/src/git_panel.rs
 +++ b/crates/git_ui/src/git_panel.rs
-@@ -8787,7 +8787,7 @@ impl GitPanel {
+@@ -8803,7 +8803,7 @@ impl GitPanel {
                                              ));
                                          }
                                          Some(GitListEntry::EmptySection(section)) => {
@@ -330,7 +330,7 @@ index b401a1d204..056a7cfe29 100644
                                          }
                                          None => {}
                                      }
-@@ -8837,8 +8837,11 @@ impl GitPanel {
+@@ -8853,8 +8853,11 @@ impl GitPanel {
          Label::new(label.into()).single_line().color(color)
      }
  
@@ -344,7 +344,7 @@ index b401a1d204..056a7cfe29 100644
      }
  
      fn render_list_header(
-@@ -8876,7 +8879,7 @@ impl GitPanel {
+@@ -8892,7 +8895,7 @@ impl GitPanel {
          h_flex()
              .id(id)
              .group(group_name)
@@ -353,7 +353,7 @@ index b401a1d204..056a7cfe29 100644
              .w_full()
              .pl_2p5()
              .pr_1()
-@@ -8958,14 +8961,14 @@ impl GitPanel {
+@@ -8974,14 +8977,14 @@ impl GitPanel {
              .into_any_element()
      }
  
@@ -370,7 +370,7 @@ index b401a1d204..056a7cfe29 100644
              .w_full()
              .pl_2p5()
              .pr_1()
-@@ -9387,7 +9390,7 @@ impl GitPanel {
+@@ -9403,7 +9406,7 @@ impl GitPanel {
  
          h_flex()
              .id(id)
@@ -379,7 +379,7 @@ index b401a1d204..056a7cfe29 100644
              .w_full()
              .pl_2p5()
              .pr_1()
-@@ -9630,7 +9633,7 @@ impl GitPanel {
+@@ -9646,7 +9649,7 @@ impl GitPanel {
              .child(self.entry_label(entry.name.clone(), label_color).truncate());
          h_flex()
              .id(id)
@@ -429,10 +429,10 @@ index 56092863c8..a0bc7c6ab8 100644
              .bg(cx.theme().status().info_background.opacity(0.5))
              .border_1()
 diff --git a/crates/outline_panel/src/outline_panel.rs b/crates/outline_panel/src/outline_panel.rs
-index e86dc46023..050c6b0e5c 100644
+index e895daa5b7..86bf6bb7ae 100644
 --- a/crates/outline_panel/src/outline_panel.rs
 +++ b/crates/outline_panel/src/outline_panel.rs
-@@ -3031,9 +3031,11 @@ impl OutlinePanel {
+@@ -3028,9 +3028,11 @@ impl OutlinePanel {
              PanelEntry::Fs(FsEntry::File(file)) => file.is_deleted,
              _ => false,
          };
@@ -444,7 +444,7 @@ index e86dc46023..050c6b0e5c 100644
              .on_click({
                  let clicked_entry = rendered_entry.clone();
                  cx.listener(move |outline_panel, event: &gpui::ClickEvent, window, cx| {
-@@ -3055,6 +3057,7 @@ impl OutlinePanel {
+@@ -3052,6 +3054,7 @@ impl OutlinePanel {
              .cursor_pointer()
              .child(
                  ListItem::new(item_id)
@@ -453,10 +453,10 @@ index e86dc46023..050c6b0e5c 100644
                      .indent_step_size(px(settings.indent_size))
                      .toggle_state(is_active)
 diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
-index 52cd7bc9fc..97dc8f4eaa 100644
+index 3e31be758b..0dda1fbbb1 100644
 --- a/crates/project_panel/src/project_panel.rs
 +++ b/crates/project_panel/src/project_panel.rs
-@@ -6248,8 +6248,11 @@ impl ProjectPanel {
+@@ -6261,8 +6261,11 @@ impl ProjectPanel {
                      .into_owned()
              });
  
@@ -468,7 +468,7 @@ index 52cd7bc9fc..97dc8f4eaa 100644
              .relative()
              .group(GROUP_NAME)
              .when_some(
-@@ -6626,6 +6629,7 @@ impl ProjectPanel {
+@@ -6639,6 +6642,7 @@ impl ProjectPanel {
              )
              .child(
                  ListItem::new(id)
@@ -476,7 +476,7 @@ index 52cd7bc9fc..97dc8f4eaa 100644
                      .indent_level(depth)
                      .indent_step_size(px(settings.indent_size))
                      .spacing(match settings.entry_spacing {
-@@ -7446,6 +7450,7 @@ impl ProjectPanel {
+@@ -7463,6 +7467,7 @@ impl ProjectPanel {
          // already checked if non empty above
          let last_item_index = sticky_parents.len() - 1;
          let marked_selections: Arc<[SelectedEntry]> = Arc::from(self.marked_entries.clone());
@@ -484,7 +484,7 @@ index 52cd7bc9fc..97dc8f4eaa 100644
          sticky_parents
              .iter()
              .enumerate()
-@@ -7474,7 +7479,7 @@ impl ProjectPanel {
+@@ -7491,7 +7496,7 @@ impl ProjectPanel {
                      window,
                      cx,
                  )
@@ -494,7 +494,7 @@ index 52cd7bc9fc..97dc8f4eaa 100644
                      let shadow_color_bottom = hsla(0.0, 0.0, 0.0, 0.);
                      let sticky_shadow = div()
 diff --git a/crates/search/src/buffer_search.rs b/crates/search/src/buffer_search.rs
-index ff893cc107..ea567d13a0 100644
+index 25992e04c4..50242df8a9 100644
 --- a/crates/search/src/buffer_search.rs
 +++ b/crates/search/src/buffer_search.rs
 @@ -6,9 +6,9 @@ use crate::{
@@ -575,7 +575,7 @@ index ff893cc107..ea567d13a0 100644
              .track_scroll(&self.scroll_handle)
              .key_context(key_context)
 diff --git a/crates/search/src/project_search.rs b/crates/search/src/project_search.rs
-index 25202647fa..7893a6313d 100644
+index 32be4f55f0..99c45e6634 100644
 --- a/crates/search/src/project_search.rs
 +++ b/crates/search/src/project_search.rs
 @@ -5,8 +5,9 @@ use crate::{
@@ -599,7 +599,7 @@ index 25202647fa..7893a6313d 100644
      ToolbarItemView, Workspace, WorkspaceId,
      item::{Item, ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
      searchable::{Direction, SearchEvent, SearchToken, SearchableItem, SearchableItemHandle},
-@@ -3047,10 +3048,14 @@ impl Render for ProjectSearchBar {
+@@ -3043,10 +3044,14 @@ impl Render for ProjectSearchBar {
          let input_width = SearchInputWidth::calc_width(container_width);
  
          let input_base_styles = |panel: InputPanel| {
@@ -618,7 +618,7 @@ index 25202647fa..7893a6313d 100644
          };
          let theme_colors = cx.theme().colors();
          let project_search = search.entity.read(cx);
-@@ -3099,7 +3104,7 @@ impl Render for ProjectSearchBar {
+@@ -3095,7 +3100,7 @@ impl Render for ProjectSearchBar {
              .on_action(
                  cx.listener(|this, action, window, cx| this.next_history_query(action, window, cx)),
              )
@@ -627,7 +627,7 @@ index 25202647fa..7893a6313d 100644
                  &search.query_editor,
                  color_override,
                  cx,
-@@ -3268,11 +3273,7 @@ impl Render for ProjectSearchBar {
+@@ -3259,11 +3264,7 @@ impl Render for ProjectSearchBar {
  
          let replace_line = search.replace_enabled.then(|| {
              let replace_column = input_base_styles(InputPanel::Replacement).child(
@@ -640,7 +640,7 @@ index 25202647fa..7893a6313d 100644
              );
  
              let focus_handle = search.replacement_editor.read(cx).focus_handle(cx);
-@@ -3370,28 +3371,18 @@ impl Render for ProjectSearchBar {
+@@ -3361,28 +3362,18 @@ impl Render for ProjectSearchBar {
          let query_error_line = search
              .panels_with_errors
              .get(&InputPanel::Query)
@@ -675,7 +675,7 @@ index 25202647fa..7893a6313d 100644
              .key_context(key_context)
              .on_action(cx.listener(|this, _: &ToggleFocus, window, cx| {
 diff --git a/crates/search/src/search_bar.rs b/crates/search/src/search_bar.rs
-index fb4c9de649..93b481c225 100644
+index 7673f052d5..a34b7e32ee 100644
 --- a/crates/search/src/search_bar.rs
 +++ b/crates/search/src/search_bar.rs
 @@ -6,6 +6,7 @@ use settings::Settings;
@@ -686,7 +686,7 @@ index fb4c9de649..93b481c225 100644
  
  pub(super) enum HistoryNavigationDirection {
      Previous,
-@@ -70,11 +71,39 @@ pub(super) fn render_local_action_button<T: 'static, A: Action>(
+@@ -68,11 +69,39 @@ pub(super) fn render_local_action_button<T: 'static, A: Action>(
      })
  }
  
@@ -728,7 +728,7 @@ index fb4c9de649..93b481c225 100644
          .pl_2()
          .pr_1()
          .border_1()
-@@ -86,7 +115,7 @@ pub(crate) fn filter_search_results_input(
+@@ -84,7 +113,7 @@ pub(crate) fn filter_search_results_input(
      map: impl FnOnce(Div) -> Div,
      cx: &App,
  ) -> Div {
@@ -752,7 +752,7 @@ index 602819191c..b92bc0cc3a 100644
              experimental_theme_overrides: None,
              theme_overrides: Default::default(),
 diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
-index 7a966494de..6519343b36 100644
+index 9afd8d1699..9d9c02fba3 100644
 --- a/crates/settings_content/src/agent.rs
 +++ b/crates/settings_content/src/agent.rs
 @@ -51,12 +51,17 @@ pub struct ThreadsSidebarSettingsContent {
@@ -837,10 +837,10 @@ index 0b2b710609..1ae62495c0 100644
  #[derive(
      Clone,
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index 9e59d84862..a8758df6cb 100644
+index f33dcf43e6..dac7e27a3f 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
-@@ -2409,7 +2409,13 @@ impl Sidebar {
+@@ -2569,7 +2569,13 @@ impl Sidebar {
              .group(&group_name)
              .when(!has_filter, |this| this.cursor_pointer())
              .relative()
@@ -855,7 +855,7 @@ index 9e59d84862..a8758df6cb 100644
              .w_full()
              .pl_2()
              .pr_1p5()
-@@ -2540,15 +2546,16 @@ impl Sidebar {
+@@ -2700,15 +2706,16 @@ impl Sidebar {
              .block_mouse_except_scroll();
  
          if !is_collapsed && !has_threads {
@@ -874,7 +874,7 @@ index 9e59d84862..a8758df6cb 100644
                          .child(Icon::new(IconName::Circle).size(IconSize::Small).color(
                              Color::Custom(cx.theme().colors().icon_placeholder.opacity(0.1)),
                          ))
-@@ -3436,6 +3443,10 @@ impl Sidebar {
+@@ -3653,6 +3660,10 @@ impl Sidebar {
          !self.filter_editor.read(cx).text(cx).is_empty()
      }
  
@@ -885,7 +885,7 @@ index 9e59d84862..a8758df6cb 100644
      fn start_renaming_entry(
          &mut self,
          ix: usize,
-@@ -6306,6 +6317,7 @@ impl Sidebar {
+@@ -6539,6 +6550,7 @@ impl Sidebar {
  
          let thread_item = ThreadItem::new(id, title.clone())
              .base_bg(sidebar_bg)
@@ -893,15 +893,15 @@ index 9e59d84862..a8758df6cb 100644
              .icon(icon)
              .when(is_draft, |this| {
                  this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
-@@ -6635,6 +6647,7 @@ impl Sidebar {
+@@ -6866,6 +6878,7 @@ impl Sidebar {
  
          let terminal_item = ThreadItem::new(id, title)
              .base_bg(sidebar_bg)
 +            .compact(Self::is_compact(cx))
              .icon(IconName::Terminal)
              .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
-             .is_remote(is_remote)
-@@ -7377,6 +7390,7 @@ impl Sidebar {
+             .worktrees(worktrees)
+@@ -7607,6 +7620,7 @@ impl Sidebar {
          cx: &mut Context<Self>,
      ) -> impl IntoElement {
          let has_query = self.has_filter_query(cx);
@@ -909,7 +909,7 @@ index 9e59d84862..a8758df6cb 100644
          let SidebarWindowControls {
              traffic_lights,
              left: left_window_controls,
-@@ -7425,19 +7439,21 @@ impl Sidebar {
+@@ -7655,19 +7669,21 @@ impl Sidebar {
              .when(!no_open_projects, |this| {
                  this.border_b_1()
                      .border_color(cx.theme().colors().border)
@@ -942,7 +942,7 @@ index 9e59d84862..a8758df6cb 100644
                      .child(self.render_filter_input(cx))
                      .child(
                          h_flex()
-@@ -7447,7 +7463,7 @@ impl Sidebar {
+@@ -7677,7 +7693,7 @@ impl Sidebar {
                                      && !self.filter_editor.focus_handle(cx).is_focused(window),
                                  |this| this.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
                              )
@@ -1041,10 +1041,10 @@ index c18212c597..33c88067a0 100644
      buffer_line_height_from_settings, clamp_font_size, default_theme,
      observe_buffer_font_size_adjustment, reset_agent_buffer_font_size, reset_agent_ui_font_size,
 diff --git a/crates/ui/src/components/ai/thread_item.rs b/crates/ui/src/components/ai/thread_item.rs
-index 3df79d9fbf..8a9dcbcf0d 100644
+index 9a70b32f7a..84e0d958e9 100644
 --- a/crates/ui/src/components/ai/thread_item.rs
 +++ b/crates/ui/src/components/ai/thread_item.rs
-@@ -65,6 +65,7 @@ pub struct ThreadItem {
+@@ -64,6 +64,7 @@ pub struct ThreadItem {
      on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
      action_slot: Option<AnyElement>,
      base_bg: Option<Hsla>,
@@ -1052,7 +1052,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
  }
  
  impl ThreadItem {
-@@ -100,6 +101,7 @@ impl ThreadItem {
+@@ -98,6 +99,7 @@ impl ThreadItem {
              on_hover: Box::new(|_, _, _| {}),
              action_slot: None,
              base_bg: None,
@@ -1060,7 +1060,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
          }
      }
  
-@@ -247,10 +249,18 @@ impl ThreadItem {
+@@ -240,10 +242,18 @@ impl ThreadItem {
          self.base_bg = Some(color);
          self
      }
@@ -1079,13 +1079,22 @@ index 3df79d9fbf..8a9dcbcf0d 100644
          let color = cx.theme().colors();
          let raw_bg = self.base_bg.unwrap_or(color.surface_background);
          // The fade gradient paints a solid color over the title to blend it into
-@@ -426,6 +436,35 @@ impl RenderOnce for ThreadItem {
+@@ -349,7 +359,7 @@ impl RenderOnce for ThreadItem {
+ 
+         let title = self.title;
+         let highlight_positions = self.highlight_positions;
+-
++        let has_title_slot = self.title_slot.is_some();
+         let title_label = if let Some(title_slot) = self.title_slot {
+             title_slot
+         } else if self.title_generating {
+@@ -419,6 +429,35 @@ impl RenderOnce for ThreadItem {
              || has_worktree
              || has_diff_stats
              || has_timestamp;
 +        // A compact row has room for one line: on hover it trades the always visible title
 +        // for the metadata a regular row shows on its second line.
-+        let show_title = !(compact && hovered && has_metadata);
++        let show_title = has_title_slot || !(compact && hovered && has_metadata);
 +
 +        let action_slot = self.action_slot.filter(|_| hovered).map(|slot| {
 +            h_flex()
@@ -1115,7 +1124,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
  
          v_flex()
              .id(self.id.clone())
-@@ -435,8 +474,17 @@ impl RenderOnce for ThreadItem {
+@@ -428,8 +467,17 @@ impl RenderOnce for ThreadItem {
              .flex_shrink_0()
              .overflow_hidden()
              .w_full()
@@ -1134,7 +1143,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
              .when(self.selected, |s| s.bg(color.ghost_element_selected))
              .border_1()
              .border_r_2()
-@@ -450,6 +498,13 @@ impl RenderOnce for ThreadItem {
+@@ -443,6 +491,13 @@ impl RenderOnce for ThreadItem {
                  h_flex()
                      .min_w_0()
                      .w_full()
@@ -1148,7 +1157,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
                      .h_6()
                      .gap_2()
                      .justify_between()
-@@ -458,44 +513,22 @@ impl RenderOnce for ThreadItem {
+@@ -451,44 +506,22 @@ impl RenderOnce for ThreadItem {
                              .id("content")
                              .min_w_0()
                              .flex_1()
@@ -1190,7 +1199,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
 +                    .children(title_row_action_slot),
              )
 -            .when(has_metadata, |this| {
-+            .when(has_metadata && (!compact || hovered), |this| {
++            .when(has_metadata && (!compact || (!has_title_slot && hovered)), |this| {
                  this.child(
                      h_flex()
                          .gap_1p5()
@@ -1200,7 +1209,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
                          .when(self.archived, |this| {
                              this.child(
                                  Icon::new(IconName::Archive).size(IconSize::XSmall).color(
-@@ -614,6 +647,7 @@ impl RenderOnce for ThreadItem {
+@@ -607,6 +640,7 @@ impl RenderOnce for ThreadItem {
                          }),
                  )
              })
@@ -1209,7 +1218,7 @@ index 3df79d9fbf..8a9dcbcf0d 100644
                  let status = self.status;
                  this.tooltip(Tooltip::element(move |_, _| match status {
 diff --git a/crates/workspace/src/toolbar.rs b/crates/workspace/src/toolbar.rs
-index b14775f289..c7213d0275 100644
+index 5618f33c3d..f1f84dad8a 100644
 --- a/crates/workspace/src/toolbar.rs
 +++ b/crates/workspace/src/toolbar.rs
 @@ -1,9 +1,10 @@
@@ -1224,7 +1233,7 @@ index b14775f289..c7213d0275 100644
  use std::sync::Arc;
  use ui::prelude::*;
  use ui::{h_flex, v_flex};
-@@ -69,6 +70,23 @@ pub struct Toolbar {
+@@ -68,6 +69,23 @@ pub struct Toolbar {
  }
  
  impl Toolbar {
@@ -1248,7 +1257,7 @@ index b14775f289..c7213d0275 100644
      fn has_any_visible_items(&self) -> bool {
          self.items
              .iter()
-@@ -116,15 +134,19 @@ impl Render for Toolbar {
+@@ -115,15 +133,19 @@ impl Render for Toolbar {
  
          let has_left_items = self.left_items().count() > 0;
          let has_right_items = self.right_items().count() > 0;
@@ -1272,7 +1281,7 @@ index b14775f289..c7213d0275 100644
              .border_b_1()
              .border_color(cx.theme().colors().border_variant)
              .bg(cx.theme().colors().toolbar_background)
-@@ -137,7 +159,7 @@ impl Render for Toolbar {
+@@ -136,7 +158,7 @@ impl Render for Toolbar {
                          .when(has_left_items, |this| {
                              this.child(
                                  h_flex()
@@ -1281,7 +1290,7 @@ index b14775f289..c7213d0275 100644
                                      .flex_auto()
                                      .justify_start()
                                      .overflow_x_hidden()
-@@ -147,7 +169,7 @@ impl Render for Toolbar {
+@@ -146,7 +168,7 @@ impl Render for Toolbar {
                          .when(has_right_items, |this| {
                              this.child(
                                  h_flex()
@@ -1290,7 +1299,7 @@ index b14775f289..c7213d0275 100644
                                      .flex_row_reverse()
                                      .when(has_left_items, |this| this.flex_none())
                                      .justify_end()
-@@ -156,7 +178,18 @@ impl Render for Toolbar {
+@@ -155,7 +177,18 @@ impl Render for Toolbar {
                          }),
                  )
              })
@@ -1311,7 +1320,7 @@ index b14775f289..c7213d0275 100644
  }
  
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index bbd36f4a6c..ef93a8e3cc 100644
+index 4d3ce4aad1..58d54b6993 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -335,6 +335,12 @@ pub fn title_bar_in_status_bar(cx: &App) -> bool {

@@ -6,10 +6,10 @@ Subject: [PATCH 06/11] Manage the persistent terminal lifecycle and shpool
 
 
 diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
-index 742e760745..19bbe10b58 100644
+index 6927468e98..4125905355 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
-@@ -11911,6 +11911,7 @@ mod tests {
+@@ -12054,6 +12054,7 @@ mod tests {
                      cx,
                      vec![],
                      PathStyle::local(),
@@ -18,10 +18,10 @@ index 742e760745..19bbe10b58 100644
              })
              .await
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index f59e6ff2c9..c9cabad8d4 100644
+index 88b2d43583..403b20fb7f 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
-@@ -2433,6 +2433,7 @@ impl AgentPanel {
+@@ -2560,6 +2560,7 @@ impl AgentPanel {
              worktree_paths: project.worktree_paths(cx),
              remote_connection: project.remote_connection_options(cx).cloned(),
              working_directory: terminal.working_directory.clone(),
@@ -29,7 +29,7 @@ index f59e6ff2c9..c9cabad8d4 100644
          })
      }
  
-@@ -7744,6 +7745,7 @@ mod tests {
+@@ -7847,6 +7848,7 @@ mod tests {
              worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
              remote_connection: None,
              working_directory: None,
@@ -37,7 +37,7 @@ index f59e6ff2c9..c9cabad8d4 100644
          };
          assert_eq!(metadata.working_directory, None);
  
-@@ -7884,6 +7886,7 @@ mod tests {
+@@ -7987,6 +7989,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -45,7 +45,7 @@ index f59e6ff2c9..c9cabad8d4 100644
          };
          let terminal_id = metadata.terminal_id;
          panel
-@@ -8057,6 +8060,7 @@ mod tests {
+@@ -8160,6 +8163,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -53,7 +53,7 @@ index f59e6ff2c9..c9cabad8d4 100644
          };
          panel
              .update_in(&mut cx, |panel, window, cx| {
-@@ -10493,6 +10497,7 @@ mod tests {
+@@ -10596,6 +10600,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -61,7 +61,7 @@ index f59e6ff2c9..c9cabad8d4 100644
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -10544,6 +10549,7 @@ mod tests {
+@@ -10647,6 +10652,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -70,10 +70,10 @@ index f59e6ff2c9..c9cabad8d4 100644
  
          panel.update_in(&mut cx, |panel, window, cx| {
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index 06ba365b6e..6b0991a6e9 100644
+index a6b11a0a73..90047da5df 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-@@ -10,11 +10,12 @@ use db::{
+@@ -10,22 +10,52 @@ use db::{
      },
      sqlez_macros::sql,
  };
@@ -86,8 +86,13 @@ index 06ba365b6e..6b0991a6e9 100644
 +use util::{ResultExt as _, paths::PathStyle};
  use workspace::PathList;
  
- use crate::{TerminalId, thread_metadata_store::WorktreePaths};
-@@ -23,6 +24,38 @@ pub fn init(cx: &mut App) {
+-use crate::{
+-    TerminalId,
+-    thread_metadata_store::{WorktreePaths, worktree_paths_from_columns},
+-};
++use crate::{TerminalId, thread_metadata_store::WorktreePaths};
+ 
+ pub fn init(cx: &mut App) {
      TerminalThreadMetadataStore::init_global(cx);
  }
  
@@ -126,7 +131,7 @@ index 06ba365b6e..6b0991a6e9 100644
  struct GlobalTerminalThreadMetadataStore(Entity<TerminalThreadMetadataStore>);
  impl Global for GlobalTerminalThreadMetadataStore {}
  
-@@ -53,6 +86,7 @@ pub struct TerminalThreadMetadata {
+@@ -56,6 +86,7 @@ pub struct TerminalThreadMetadata {
      pub worktree_paths: WorktreePaths,
      pub remote_connection: Option<RemoteConnectionOptions>,
      pub working_directory: Option<PathBuf>,
@@ -134,10 +139,10 @@ index 06ba365b6e..6b0991a6e9 100644
  }
  
  impl TerminalThreadMetadata {
-@@ -160,24 +194,77 @@ pub struct TerminalThreadMetadataStore {
-     terminals_by_paths: HashMap<PathList, HashSet<TerminalId>>,
+@@ -164,24 +195,77 @@ pub struct TerminalThreadMetadataStore {
      terminals_by_main_paths: HashMap<PathList, HashSet<TerminalId>>,
      reload_task: Option<Shared<Task<()>>>,
+     is_loaded: bool,
 +    load_error: Option<SharedString>,
      pending_terminal_ops_tx: async_channel::Sender<DbOperation>,
      _db_operations_task: Task<()>,
@@ -221,7 +226,7 @@ index 06ba365b6e..6b0991a6e9 100644
  
  impl TerminalThreadMetadataStore {
      #[cfg(not(any(test, feature = "test-support")))]
-@@ -212,16 +299,61 @@ impl TerminalThreadMetadataStore {
+@@ -216,10 +300,50 @@ impl TerminalThreadMetadataStore {
          self.terminals.get(&terminal_id)
      }
  
@@ -272,7 +277,8 @@ index 06ba365b6e..6b0991a6e9 100644
      pub fn reload_task(&self) -> Shared<Task<()>> {
          self.reload_task
              .clone()
-             .unwrap_or_else(|| Task::ready(()).shared())
+@@ -230,6 +354,11 @@ impl TerminalThreadMetadataStore {
+         self.is_loaded
      }
  
 +    #[cfg(test)]
@@ -283,7 +289,7 @@ index 06ba365b6e..6b0991a6e9 100644
      pub fn entries_for_path<'a>(
          &'a self,
          path_list: &PathList,
-@@ -233,8 +365,10 @@ impl TerminalThreadMetadataStore {
+@@ -241,8 +370,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -296,7 +302,7 @@ index 06ba365b6e..6b0991a6e9 100644
              })
      }
  
-@@ -249,11 +383,14 @@ impl TerminalThreadMetadataStore {
+@@ -257,11 +388,14 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -313,7 +319,7 @@ index 06ba365b6e..6b0991a6e9 100644
      pub fn path_is_referenced_by_terminal(
          &self,
          terminal_id: Option<TerminalId>,
-@@ -262,8 +399,10 @@ impl TerminalThreadMetadataStore {
+@@ -270,8 +404,10 @@ impl TerminalThreadMetadataStore {
      ) -> bool {
          self.entries().any(|terminal| {
              Some(terminal.terminal_id) != terminal_id
@@ -326,7 +332,7 @@ index 06ba365b6e..6b0991a6e9 100644
                  && terminal
                      .folder_paths()
                      .paths()
-@@ -273,16 +412,457 @@ impl TerminalThreadMetadataStore {
+@@ -281,16 +417,457 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn save(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
@@ -784,7 +790,7 @@ index 06ba365b6e..6b0991a6e9 100644
          let Some(mut metadata) = self.entry(terminal_id).cloned() else {
              return;
          };
-@@ -310,8 +890,10 @@ impl TerminalThreadMetadataStore {
+@@ -318,8 +895,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter(|id| {
                  self.terminals.get(id).is_some_and(|terminal| {
@@ -797,19 +803,19 @@ index 06ba365b6e..6b0991a6e9 100644
                  })
              })
              .copied()
-@@ -322,7 +904,9 @@ impl TerminalThreadMetadataStore {
-         }
+@@ -327,7 +906,9 @@ impl TerminalThreadMetadataStore {
  
+         let mut changed = false;
          for terminal_id in terminal_ids {
 -            if let Some(mut terminal) = self.terminals.get(&terminal_id).cloned() {
 +            if !self.is_restore_blocked(terminal_id)
 +                && let Some(mut terminal) = self.terminals.get(&terminal_id).cloned()
 +            {
+                 let worktree_paths = terminal.worktree_paths.clone();
                  mutate(&mut terminal.worktree_paths);
-                 self.save_internal(terminal);
-             }
-@@ -331,8 +915,129 @@ impl TerminalThreadMetadataStore {
-         cx.notify();
+                 if terminal.worktree_paths == worktree_paths {
+@@ -343,8 +924,129 @@ impl TerminalThreadMetadataStore {
+         }
      }
  
 -    fn save_internal(&mut self, metadata: TerminalThreadMetadata) {
@@ -939,7 +945,7 @@ index 06ba365b6e..6b0991a6e9 100644
              if existing.folder_paths() != metadata.folder_paths()
                  && let Some(ids) = self.terminals_by_paths.get_mut(existing.folder_paths())
              {
-@@ -372,6 +1077,23 @@ impl TerminalThreadMetadataStore {
+@@ -384,6 +1086,23 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
@@ -963,7 +969,7 @@ index 06ba365b6e..6b0991a6e9 100644
          if let Some(terminal) = self.terminals.remove(&terminal_id) {
              if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                  ids.remove(&terminal_id);
-@@ -384,10 +1106,6 @@ impl TerminalThreadMetadataStore {
+@@ -396,10 +1115,6 @@ impl TerminalThreadMetadataStore {
                  ids.remove(&terminal_id);
              }
          }
@@ -974,7 +980,7 @@ index 06ba365b6e..6b0991a6e9 100644
      }
  
      fn new(db: TerminalThreadMetadataDb, cx: &mut Context<Self>) -> Self {
-@@ -400,17 +1118,81 @@ impl TerminalThreadMetadataStore {
+@@ -412,17 +1127,81 @@ impl TerminalThreadMetadataStore {
                      while let Ok(update) = rx.try_recv() {
                          updates.push(update);
                      }
@@ -1019,7 +1025,7 @@ index 06ba365b6e..6b0991a6e9 100644
 +                                let _ = result.send(
 +                                    db.acknowledge_shpool_session(logical_id, physical_id).await,
 +                                );
-+                            }
+                             }
 +                            DbOperation::Forget {
 +                                logical_id,
 +                                physical_id,
@@ -1052,7 +1058,7 @@ index 06ba365b6e..6b0991a6e9 100644
 +                                result,
 +                            } => {
 +                                let _ = result.send(db.clear_legacy_unresolved(terminal_id).await);
-                             }
++                            }
 +                            DbOperation::Upsert(_) | DbOperation::Delete(_) => unreachable!(),
                          }
                      }
@@ -1060,7 +1066,7 @@ index 06ba365b6e..6b0991a6e9 100644
                  }
              }
          });
-@@ -420,7 +1202,16 @@ impl TerminalThreadMetadataStore {
+@@ -432,8 +1211,17 @@ impl TerminalThreadMetadataStore {
              terminals: HashMap::default(),
              terminals_by_paths: HashMap::default(),
              terminals_by_main_paths: HashMap::default(),
@@ -1073,11 +1079,12 @@ index 06ba365b6e..6b0991a6e9 100644
 +            metadata_load_failed: false,
 +            damaged_terminal_ids: HashSet::default(),
              reload_task: None,
+             is_loaded: false,
 +            load_error: None,
              pending_terminal_ops_tx: tx,
              _db_operations_task,
          };
-@@ -428,15 +1219,17 @@ impl TerminalThreadMetadataStore {
+@@ -441,15 +1229,17 @@ impl TerminalThreadMetadataStore {
          this
      }
  
@@ -1102,7 +1109,7 @@ index 06ba365b6e..6b0991a6e9 100644
      }
  
      fn reload(&mut self, cx: &mut Context<Self>) {
-@@ -445,22 +1238,67 @@ impl TerminalThreadMetadataStore {
+@@ -458,24 +1248,69 @@ impl TerminalThreadMetadataStore {
              cx.spawn(async move |this, cx| {
                  let rows = cx
                      .background_spawn(async move {
@@ -1120,17 +1127,22 @@ index 06ba365b6e..6b0991a6e9 100644
 +                        Ok::<_, anyhow::Error>((metadata, reservations, legacy_unresolved))
                      })
 -                    .await
--                    .log_err()
--                    .unwrap_or_default();
+-                    .log_err();
+-                let is_loaded = rows.is_some();
+-                let rows = rows.unwrap_or_default();
 +                    .await;
  
                  this.update(cx, |this, cx| {
+-                    this.is_loaded = is_loaded;
 -                    this.terminals.clear();
 -                    this.terminals_by_paths.clear();
 -                    this.terminals_by_main_paths.clear();
 -
+-                    for row in rows {
+-                        this.cache_terminal_metadata(row);
 +                    let (rows, reservations, legacy_unresolved) = match rows {
 +                        Ok((metadata, mut reservations, legacy_unresolved)) => {
++                            this.is_loaded = true;
 +                            this.metadata_load_failed = false;
 +                            let metadata_ids: HashSet<_> = metadata.rows.iter().map(|row| row.terminal_id).collect();
 +                            let active_ids: HashSet<_> = reservations.rows.iter().filter_map(|(id, row)| row.active.then_some(*id)).collect();
@@ -1152,6 +1164,7 @@ index 06ba365b6e..6b0991a6e9 100644
 +                            (metadata.rows, reservations.rows, legacy_unresolved)
 +                        }
 +                        Err(error) => {
++                            this.is_loaded = false;
 +                            this.metadata_load_failed = true;
 +                            log::error!("Failed to fetch terminal thread metadata: {error:#}");
 +                            this.load_error = Some("Saved terminals could not be loaded. Their saved data was kept.".into());
@@ -1166,8 +1179,7 @@ index 06ba365b6e..6b0991a6e9 100644
 +                            .or_default()
 +                            .push(reservation);
 +                    }
-                     for row in rows {
--                        this.cache_terminal_metadata(row);
++                    for row in rows {
 +                        if !this.deleted_terminal_ids.contains(&row.terminal_id)
 +                            && !this.terminals.contains_key(&row.terminal_id)
 +                        {
@@ -1180,39 +1192,16 @@ index 06ba365b6e..6b0991a6e9 100644
                      cx.notify();
                  })
                  .ok();
-@@ -472,39 +1310,161 @@ impl TerminalThreadMetadataStore {
+@@ -487,24 +1322,79 @@ impl TerminalThreadMetadataStore {
  
  struct TerminalThreadMetadataDb(ThreadSafeConnection);
  
--impl Domain for TerminalThreadMetadataDb {
--    const NAME: &str = stringify!(TerminalThreadMetadataDb);
--
--    const MIGRATIONS: &[&str] = &[sql!(
--        CREATE TABLE IF NOT EXISTS sidebar_terminal_threads(
--            terminal_id TEXT PRIMARY KEY,
--            title TEXT NOT NULL,
--            custom_title TEXT,
--            created_at TEXT NOT NULL,
--            working_directory TEXT,
--            folder_paths TEXT,
--            folder_paths_order TEXT,
--            main_worktree_paths TEXT,
--            main_worktree_paths_order TEXT,
--            remote_connection TEXT
--        ) STRICT;
--    )];
 +struct LoadedTerminalRows<T> {
 +    rows: Vec<T>,
 +    failed_rows: usize,
 +    damaged_ids: HashSet<TerminalId>,
- }
- 
--db::static_connection!(TerminalThreadMetadataDb, []);
--
--impl TerminalThreadMetadataDb {
--    pub fn list(&self) -> anyhow::Result<Vec<TerminalThreadMetadata>> {
--        self.select::<TerminalThreadMetadata>(
--            "SELECT terminal_id, title, custom_title, created_at, \
++}
++
 +impl<T> LoadedTerminalRows<T> {
 +    fn from_decoded(rows: Vec<(Option<TerminalId>, anyhow::Result<T>)>) -> Self {
 +        let mut loaded = Self {
@@ -1233,11 +1222,23 @@ index 06ba365b6e..6b0991a6e9 100644
 +    }
 +}
 +
-+impl Domain for TerminalThreadMetadataDb {
-+    const NAME: &str = stringify!(TerminalThreadMetadataDb);
-+
-+    const MIGRATIONS: &[&str] = &[
-+        sql!(
+ impl Domain for TerminalThreadMetadataDb {
+     const NAME: &str = stringify!(TerminalThreadMetadataDb);
+ 
+     const MIGRATIONS: &[&str] = &[
+         sql!(
+-        CREATE TABLE IF NOT EXISTS sidebar_terminal_threads(
+-            terminal_id TEXT PRIMARY KEY,
+-            title TEXT NOT NULL,
+-            custom_title TEXT,
+-            created_at TEXT NOT NULL,
+-            working_directory TEXT,
+-            folder_paths TEXT,
+-            folder_paths_order TEXT,
+-            main_worktree_paths TEXT,
+-            main_worktree_paths_order TEXT,
+-            remote_connection TEXT
+-        ) STRICT;
 +            CREATE TABLE IF NOT EXISTS sidebar_terminal_threads(
 +                terminal_id TEXT PRIMARY KEY,
 +                title TEXT NOT NULL,
@@ -1250,7 +1251,7 @@ index 06ba365b6e..6b0991a6e9 100644
 +                main_worktree_paths_order TEXT,
 +                remote_connection TEXT
 +            ) STRICT;
-+        ),
+         ),
 +        r#"
 +        UPDATE sidebar_terminal_threads
 +        SET remote_connection = CASE WHEN json_valid(remote_connection)
@@ -1280,11 +1281,13 @@ index 06ba365b6e..6b0991a6e9 100644
 +                ON DELETE CASCADE
 +        ) STRICT;
 +    ",
-+    ];
-+}
-+
-+db::static_connection!(TerminalThreadMetadataDb, []);
-+
+         sql!(
+             ALTER TABLE sidebar_terminal_threads ADD COLUMN delta_clones TEXT;
+         ),
+@@ -513,18 +1403,83 @@ impl Domain for TerminalThreadMetadataDb {
+ 
+ db::static_connection!(TerminalThreadMetadataDb, []);
+ 
 +fn remote_connection_for_persistence(
 +    remote_connection: Option<RemoteConnectionOptions>,
 +) -> Option<RemoteConnectionOptions> {
@@ -1297,7 +1300,9 @@ index 06ba365b6e..6b0991a6e9 100644
 +    })
 +}
 +
-+impl TerminalThreadMetadataDb {
+ impl TerminalThreadMetadataDb {
+-    pub fn list(&self) -> anyhow::Result<Vec<TerminalThreadMetadata>> {
+-        self.select::<TerminalThreadMetadata>(
 +    async fn mark_legacy_unresolved(&self, terminal_id: TerminalId) -> anyhow::Result<()> {
 +        let terminal_id = terminal_id.to_key_string();
 +        self.write(move |conn| {
@@ -1335,10 +1340,10 @@ index 06ba365b6e..6b0991a6e9 100644
 +    fn list(&self) -> anyhow::Result<LoadedTerminalRows<TerminalThreadMetadata>> {
 +        let mut statement = Statement::prepare(
 +            &self.0,
-+            "SELECT terminal_id, title, custom_title, created_at, \
+             "SELECT terminal_id, title, custom_title, created_at, \
              working_directory, folder_paths, folder_paths_order, main_worktree_paths, \
--            main_worktree_paths_order, remote_connection \
-+            main_worktree_paths_order, remote_connection, shpool_context \
+-            main_worktree_paths_order, remote_connection, delta_clones \
++            main_worktree_paths_order, remote_connection, shpool_context, delta_clones \
              FROM sidebar_terminal_threads \
              ORDER BY created_at DESC",
 -        )?()
@@ -1367,7 +1372,7 @@ index 06ba365b6e..6b0991a6e9 100644
          let terminal_id = row.terminal_id.to_key_string();
          let title = row.title.to_string();
          let custom_title = row.custom_title.as_ref().map(ToString::to_string);
-@@ -526,27 +1486,40 @@ impl TerminalThreadMetadataDb {
+@@ -546,29 +1501,42 @@ impl TerminalThreadMetadataDb {
              } else {
                  (Some(main_serialized.paths), Some(main_serialized.order))
              };
@@ -1378,10 +1383,11 @@ index 06ba365b6e..6b0991a6e9 100644
              .map(serde_json::to_string)
              .transpose()
              .context("serialize terminal thread remote connection")?;
+         let delta_clones = row.worktree_paths.serialized_delta_clones();
  
 -        self.write(move |conn| {
--            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection) \
--                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+-            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, delta_clones) \
+-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
 -                       ON CONFLICT(terminal_id) DO UPDATE SET \
 +        let shpool_context = row
 +            .shpool_context
@@ -1393,8 +1399,8 @@ index 06ba365b6e..6b0991a6e9 100644
 +            .transpose()?;
 +
 +        self.write(move |conn| conn.with_savepoint("save_sidebar_terminal", || {
-+            let mut sql = String::from("INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, shpool_context) \
-+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ");
++            let mut sql = String::from("INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, shpool_context, delta_clones) \
++                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ");
 +            if reservation.is_some() {
 +                sql.push_str("ON CONFLICT(terminal_id) DO NOTHING RETURNING terminal_id");
 +            } else {
@@ -1408,27 +1414,28 @@ index 06ba365b6e..6b0991a6e9 100644
 -                           folder_paths_order = excluded.folder_paths_order, \
 -                           main_worktree_paths = excluded.main_worktree_paths, \
 -                           main_worktree_paths_order = excluded.main_worktree_paths_order, \
--                           remote_connection = excluded.remote_connection";
+-                           remote_connection = excluded.remote_connection, \
+-                           delta_clones = excluded.delta_clones";
 -            let mut stmt = Statement::prepare(conn, sql)?;
 +                           folder_paths = COALESCE(excluded.folder_paths, sidebar_terminal_threads.folder_paths), \
 +                           folder_paths_order = COALESCE(excluded.folder_paths_order, sidebar_terminal_threads.folder_paths_order), \
 +                           main_worktree_paths = COALESCE(excluded.main_worktree_paths, sidebar_terminal_threads.main_worktree_paths), \
 +                           main_worktree_paths_order = COALESCE(excluded.main_worktree_paths_order, sidebar_terminal_threads.main_worktree_paths_order), \
 +                           remote_connection = COALESCE(excluded.remote_connection, sidebar_terminal_threads.remote_connection), \
-+                           shpool_context = COALESCE(sidebar_terminal_threads.shpool_context, excluded.shpool_context)");
++                           shpool_context = COALESCE(sidebar_terminal_threads.shpool_context, excluded.shpool_context), \
++                           delta_clones = COALESCE(excluded.delta_clones, sidebar_terminal_threads.delta_clones)");
 +            }
 +            let mut stmt = Statement::prepare(conn, &sql)?;
              let mut i = stmt.bind(&terminal_id, 1)?;
              i = stmt.bind(&title, i)?;
              i = stmt.bind(&custom_title, i)?;
-@@ -556,8 +1529,171 @@ impl TerminalThreadMetadataDb {
-             i = stmt.bind(&folder_paths_order, i)?;
+@@ -579,8 +1547,171 @@ impl TerminalThreadMetadataDb {
              i = stmt.bind(&main_worktree_paths, i)?;
              i = stmt.bind(&main_worktree_paths_order, i)?;
--            stmt.bind(&remote_connection, i)?;
+             i = stmt.bind(&remote_connection, i)?;
++            i = stmt.bind(&shpool_context, i)?;
+             stmt.bind(&delta_clones, i)?;
 -            stmt.exec()
-+            i = stmt.bind(&remote_connection, i)?;
-+            stmt.bind(&shpool_context, i)?;
 +            let inserted_metadata = if reservation.is_some() {
 +                stmt.maybe_row::<String>()?.is_some()
 +            } else {
@@ -1595,7 +1602,7 @@ index 06ba365b6e..6b0991a6e9 100644
          })
          .await
      }
-@@ -567,7 +1703,9 @@ impl TerminalThreadMetadataDb {
+@@ -590,7 +1721,9 @@ impl TerminalThreadMetadataDb {
          self.write(move |conn| {
              let mut stmt = Statement::prepare(
                  conn,
@@ -1606,11 +1613,12 @@ index 06ba365b6e..6b0991a6e9 100644
              )?;
              stmt.bind(&terminal_id, 1)?;
              stmt.exec()
-@@ -592,6 +1730,15 @@ impl Column for TerminalThreadMetadata {
+@@ -615,24 +1748,50 @@ impl Column for TerminalThreadMetadata {
              Column::column(statement, next)?;
          let (remote_connection_json, next): (Option<String>, i32) =
              Column::column(statement, next)?;
 +        let (shpool_context_json, next): (Option<String>, i32) = Column::column(statement, next)?;
+         let (delta_clones, next): (Option<String>, i32) = Column::column(statement, next)?;
 +        let shpool_context = shpool_context_json
 +            .as_deref()
 +            .map(serde_json::from_str::<project::terminals::ShpoolSessionContext>)
@@ -1619,19 +1627,43 @@ index 06ba365b6e..6b0991a6e9 100644
 +        if let Some(context) = &shpool_context {
 +            context.validate()?;
 +        }
++
++        let folder_paths = folder_paths_str
++            .map(|paths| {
++                PathList::deserialize(&util::path_list::SerializedPathList {
++                    paths,
++                    order: folder_paths_order_str.unwrap_or_default(),
++                })
++            })
++            .unwrap_or_default();
++
++        let main_worktree_paths = main_worktree_paths_str
++            .map(|paths| {
++                PathList::deserialize(&util::path_list::SerializedPathList {
++                    paths,
++                    order: main_worktree_paths_order_str.unwrap_or_default(),
++                })
++            })
++            .unwrap_or_default();
  
-         let folder_paths = folder_paths_str
-             .map(|paths| {
-@@ -616,12 +1763,15 @@ impl Column for TerminalThreadMetadata {
+         let remote_connection = remote_connection_json
+             .as_deref()
              .map(serde_json::from_str::<RemoteConnectionOptions>)
              .transpose()
              .context("deserialize terminal thread remote connection")?;
 +        // Defense for legacy rows read outside the normal migration/open path.
 +        let remote_connection = remote_connection_for_persistence(remote_connection);
  
-         let worktree_paths = WorktreePaths::from_path_lists(main_worktree_paths, folder_paths)
--            .unwrap_or_else(|_| WorktreePaths::default());
-+            .context("deserialize terminal thread worktree paths")?;
+-        let worktree_paths = worktree_paths_from_columns((
+-            folder_paths_str,
+-            folder_paths_order_str,
+-            main_worktree_paths_str,
+-            main_worktree_paths_order_str,
+-            delta_clones,
+-        ));
++        let worktree_paths = WorktreePaths::from_path_lists(main_worktree_paths, folder_paths)
++            .context("deserialize terminal thread worktree paths")?
++            .with_serialized_delta_clones(delta_clones.as_deref());
  
          Ok((
              TerminalThreadMetadata {
@@ -1639,7 +1671,7 @@ index 06ba365b6e..6b0991a6e9 100644
                  terminal_id: TerminalId::from_key_string(&terminal_id)?,
                  title: SharedString::from(title),
                  custom_title: custom_title
-@@ -653,6 +1803,7 @@ mod tests {
+@@ -668,6 +1827,7 @@ mod tests {
      fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
          let now = Utc::now();
          TerminalThreadMetadata {
@@ -1647,7 +1679,7 @@ index 06ba365b6e..6b0991a6e9 100644
              terminal_id: TerminalId::new(),
              title: SharedString::from(title.to_string()),
              custom_title: None,
-@@ -663,6 +1814,558 @@ mod tests {
+@@ -678,6 +1838,558 @@ mod tests {
          }
      }
  
@@ -2206,7 +2238,7 @@ index 06ba365b6e..6b0991a6e9 100644
      #[test]
      fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
          assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
-@@ -792,4 +2495,1053 @@ mod tests {
+@@ -856,4 +2568,1053 @@ mod tests {
              );
          });
      }
@@ -3260,11 +3292,46 @@ index 06ba365b6e..6b0991a6e9 100644
 +        assert_eq!(db.list_shpool_reservations().unwrap().failed_rows, 1);
 +    }
  }
+diff --git a/crates/db/src/db.rs b/crates/db/src/db.rs
+index 7cb4def94f..9be3833a9c 100644
+--- a/crates/db/src/db.rs
++++ b/crates/db/src/db.rs
+@@ -32,6 +32,7 @@ pub struct DomainMigration {
+     pub migrations: &'static [&'static str],
+     pub dependencies: &'static [&'static str],
+     pub should_allow_migration_change: fn(usize, &str, &str) -> bool,
++    pub relocate_migration: fn(usize, &str, &str) -> Option<usize>,
+ }
+ 
+ inventory::collect!(DomainMigration);
+@@ -51,7 +52,13 @@ impl Migrator for AppMigrator {
+         let sorted = topological_sort(&registrations);
+         for reg in &sorted {
+             let mut should_allow = reg.should_allow_migration_change;
+-            connection.migrate(reg.name, reg.migrations, &mut should_allow)?;
++            let mut relocate = reg.relocate_migration;
++            connection.migrate_with_relocation(
++                reg.name,
++                reg.migrations,
++                &mut should_allow,
++                &mut relocate,
++            )?;
+         }
+         Ok(())
+     }
+@@ -279,6 +286,7 @@ macro_rules! static_connection {
+                 migrations: <$t as $crate::sqlez::domain::Domain>::MIGRATIONS,
+                 dependencies: &[$(<$d as $crate::sqlez::domain::Domain>::NAME),*],
+                 should_allow_migration_change: <$t as $crate::sqlez::domain::Domain>::should_allow_migration_change,
++                relocate_migration: <$t as $crate::sqlez::domain::Domain>::relocate_migration,
+             }
+         }
+     }
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index 89d3ac2e3e..9569130996 100644
+index 277f81d66e..57ecd01d89 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
-@@ -20,6 +20,8 @@ pub mod task_inventory;
+@@ -19,6 +19,8 @@ pub mod task_inventory;
  pub mod task_store;
  pub mod telemetry_snapshot;
  pub mod terminals;
@@ -3273,7 +3340,7 @@ index 89d3ac2e3e..9569130996 100644
  pub mod toolchain_store;
  pub mod trusted_worktrees;
  pub mod worktree_store;
-@@ -253,6 +255,8 @@ pub struct Project {
+@@ -243,6 +245,8 @@ pub struct Project {
      git_diff_debouncer: DebouncedDelay<Self>,
      remotely_created_models: Arc<Mutex<RemotelyCreatedModels>>,
      terminals: Terminals,
@@ -3282,7 +3349,7 @@ index 89d3ac2e3e..9569130996 100644
      node: Option<NodeRuntime>,
      search_history: SearchHistory,
      search_included_history: SearchHistory,
-@@ -1486,9 +1490,9 @@ impl Project {
+@@ -1472,9 +1476,9 @@ impl Project {
  
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3295,7 +3362,7 @@ index 89d3ac2e3e..9569130996 100644
                  node: Some(node),
                  search_history: Self::new_search_history(),
                  environment,
-@@ -1729,9 +1733,9 @@ impl Project {
+@@ -1715,9 +1719,9 @@ impl Project {
                  remote_client: Some(remote.clone()),
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3308,7 +3375,7 @@ index 89d3ac2e3e..9569130996 100644
                  node: Some(node),
                  search_history: Self::new_search_history(),
                  environment,
-@@ -1746,6 +1750,8 @@ impl Project {
+@@ -1732,6 +1736,8 @@ impl Project {
                  last_worktree_paths: WorktreePaths::default(),
              };
  
@@ -3317,7 +3384,7 @@ index 89d3ac2e3e..9569130996 100644
              // remote server -> local machine handlers
              remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &cx.entity());
              remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.buffer_store);
-@@ -2022,9 +2028,9 @@ impl Project {
+@@ -2010,9 +2016,9 @@ impl Project {
                  agent_server_store,
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3330,7 +3397,7 @@ index 89d3ac2e3e..9569130996 100644
                  node: None,
                  search_history: Self::new_search_history(),
                  search_included_history: Self::new_search_history(),
-@@ -2202,6 +2208,49 @@ impl Project {
+@@ -2190,6 +2196,49 @@ impl Project {
          Self::test_project(fs, root_paths, true, cx).await
      }
  
@@ -3381,7 +3448,7 @@ index 89d3ac2e3e..9569130996 100644
      async fn test_project(
          fs: Arc<dyn Fs>,
 diff --git a/crates/project/src/terminals.rs b/crates/project/src/terminals.rs
-index c7f59903a4..1002869c28 100644
+index 4c9d083284..f078eb75af 100644
 --- a/crates/project/src/terminals.rs
 +++ b/crates/project/src/terminals.rs
 @@ -5,19 +5,21 @@ use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
@@ -5180,13 +5247,12 @@ index c7f59903a4..1002869c28 100644
          })
      }
  
--    pub fn local_terminal_handles(&self) -> &Vec<WeakEntity<terminal::Terminal>> {
--        &self.terminals.local_handles
--    }
--
 -    fn resolve_directory_environment(
 +    pub fn exec_in_shell(
-+        &self,
+         &self,
+-        shell: &str,
+-        path: Option<Arc<Path>>,
+-        remote_client: Option<Entity<RemoteClient>>,
 +        command: String,
 +        cx: &mut Context<Self>,
 +    ) -> Task<Result<smol::process::Command>> {
@@ -5247,15 +5313,15 @@ index c7f59903a4..1002869c28 100644
 +        })
 +    }
 +
-+    pub fn local_terminal_handles(&self) -> &Vec<WeakEntity<terminal::Terminal>> {
-+        &self.terminals.local_handles
-+    }
-+
 +    fn resolve_directory_environment(
-         &self,
-         shell: &str,
-         path: Option<Arc<Path>>,
-@@ -747,9 +2283,78 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
++        &self,
++        shell: &str,
++        path: Option<Arc<Path>>,
++        remote_client: Option<Entity<RemoteClient>>,
+         cx: &mut App,
+     ) -> Shared<Task<Option<HashMap<String, String>>>> {
+         if let Some(path) = &path {
+@@ -743,9 +2279,78 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -5335,7 +5401,7 @@ index c7f59903a4..1002869c28 100644
      fn prepared_cmd_task(command_arg: &str) -> SpawnInTerminal {
          SpawnInTerminal {
              command: Some("cmd.exe".to_string()),
-@@ -926,4 +2531,1517 @@ mod tests {
+@@ -922,4 +2527,1517 @@ mod tests {
              },
          );
      }
@@ -6854,10 +6920,10 @@ index c7f59903a4..1002869c28 100644
 +    }
  }
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 371dd51752..366da0c44d 100644
+index 86f9534168..144891b38b 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
-@@ -2770,6 +2770,7 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
+@@ -3540,6 +3540,7 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -6865,7 +6931,7 @@ index 371dd51752..366da0c44d 100644
      };
  
      cx.update(|_, cx| {
-@@ -4001,6 +4002,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
+@@ -4771,6 +4772,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -6873,7 +6939,7 @@ index 371dd51752..366da0c44d 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -4108,6 +4110,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
+@@ -4878,6 +4880,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -6881,7 +6947,7 @@ index 371dd51752..366da0c44d 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -4256,6 +4259,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5154,6 +5157,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -6889,11 +6955,331 @@ index 371dd51752..366da0c44d 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+diff --git a/crates/sqlez/src/domain.rs b/crates/sqlez/src/domain.rs
+index 437a13d7a8..811450eb5e 100644
+--- a/crates/sqlez/src/domain.rs
++++ b/crates/sqlez/src/domain.rs
+@@ -7,6 +7,13 @@ pub trait Domain: 'static {
+     fn should_allow_migration_change(_index: usize, _old: &str, _new: &str) -> bool {
+         false
+     }
++
++    /// Another build of the application may have recorded one of this domain's migrations
++    /// at a different step. Returns the step of `MIGRATIONS` that the entry stored at `index`
++    /// really is. The entry is moved only when its SQL matches and its column exists.
++    fn relocate_migration(_index: usize, _proposed: &str, _stored: &str) -> Option<usize> {
++        None
++    }
+ }
+ 
+ pub trait Migrator: 'static {
+@@ -21,10 +28,11 @@ impl Migrator for () {
+ 
+ impl<D: Domain> Migrator for D {
+     fn migrate(connection: &Connection) -> anyhow::Result<()> {
+-        connection.migrate(
++        connection.migrate_with_relocation(
+             Self::NAME,
+             Self::MIGRATIONS,
+             &mut Self::should_allow_migration_change,
++            &mut Self::relocate_migration,
+         )
+     }
+ }
+diff --git a/crates/sqlez/src/migrations.rs b/crates/sqlez/src/migrations.rs
+index 69dba7f0ad..d87646f38e 100644
+--- a/crates/sqlez/src/migrations.rs
++++ b/crates/sqlez/src/migrations.rs
+@@ -39,6 +39,26 @@ impl Connection {
+         domain: &'static str,
+         migrations: &[&'static str],
+         should_allow_migration_change: &mut dyn FnMut(usize, &str, &str) -> bool,
++    ) -> Result<()> {
++        self.migrate_with_relocation(
++            domain,
++            migrations,
++            should_allow_migration_change,
++            &mut |_, _, _| None,
++        )
++    }
++
++    /// Like [`Self::migrate`], and also accepts a journal entry that another build of the
++    /// application recorded at the wrong step. `relocate_migration(index, proposed, stored)`
++    /// names the step of `migrations` that the stored entry really is. The entry is moved there
++    /// only when its SQL is identical and its column already exists, so every step in between
++    /// then runs normally and the moved step is not run twice.
++    pub fn migrate_with_relocation(
++        &self,
++        domain: &'static str,
++        migrations: &[&'static str],
++        should_allow_migration_change: &mut dyn FnMut(usize, &str, &str) -> bool,
++        relocate_migration: &mut dyn FnMut(usize, &str, &str) -> Option<usize>,
+     ) -> Result<()> {
+         self.with_savepoint("migrating", || {
+             // Setup the migrations table unconditionally
+@@ -49,27 +69,81 @@ impl Connection {
+                     migration TEXT
+                 )"})?()?;
+ 
+-            let completed_migrations =
+-                self.select_bound::<&str, (String, usize, String)>(indoc! {"
++            let mut completed_migrations: std::collections::BTreeMap<usize, String> = self
++                .select_bound::<&str, (String, usize, String)>(indoc! {"
+                     SELECT domain, step, migration FROM migrations
+                     WHERE domain = ?
+                     ORDER BY step
+-                    "})?(domain)?;
++                    "})?(domain)?
++            .into_iter()
++            .map(|(_, step, migration)| (step, migration))
++            .collect();
++
++            let mut relocated = false;
++            for (index, proposed) in migrations.iter().enumerate() {
++                let Some(stored) = completed_migrations.get(&index) else {
++                    continue;
++                };
++                if stored.as_str() == *proposed {
++                    continue;
++                }
++                let proposed =
++                    sqlformat::format(proposed, &sqlformat::QueryParams::None, Default::default());
++                let stored = sqlformat::format(
++                    stored,
++                    &sqlformat::QueryParams::None,
++                    Default::default(),
++                );
++                if stored == proposed {
++                    continue;
++                }
++                let Some(to) = relocate_migration(index, &proposed, &stored) else {
++                    continue;
++                };
++                let confirmed = to > index
++                    && to < migrations.len()
++                    && !completed_migrations.contains_key(&to)
++                    && stored
++                        == sqlformat::format(
++                            migrations[to],
++                            &sqlformat::QueryParams::None,
++                            Default::default(),
++                        )
++                    && match added_column(&stored) {
++                        Some((table, column)) => {
++                            self.select_row_bound::<(&str, &str), i64>(
++                                "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
++                            )?((table.as_str(), column.as_str()))?
++                                == Some(1)
++                        }
++                        None => false,
++                    };
++                if !confirmed {
++                    continue;
++                }
++                self.exec_bound::<(&str, usize, usize)>(
++                    "UPDATE migrations SET step = ?3 WHERE domain = ?1 AND step = ?2",
++                )?((domain, index, to))?;
++                if let Some(stored) = completed_migrations.remove(&index) {
++                    completed_migrations.insert(to, stored);
++                }
++                relocated = true;
++            }
+ 
+             let mut store_completed_migration = self
+                 .exec_bound("INSERT INTO migrations (domain, step, migration) VALUES (?, ?, ?)")?;
+ 
+-            let mut did_migrate = false;
++            let mut did_migrate = relocated;
+             for (index, migration) in migrations.iter().enumerate() {
+                 if completed_migrations
+-                    .get(index)
+-                    .is_some_and(|(_, _, completed)| completed.as_str() == *migration)
++                    .get(&index)
++                    .is_some_and(|completed| completed.as_str() == *migration)
+                 {
+                     continue;
+                 }
+                 let migration =
+                     sqlformat::format(migration, &sqlformat::QueryParams::None, Default::default());
+-                if let Some((_, _, completed_migration)) = completed_migrations.get(index) {
++                if let Some(completed_migration) = completed_migrations.get(&index) {
+                     // Reformat completed migrations with the current `sqlformat` version, so that past migrations stored
+                     // conform to the new formatting rules.
+                     let completed_migration = sqlformat::format(
+@@ -150,6 +224,24 @@ impl Connection {
+     }
+ }
+ 
++/// The table and column of a `ALTER TABLE <table> ADD COLUMN <column> ...` statement.
++fn added_column(migration: &str) -> Option<(String, String)> {
++    let mut words = migration.split_whitespace();
++    let (alter, table_keyword, table, add, column_keyword, column) = (
++        words.next()?,
++        words.next()?,
++        words.next()?,
++        words.next()?,
++        words.next()?,
++        words.next()?,
++    );
++    (alter.eq_ignore_ascii_case("ALTER")
++        && table_keyword.eq_ignore_ascii_case("TABLE")
++        && add.eq_ignore_ascii_case("ADD")
++        && column_keyword.eq_ignore_ascii_case("COLUMN"))
++    .then(|| (table.to_string(), column.trim_end_matches(';').to_string()))
++}
++
+ #[cfg(test)]
+ mod test {
+     use indoc::indoc;
+@@ -393,4 +485,143 @@ mod test {
+     fn disallow_migration_change(_: usize, _: &str, _: &str) -> bool {
+         false
+     }
++
++    fn journal_steps(connection: &Connection, domain: &str) -> Option<i64> {
++        connection
++            .select_row_bound::<&str, i64>("SELECT COUNT(*) FROM migrations WHERE domain = ?")
++            .unwrap()(domain)
++        .unwrap()
++    }
++
++    #[test]
++    fn test_relocated_migration_runs_skipped_steps_once() {
++        let connection =
++            Connection::open_memory(Some("test_relocated_migration_runs_skipped_steps_once"));
++        let create = "CREATE TABLE items(id INTEGER) STRICT;";
++        let relocated = "ALTER TABLE items ADD COLUMN extra TEXT;";
++        connection
++            .migrate("relocation", &[create, relocated], &mut disallow_migration_change)
++            .unwrap();
++        connection
++            .exec("INSERT INTO items(id, extra) VALUES (1, 'kept')")
++            .unwrap()()
++        .unwrap();
++
++        let wanted = [create, "CREATE TABLE audit(id INTEGER) STRICT;", relocated];
++        for _ in 0..2 {
++            connection
++                .migrate_with_relocation(
++                    "relocation",
++                    &wanted,
++                    &mut disallow_migration_change,
++                    &mut |index, _, _| (index == 1).then_some(2),
++                )
++                .unwrap();
++        }
++
++        assert_eq!(journal_steps(&connection, "relocation"), Some(3));
++        assert_eq!(
++            connection
++                .select_row::<String>("SELECT extra FROM items")
++                .unwrap()()
++            .unwrap(),
++            Some("kept".to_string())
++        );
++        assert_eq!(
++            connection
++                .select_row::<i64>("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'audit'")
++                .unwrap()()
++            .unwrap(),
++            Some(1)
++        );
++    }
++
++    #[test]
++    fn test_relocation_requires_identical_sql_and_an_existing_column() {
++        let connection = Connection::open_memory(Some(
++            "test_relocation_requires_identical_sql_and_an_existing_column",
++        ));
++        let create = "CREATE TABLE items(id INTEGER) STRICT;";
++        connection
++            .migrate(
++                "relocation",
++                &[create, "ALTER TABLE items ADD COLUMN other TEXT;"],
++                &mut disallow_migration_change,
++            )
++            .unwrap();
++
++        let wanted = [
++            create,
++            "CREATE TABLE audit(id INTEGER) STRICT;",
++            "ALTER TABLE items ADD COLUMN extra TEXT;",
++        ];
++        // The stored step is not the SQL of the step it claims to be.
++        assert!(
++            connection
++                .migrate_with_relocation(
++                    "relocation",
++                    &wanted,
++                    &mut disallow_migration_change,
++                    &mut |index, _, _| (index == 1).then_some(2),
++                )
++                .is_err()
++        );
++        // Without an opt-in from the domain, a changed step is still rejected.
++        assert!(
++            connection
++                .migrate("relocation", &wanted, &mut disallow_migration_change)
++                .is_err()
++        );
++        assert_eq!(journal_steps(&connection, "relocation"), Some(2));
++
++        let missing_column = Connection::open_memory(Some(
++            "test_relocation_rejects_missing_physical_column",
++        ));
++        missing_column
++            .migrate(
++                "relocation",
++                &[create, "ALTER TABLE items ADD COLUMN extra TEXT;"],
++                &mut disallow_migration_change,
++            )
++            .unwrap();
++        missing_column
++            .exec("ALTER TABLE items DROP COLUMN extra;")
++            .unwrap()()
++            .unwrap();
++        let stored_migration = |connection: &Connection| {
++            connection
++                .select_row::<String>(
++                    "SELECT migration FROM migrations WHERE domain = 'relocation' AND step = 1",
++                )
++                .unwrap()()
++                .unwrap()
++        };
++        let before = stored_migration(&missing_column).expect("step 1 was recorded");
++        assert!(
++            missing_column
++                .migrate_with_relocation(
++                    "relocation",
++                    &wanted,
++                    &mut disallow_migration_change,
++                    &mut |index, _, _| (index == 1).then_some(2),
++                )
++                .is_err()
++        );
++        assert_eq!(journal_steps(&missing_column, "relocation"), Some(2));
++        assert_eq!(stored_migration(&missing_column), Some(before));
++
++        let no_opt_in = Connection::open_memory(Some("test_relocation_requires_opt_in"));
++        no_opt_in
++            .migrate(
++                "relocation",
++                &[create, "ALTER TABLE items ADD COLUMN extra TEXT;"],
++                &mut disallow_migration_change,
++            )
++            .unwrap();
++        assert!(
++            no_opt_in
++                .migrate("relocation", &wanted, &mut disallow_migration_change)
++                .is_err()
++        );
++    }
+ }
 diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
-index ca6e4f838a..792ef03b67 100644
+index a2c7c3f840..26e2669e84 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
-@@ -44,7 +44,7 @@ use std::{
+@@ -43,7 +43,7 @@ use std::{
      process::ExitStatus,
      sync::{
          Arc,
@@ -6902,7 +7288,7 @@ index ca6e4f838a..792ef03b67 100644
      },
      time::{Duration, Instant},
  };
-@@ -670,6 +670,8 @@ pub enum Event {
+@@ -663,6 +663,8 @@ pub enum Event {
      TitleChanged,
      BreadcrumbsChanged,
      OutputReplaced,
@@ -6911,7 +7297,7 @@ index ca6e4f838a..792ef03b67 100644
      CloseTerminal,
      Bell,
      Wakeup,
-@@ -830,6 +832,91 @@ fn normalize_terminal_bounds(mut bounds: TerminalBounds) -> TerminalBounds {
+@@ -823,6 +825,91 @@ fn normalize_terminal_bounds(mut bounds: TerminalBounds) -> TerminalBounds {
      bounds
  }
  
@@ -7003,7 +7389,7 @@ index ca6e4f838a..792ef03b67 100644
  #[derive(Error, Debug)]
  pub struct TerminalError {
      pub directory: Option<PathBuf>,
-@@ -1041,6 +1128,7 @@ impl TerminalBuilder {
+@@ -1034,6 +1121,7 @@ impl TerminalBuilder {
                  terminal_bounds,
                  ..Default::default()
              },
@@ -7011,7 +7397,7 @@ index ca6e4f838a..792ef03b67 100644
              last_mouse: None,
              mouse_down_position: None,
              matches: Vec::new(),
-@@ -1053,6 +1141,7 @@ impl TerminalBuilder {
+@@ -1046,6 +1134,7 @@ impl TerminalBuilder {
              hyperlink_regex_searches: RegexSearches::default(),
              vi_mode_enabled: false,
              is_remote_terminal: false,
@@ -7019,7 +7405,7 @@ index ca6e4f838a..792ef03b67 100644
              last_mouse_move_time: Instant::now(),
              last_hyperlink_search_position: None,
              mouse_down_hyperlink: None,
-@@ -1070,6 +1159,8 @@ impl TerminalBuilder {
+@@ -1063,6 +1152,8 @@ impl TerminalBuilder {
                  window_id,
              },
              child_exited: None,
@@ -7028,7 +7414,7 @@ index ca6e4f838a..792ef03b67 100644
              keyboard_input_sent: false,
              init_command_startup_marker: None,
              init_command_startup_tx: None,
-@@ -1092,6 +1183,17 @@ impl TerminalBuilder {
+@@ -1085,6 +1176,17 @@ impl TerminalBuilder {
          }
      }
  
@@ -7046,7 +7432,7 @@ index ca6e4f838a..792ef03b67 100644
      pub fn new(
          working_directory: Option<PathBuf>,
          mode: TerminalMode,
-@@ -1107,6 +1209,7 @@ impl TerminalBuilder {
+@@ -1100,6 +1202,7 @@ impl TerminalBuilder {
          cx: &App,
          activation_script: Vec<String>,
          path_style: PathStyle,
@@ -7054,7 +7440,7 @@ index ca6e4f838a..792ef03b67 100644
      ) -> Task<Result<TerminalBuilder>> {
          let version = release_channel::AppVersion::global(cx);
          let background_executor = cx.background_executor().clone();
-@@ -1114,6 +1217,15 @@ impl TerminalBuilder {
+@@ -1107,6 +1210,15 @@ impl TerminalBuilder {
          // allocation / acquiring a controlling terminal fails with `ENOTTY`.
          // When set, run the command as a plain subprocess instead.
          let no_pty = HeadlessTerminal::is_enabled(cx);
@@ -7070,7 +7456,7 @@ index ca6e4f838a..792ef03b67 100644
          #[cfg(not(windows))]
          let child_signal_mask = match current_child_signal_mask()
              .context("failed to capture terminal child signal mask")
-@@ -1220,13 +1332,17 @@ impl TerminalBuilder {
+@@ -1213,13 +1325,17 @@ impl TerminalBuilder {
              };
              let config = pty_term_config(scrolling_history, cursor_shape);
  
@@ -7089,7 +7475,7 @@ index ca6e4f838a..792ef03b67 100644
                  events_tx.clone(),
                  alternate_scroll,
                  0,
-@@ -1243,6 +1359,9 @@ impl TerminalBuilder {
+@@ -1236,6 +1352,9 @@ impl TerminalBuilder {
                      ),
                      None => (util::shell::get_system_shell(), Vec::new()),
                  };
@@ -7099,7 +7485,7 @@ index ca6e4f838a..792ef03b67 100644
                  let subprocess = match spawn_task_subprocess(
                      program,
                      args,
-@@ -1252,8 +1371,16 @@ impl TerminalBuilder {
+@@ -1245,8 +1364,16 @@ impl TerminalBuilder {
                      events_tx,
                      &background_executor,
                  ) {
@@ -7117,7 +7503,7 @@ index ca6e4f838a..792ef03b67 100644
                          bail!(TerminalError {
                              directory: working_directory,
                              program: shell_params.as_ref().map(|params| params.program.clone()),
-@@ -1285,10 +1412,40 @@ impl TerminalBuilder {
+@@ -1278,10 +1405,40 @@ impl TerminalBuilder {
                      shell_kind.tty_escape_args(),
                  );
  
@@ -7160,7 +7546,7 @@ index ca6e4f838a..792ef03b67 100644
                          bail!(TerminalError {
                              directory: working_directory,
                              program: shell_params.as_ref().map(|params| params.program.clone()),
-@@ -1315,6 +1472,16 @@ impl TerminalBuilder {
+@@ -1308,6 +1465,16 @@ impl TerminalBuilder {
              };
  
              let no_task = task.is_none();
@@ -7177,7 +7563,7 @@ index ca6e4f838a..792ef03b67 100644
              let terminal = Terminal {
                  task,
                  terminal_type,
-@@ -1327,7 +1494,11 @@ impl TerminalBuilder {
+@@ -1320,7 +1487,11 @@ impl TerminalBuilder {
                  output_generation: 0,
                  title_override: terminal_title_override,
                  events: VecDeque::with_capacity(10), //Should never get this high.
@@ -7190,7 +7576,7 @@ index ca6e4f838a..792ef03b67 100644
                  last_mouse: None,
                  mouse_down_position: None,
                  matches: Vec::new(),
-@@ -1343,6 +1514,7 @@ impl TerminalBuilder {
+@@ -1336,6 +1507,7 @@ impl TerminalBuilder {
                  ),
                  vi_mode_enabled: false,
                  is_remote_terminal,
@@ -7198,7 +7584,7 @@ index ca6e4f838a..792ef03b67 100644
                  last_mouse_move_time: Instant::now(),
                  last_hyperlink_search_position: None,
                  mouse_down_hyperlink: None,
-@@ -1360,13 +1532,15 @@ impl TerminalBuilder {
+@@ -1353,13 +1525,15 @@ impl TerminalBuilder {
                      window_id,
                  },
                  child_exited: None,
@@ -7215,7 +7601,7 @@ index ca6e4f838a..792ef03b67 100644
                      Vec::new()
                  } else {
                      working_directory
-@@ -1418,6 +1592,18 @@ impl TerminalBuilder {
+@@ -1411,6 +1585,18 @@ impl TerminalBuilder {
      }
  
      pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
@@ -7234,7 +7620,7 @@ index ca6e4f838a..792ef03b67 100644
          //Event loop
          self.terminal.event_loop_task = cx.spawn(async move |terminal, cx| {
              while let Some(event) = self.events_rx.next().await {
-@@ -1538,6 +1724,7 @@ pub struct Terminal {
+@@ -1531,6 +1717,7 @@ pub struct Terminal {
      mouse_down_position: Option<GpuiPoint<Pixels>>,
      pub matches: Vec<Range>,
      pub last_content: Content,
@@ -7242,7 +7628,7 @@ index ca6e4f838a..792ef03b67 100644
      pub selection_head: Option<Point>,
  
      pub breadcrumb_text: String,
-@@ -1549,6 +1736,7 @@ pub struct Terminal {
+@@ -1542,6 +1729,7 @@ pub struct Terminal {
      task: Option<TaskState>,
      vi_mode_enabled: bool,
      is_remote_terminal: bool,
@@ -7250,7 +7636,7 @@ index ca6e4f838a..792ef03b67 100644
      last_mouse_move_time: Instant,
      last_hyperlink_search_position: Option<GpuiPoint<Pixels>>,
      mouse_down_hyperlink: Option<HyperlinkMatch>,
-@@ -1557,6 +1745,12 @@ pub struct Terminal {
+@@ -1550,6 +1738,12 @@ pub struct Terminal {
      template: CopyTemplate,
      activation_script: Vec<String>,
      child_exited: Option<ExitStatus>,
@@ -7263,7 +7649,7 @@ index ca6e4f838a..792ef03b67 100644
      keyboard_input_sent: bool,
      init_command_startup_marker: Option<String>,
      init_command_startup_tx: Option<Sender<()>>,
-@@ -1698,6 +1892,30 @@ impl Terminal {
+@@ -1691,6 +1885,30 @@ impl Terminal {
                  //NOOP, Handled in render
              }
              TerminalBackendEvent::Wakeup => {
@@ -7294,7 +7680,7 @@ index ca6e4f838a..792ef03b67 100644
                  self.detect_init_command_startup_marker();
                  cx.emit(Event::Wakeup);
  
-@@ -1741,6 +1959,14 @@ impl Terminal {
+@@ -1735,6 +1953,14 @@ impl Terminal {
                  let new_bounds = normalize_terminal_bounds(new_bounds);
                  trace!("Resizing: new_bounds={new_bounds:?}");
  
@@ -7309,7 +7695,7 @@ index ca6e4f838a..792ef03b67 100644
                  let columns_changed =
                      self.last_content.terminal_bounds.num_columns() != new_bounds.num_columns();
                  self.last_content.terminal_bounds = new_bounds;
-@@ -2169,6 +2395,22 @@ impl Terminal {
+@@ -2160,6 +2386,22 @@ impl Terminal {
      pub fn set_size(&mut self, new_bounds: TerminalBounds) {
          let new_bounds = normalize_terminal_bounds(new_bounds);
  
@@ -7332,7 +7718,7 @@ index ca6e4f838a..792ef03b67 100644
          let old_bounds = self.last_content.terminal_bounds;
          self.last_content.terminal_bounds = new_bounds;
  
-@@ -2189,6 +2431,31 @@ impl Terminal {
+@@ -2180,6 +2422,31 @@ impl Terminal {
          }
      }
  
@@ -7364,7 +7750,7 @@ index ca6e4f838a..792ef03b67 100644
      /// Write the Input payload to the PTY, if applicable.
      /// (This is a no-op for display-only terminals.)
      fn write_to_pty(&self, input: impl Into<Cow<'static, [u8]>>) {
-@@ -2224,7 +2491,7 @@ impl Terminal {
+@@ -2215,7 +2482,7 @@ impl Terminal {
      /// Call at most once per terminal: a second handshake drops the previous
      /// `Sender`, which would write the init command twice.
      pub fn start_init_command_startup_handshake(&mut self) -> Task<()> {
@@ -7373,7 +7759,7 @@ index ca6e4f838a..792ef03b67 100644
              return Task::ready(());
          }
  
-@@ -2299,7 +2566,7 @@ impl Terminal {
+@@ -2290,7 +2557,7 @@ impl Terminal {
          // fallback), so detection stops scanning on every wakeup.
          self.complete_init_command_startup_handshake();
  
@@ -7382,7 +7768,7 @@ index ca6e4f838a..792ef03b67 100644
              return false;
          }
  
-@@ -2319,7 +2586,7 @@ impl Terminal {
+@@ -2310,7 +2577,7 @@ impl Terminal {
  
      fn write_input(&mut self, input: impl Into<Cow<'static, [u8]>>) {
          let input = input.into();
@@ -7391,7 +7777,7 @@ index ca6e4f838a..792ef03b67 100644
              let term = self.term.lock_unfair();
              self.pending_cwd_boundary = Some(Self::scrollback_position(
                  cursor_line(&term),
-@@ -2961,10 +3228,11 @@ impl Terminal {
+@@ -2977,10 +3244,11 @@ impl Terminal {
      }
  
      pub fn working_directory(&self) -> Option<PathBuf> {
@@ -7407,7 +7793,7 @@ index ca6e4f838a..792ef03b67 100644
              None
          } else {
              self.client_side_working_directory()
-@@ -3001,7 +3269,7 @@ impl Terminal {
+@@ -3017,7 +3285,7 @@ impl Terminal {
      }
  
      pub(crate) fn record_cwd_change(&mut self, new_working_directory: PathBuf) {
@@ -7416,7 +7802,7 @@ index ca6e4f838a..792ef03b67 100644
              return;
          }
  
-@@ -3031,7 +3299,7 @@ impl Terminal {
+@@ -3047,7 +3315,7 @@ impl Terminal {
      fn cwd_at_line(&self, line: i32, history_size: usize) -> Option<PathBuf> {
          // Once the scrollback cap is reached, evictions move retained lines without changing
          // `history_size`, so stored row offsets no longer identify their original lines.
@@ -7425,7 +7811,7 @@ index ca6e4f838a..792ef03b67 100644
              || self.cwd_history.is_empty()
              || history_size >= self.term_config.scrolling_history
          {
-@@ -3197,6 +3465,19 @@ impl Terminal {
+@@ -3213,6 +3481,19 @@ impl Terminal {
          Task::ready(None)
      }
  
@@ -7445,7 +7831,7 @@ index ca6e4f838a..792ef03b67 100644
      fn register_task_finished(
          &mut self,
          exit_status: Option<ExitStatus>,
-@@ -3205,8 +3486,12 @@ impl Terminal {
+@@ -3221,8 +3502,12 @@ impl Terminal {
          if let Some(tx) = &self.completion_tx {
              tx.try_send(exit_status).ok();
          }
@@ -7460,7 +7846,7 @@ index ca6e4f838a..792ef03b67 100644
          }
          self.complete_init_command_startup_handshake();
          let task = match &mut self.task {
-@@ -3223,6 +3508,7 @@ impl Terminal {
+@@ -3239,6 +3524,7 @@ impl Terminal {
                      self.child_exited.is_none_or(|e| e.code() == Some(0))
                  };
                  if should_close {
@@ -7468,7 +7854,7 @@ index ca6e4f838a..792ef03b67 100644
                      cx.emit(Event::CloseTerminal);
                  }
                  return;
-@@ -3261,10 +3547,12 @@ impl Terminal {
+@@ -3277,10 +3563,12 @@ impl Terminal {
          match hide {
              HideStrategy::Never => {}
              HideStrategy::Always => {
@@ -7481,7 +7867,7 @@ index ca6e4f838a..792ef03b67 100644
                      cx.emit(Event::CloseTerminal);
                  }
              }
-@@ -3292,6 +3580,7 @@ impl Terminal {
+@@ -3308,6 +3596,7 @@ impl Terminal {
              cx,
              self.activation_script.clone(),
              self.path_style,
@@ -7489,7 +7875,7 @@ index ca6e4f838a..792ef03b67 100644
          )
      }
  }
-@@ -3370,6 +3659,65 @@ impl SubprocessHandle {
+@@ -3386,6 +3675,65 @@ impl SubprocessHandle {
      }
  }
  
@@ -7555,7 +7941,7 @@ index ca6e4f838a..792ef03b67 100644
  /// Spawns `program`/`args` as a plain subprocess with piped stdout/stderr and
  /// drives its output into `term`, mirroring what the Alacritty event loop does
  /// for a PTY but without one. Used when [`HeadlessTerminal`] is enabled.
-@@ -3833,6 +4181,7 @@ mod tests {
+@@ -3849,6 +4197,7 @@ mod tests {
                      cx,
                      vec![],
                      PathStyle::local(),
@@ -7563,7 +7949,7 @@ index ca6e4f838a..792ef03b67 100644
                  )
              })
              .await
-@@ -3877,6 +4226,7 @@ mod tests {
+@@ -3893,6 +4242,7 @@ mod tests {
                      cx,
                      vec![],
                      PathStyle::local(),
@@ -7571,7 +7957,7 @@ index ca6e4f838a..792ef03b67 100644
                  )
              })
              .await
-@@ -4361,6 +4711,7 @@ mod tests {
+@@ -4377,6 +4727,7 @@ mod tests {
                      cx,
                      Vec::new(),
                      PathStyle::local(),
@@ -7579,7 +7965,7 @@ index ca6e4f838a..792ef03b67 100644
                  )
              })
              .await
-@@ -4428,6 +4779,7 @@ mod tests {
+@@ -4444,6 +4795,7 @@ mod tests {
                      cx,
                      Vec::new(),
                      PathStyle::local(),
@@ -7587,7 +7973,7 @@ index ca6e4f838a..792ef03b67 100644
                  )
              })
              .await
-@@ -4493,6 +4845,7 @@ mod tests {
+@@ -4509,6 +4861,7 @@ mod tests {
                      cx,
                      Vec::new(),
                      PathStyle::local(),
@@ -7595,7 +7981,7 @@ index ca6e4f838a..792ef03b67 100644
                  )
              })
              .await
-@@ -4537,6 +4890,41 @@ mod tests {
+@@ -4553,6 +4906,41 @@ mod tests {
          );
      }
  
@@ -7637,7 +8023,7 @@ index ca6e4f838a..792ef03b67 100644
      #[test]
      fn test_rgb_for_index() {
          // Test every possible value in the color cube.
-@@ -4818,6 +5206,43 @@ mod tests {
+@@ -4834,6 +5222,43 @@ mod tests {
          );
      }
  
@@ -7681,7 +8067,7 @@ index ca6e4f838a..792ef03b67 100644
      #[gpui::test]
      async fn test_write_output_converts_lf_to_crlf(cx: &mut TestAppContext) {
          let terminal = cx.new(|cx| {
-@@ -6435,6 +6860,7 @@ mod tests {
+@@ -6485,6 +6910,7 @@ mod tests {
      fn test_remote_terminal_does_not_record_local_cwd() {
          let mut terminal = make_display_only_terminal();
          terminal.is_remote_terminal = true;
@@ -7689,7 +8075,7 @@ index ca6e4f838a..792ef03b67 100644
          terminal.write_input(b"\r".to_vec());
          terminal.record_cwd_change(PathBuf::from("/local/ssh/cwd"));
  
-@@ -6443,6 +6869,26 @@ mod tests {
+@@ -6493,6 +6919,26 @@ mod tests {
          assert_eq!(terminal.cwd_at_line(0, 0), None);
      }
  
@@ -7716,7 +8102,7 @@ index ca6e4f838a..792ef03b67 100644
      #[test]
      fn test_reset_cwd_history_discards_stale_coordinates() {
          let mut terminal = make_display_only_terminal();
-@@ -6457,4 +6903,312 @@ mod tests {
+@@ -6507,4 +6953,312 @@ mod tests {
          assert!(terminal.cwd_history.is_empty());
          assert_eq!(terminal.pending_cwd_boundary, None);
      }
@@ -7975,7 +8361,7 @@ index ca6e4f838a..792ef03b67 100644
 +            assert!(matches!(term.pty_resize_hold, PtyResizeHold::Released));
 +
 +            // Sync queued events
-+            term.sync(window, cx);
++            term.sync(MouseInputMode::ReportToTerminal, window, cx);
 +
 +            // Stale cwd history must be reset!
 +            assert!(
@@ -8030,10 +8416,10 @@ index ca6e4f838a..792ef03b67 100644
 +    }
  }
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index 7cc425e6d7..8cc1128ccd 100644
+index 96bb8773d7..b415c697e7 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
-@@ -94,6 +94,13 @@ pub struct SendText(String);
+@@ -89,6 +89,13 @@ pub struct SendText(String);
  #[action(namespace = terminal)]
  pub struct SendKeystroke(String);
  
@@ -8047,7 +8433,7 @@ index 7cc425e6d7..8cc1128ccd 100644
  actions!(
      terminal,
      [
-@@ -1342,6 +1349,7 @@ fn subscribe_for_terminal_events(
+@@ -1327,6 +1334,7 @@ fn subscribe_for_terminal_events(
                      ),
                  },
                  Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
@@ -8055,18 +8441,21 @@ index 7cc425e6d7..8cc1128ccd 100644
                  Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                  Event::SelectionsChanged => {
                      window.invalidate_character_coordinates();
-diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 5e019eae00..5026286a36 100644
---- a/crates/workspace/src/pane.rs
-+++ b/crates/workspace/src/pane.rs
-@@ -879,6 +879,10 @@ impl Pane {
-         cx.notify();
-     }
+@@ -2022,7 +2030,7 @@ impl SerializableItem for TerminalView {
  
-+    pub fn close_pane_if_empty(&self) -> bool {
-+        self.close_pane_if_empty
-+    }
-+
-     pub fn set_can_navigate(&mut self, can_navigate: bool, cx: &mut Context<Self>) {
-         self.toolbar.update(cx, |toolbar, cx| {
-             toolbar.set_can_navigate(can_navigate, cx);
+     fn serialize(
+         &mut self,
+-        _workspace: &mut Workspace,
++        workspace: &mut Workspace,
+         item_id: workspace::ItemId,
+         _closing: bool,
+         cx: &mut Context<Self>,
+@@ -2036,7 +2044,7 @@ impl SerializableItem for TerminalView {
+             return None;
+         }
+ 
+-        let workspace_id = self.workspace_id?;
++        let workspace_id = workspace.database_id()?;
+         let cwd = terminal.working_directory();
+         let custom_title = self.custom_title.clone();
+         self.needs_serialize = false;

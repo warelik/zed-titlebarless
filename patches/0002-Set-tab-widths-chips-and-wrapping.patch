@@ -5,7 +5,7 @@ Subject: [PATCH 02/11] Set tab widths, chips and wrapping
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index f2d7b7a607..c1dc6d0685 100644
+index aed99db41a..b7d4aef5e0 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -1499,9 +1499,15 @@
@@ -100,10 +100,10 @@ index ea9acd411f..e3ff5c16b3 100644
  
  #[with_fallible_options]
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index cc121674c1..3b862dbc40 100644
+index 4ba3d75b02..73d87f40c0 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
-@@ -53,7 +53,8 @@ use workspace::{
+@@ -52,7 +52,8 @@ use workspace::{
      CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
      ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
      item::{
@@ -113,7 +113,7 @@ index cc121674c1..3b862dbc40 100644
      },
      register_serializable_item,
      searchable::{
-@@ -1643,10 +1644,17 @@ impl Item for TerminalView {
+@@ -1628,10 +1629,17 @@ impl Item for TerminalView {
              None => (IconName::Terminal, Color::Muted, None),
          };
  
@@ -131,7 +131,7 @@ index cc121674c1..3b862dbc40 100644
              .when(!params.selected, |this| {
                  this.track_focus(&self.focus_handle)
              })
-@@ -1677,10 +1685,12 @@ impl Item for TerminalView {
+@@ -1662,10 +1670,12 @@ impl Item for TerminalView {
              .child(
                  div()
                      .relative()
@@ -507,7 +507,7 @@ index 524f880398..b659a441a1 100644
 +    }
 +}
 diff --git a/crates/workspace/src/item.rs b/crates/workspace/src/item.rs
-index a1785f0110..846c01288c 100644
+index 62c6d2c7b3..37f2304e6f 100644
 --- a/crates/workspace/src/item.rs
 +++ b/crates/workspace/src/item.rs
 @@ -61,6 +61,8 @@ pub struct ItemSettings {
@@ -529,7 +529,7 @@ index a1785f0110..846c01288c 100644
      }
  }
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index e6699d4712..e555df41d5 100644
+index 5a77bb9baa..293680d47d 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -436,6 +436,9 @@ pub struct Pane {
@@ -542,7 +542,7 @@ index e6699d4712..e555df41d5 100644
      /// This is set to true if a user scroll has occurred more recently than a system scroll
      /// We want to suppress certain system scrolls when the user has intentionally scrolled
      suppress_scroll: bool,
-@@ -599,6 +602,9 @@ impl Pane {
+@@ -596,6 +599,9 @@ impl Pane {
              }))),
              toolbar: cx.new(|_| Toolbar::new()),
              tab_bar_scroll_handle: ScrollHandle::new(),
@@ -552,7 +552,7 @@ index e6699d4712..e555df41d5 100644
              suppress_scroll: false,
              drag_split_direction: None,
              workspace,
-@@ -1524,8 +1530,12 @@ impl Pane {
+@@ -1507,8 +1513,12 @@ impl Pane {
      fn update_active_tab(&mut self, index: usize) {
          if !self.is_tab_pinned(index) {
              self.suppress_scroll = false;
@@ -567,7 +567,7 @@ index e6699d4712..e555df41d5 100644
          }
      }
  
-@@ -2873,11 +2883,30 @@ impl Pane {
+@@ -2850,11 +2860,30 @@ impl Pane {
          )
      }
  
@@ -598,7 +598,7 @@ index e6699d4712..e555df41d5 100644
          focus_handle: &FocusHandle,
          window: &mut Window,
          cx: &mut Context<Pane>,
-@@ -2888,6 +2917,7 @@ impl Pane {
+@@ -2865,6 +2894,7 @@ impl Pane {
              .map(|id| id == item.item_id())
              .unwrap_or(false);
  
@@ -606,7 +606,7 @@ index e6699d4712..e555df41d5 100644
          let label = item.tab_content(
              TabContentParams {
                  detail: Some(detail),
-@@ -2895,7 +2925,7 @@ impl Pane {
+@@ -2872,7 +2902,7 @@ impl Pane {
                  preview: is_preview,
                  deemphasized: !self.has_focus(window, cx),
                  max_title_len: None,
@@ -615,7 +615,7 @@ index e6699d4712..e555df41d5 100644
              },
              window,
              cx,
-@@ -2903,16 +2933,12 @@ impl Pane {
+@@ -2880,16 +2910,12 @@ impl Pane {
  
          let icon = self.tab_icon_element(item, is_active, window, cx);
  
@@ -632,7 +632,7 @@ index e6699d4712..e555df41d5 100644
  
          let read_only_toggle = |toggleable: bool| {
              IconButton::new("toggle_read_only", IconName::FileLock)
-@@ -2945,18 +2971,15 @@ impl Pane {
+@@ -2922,18 +2948,15 @@ impl Pane {
          let capability = item.capability(cx);
          let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
          let tab = Tab::new(ix)
@@ -655,7 +655,7 @@ index e6699d4712..e555df41d5 100644
              .on_click(cx.listener({
                  let item_handle = item.boxed_clone();
                  move |pane: &mut Self, event: &ClickEvent, window, cx| {
-@@ -3093,6 +3116,13 @@ impl Pane {
+@@ -3070,6 +3093,13 @@ impl Pane {
                  h_flex()
                      .id(("pane-tab-content", ix))
                      .gap_1()
@@ -669,7 +669,7 @@ index e6699d4712..e555df41d5 100644
                      .children(if let Some(icon) = icon {
                          Some(icon)
                      } else if can_toggle_read_only && !capability.editable() {
-@@ -3557,17 +3587,15 @@ impl Pane {
+@@ -3534,17 +3564,15 @@ impl Pane {
                  }
              });
  
@@ -696,7 +696,7 @@ index e6699d4712..e555df41d5 100644
          if self.is_tab_pinned(tab_count) {
              log::warn!(
                  "Pinned tab count ({}) exceeds actual tab count ({}). \
-@@ -3578,13 +3606,117 @@ impl Pane {
+@@ -3555,13 +3583,117 @@ impl Pane {
              );
              self.pinned_tab_count = tab_count;
          }
@@ -818,7 +818,7 @@ index e6699d4712..e555df41d5 100644
              self.render_two_row_tab_bar(
                  pinned_tabs,
                  unpinned_tabs,
-@@ -3669,6 +3801,278 @@ impl Pane {
+@@ -3646,6 +3778,278 @@ impl Pane {
              })
      }
  
@@ -1097,7 +1097,7 @@ index e6699d4712..e555df41d5 100644
      fn render_single_row_tab_bar(
          &mut self,
          pinned_tabs: Vec<AnyElement>,
-@@ -3770,16 +4174,17 @@ impl Pane {
+@@ -3747,16 +4151,17 @@ impl Pane {
  
      fn render_tab_bar_drop_target(
          &self,
@@ -1118,7 +1118,7 @@ index e6699d4712..e555df41d5 100644
              .h(Tab::container_height(cx))
              .flex_grow_1()
              // HACK: This empty child is currently necessary to force the drop target to appear
-@@ -3794,7 +4199,13 @@ impl Pane {
+@@ -3771,7 +4176,13 @@ impl Pane {
              .on_drop(
                  cx.listener(move |this, dragged_tab: &DraggedTab, window, cx| {
                      this.drag_split_direction = None;
@@ -1133,7 +1133,7 @@ index e6699d4712..e555df41d5 100644
                  }),
              )
              .on_drop(
-@@ -3802,7 +4213,7 @@ impl Pane {
+@@ -3779,7 +4190,7 @@ impl Pane {
                      this.drag_split_direction = None;
                      this.handle_project_entry_drop(
                          &selection.active_selection.entry_id,
@@ -1142,7 +1142,7 @@ index e6699d4712..e555df41d5 100644
                          window,
                          cx,
                      )
-@@ -3830,7 +4241,7 @@ impl Pane {
+@@ -3807,7 +4218,7 @@ impl Pane {
                  move_window_on_drag(this, window, cx)
              })
              .debug_selector(|| "pinned_tabs_border".into())
@@ -1151,7 +1151,7 @@ index e6699d4712..e555df41d5 100644
              .h(Tab::container_height(cx))
              .flex_grow_1()
              .border_l_1()
-@@ -9715,6 +10126,567 @@ mod tests {
+@@ -9680,6 +10091,567 @@ mod tests {
          );
      }
  
@@ -1720,10 +1720,10 @@ index e6699d4712..e555df41d5 100644
          use super::*;
          use proptest::prelude::*;
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index bb43d0144b..bbd36f4a6c 100644
+index e6d73fe2f3..4d3ce4aad1 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -14260,6 +14260,45 @@ mod tests {
+@@ -14210,6 +14210,45 @@ mod tests {
          );
      }
  

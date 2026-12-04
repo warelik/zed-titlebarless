@@ -5,14 +5,14 @@ Subject: [PATCH 09/11] Verify and install immutable fork updates
 
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 6fe21e0dc2..f1ce0d5181 100644
+index 3526a8d36e..25a94450b5 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1395,6 +1395,7 @@ dependencies = [
+@@ -1399,6 +1399,7 @@ dependencies = [
   "serde",
   "serde_json",
   "settings",
-+ "sha2",
++ "sha2 0.10.9",
   "smol",
   "tempfile",
   "util",

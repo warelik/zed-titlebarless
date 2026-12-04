@@ -330,10 +330,10 @@ index 8559bba9be..1af3763212 100644
      }
  }
 diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
-index 8c9b3350e5..d46c828a40 100644
+index 7729da5084..cd3573d78d 100644
 --- a/crates/git/src/repository.rs
 +++ b/crates/git/src/repository.rs
-@@ -4012,6 +4012,9 @@ async fn run_askpass_command(
+@@ -4029,6 +4029,9 @@ async fn run_askpass_command(
          // hooks), so completion is determined by the process itself.
          result = ask_pass.run(None).fuse() => {
              match result {
@@ -344,10 +344,10 @@ index 8c9b3350e5..d46c828a40 100644
                      Err(anyhow!(REMOTE_CANCELLED_BY_USER))?
                  }
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index 069d189594..93812c5ba3 100644
+index d036d7c5b0..8d8a285176 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
-@@ -4006,6 +4006,10 @@ impl Project {
+@@ -3998,6 +3998,10 @@ impl Project {
          }
      }
  
@@ -1007,7 +1007,7 @@ index 14b5684ed3..7755fc476f 100644
 +    }
 +}
 diff --git a/crates/recent_projects/src/recent_projects.rs b/crates/recent_projects/src/recent_projects.rs
-index c4447cd855..9c6afd4c97 100644
+index fac31fc26f..e36b1e0c34 100644
 --- a/crates/recent_projects/src/recent_projects.rs
 +++ b/crates/recent_projects/src/recent_projects.rs
 @@ -2097,10 +2097,13 @@ impl RecentProjectsDelegate {
@@ -1542,10 +1542,10 @@ index 627687a322..22adf7fcf9 100644
          cx.update(|cx| {
              let state = AppState::test(cx);
 diff --git a/crates/recent_projects/src/remote_servers.rs b/crates/recent_projects/src/remote_servers.rs
-index d0a010e5d8..c1385ddf36 100644
+index da25f9f558..115bce0fe9 100644
 --- a/crates/recent_projects/src/remote_servers.rs
 +++ b/crates/recent_projects/src/remote_servers.rs
-@@ -1602,15 +1602,18 @@ impl RemoteServerProjects {
+@@ -1606,15 +1606,18 @@ impl RemoteServerProjects {
                  return;
              }
          };
@@ -1566,7 +1566,7 @@ index d0a010e5d8..c1385ddf36 100644
          });
  
          let connection = connect(
-@@ -1678,15 +1681,18 @@ impl RemoteServerProjects {
+@@ -1682,15 +1685,18 @@ impl RemoteServerProjects {
              user: None,
          };
  
@@ -2321,7 +2321,7 @@ index 5705960c69..926ba79083 100644
          _cx: &mut AsyncApp,
      ) {
 diff --git a/crates/remote/src/transport/ssh.rs b/crates/remote/src/transport/ssh.rs
-index 1a271d9f58..91b388ba17 100644
+index 1693f5ebae..85798c73f8 100644
 --- a/crates/remote/src/transport/ssh.rs
 +++ b/crates/remote/src/transport/ssh.rs
 @@ -34,6 +34,7 @@ use std::{
@@ -2663,7 +2663,7 @@ index 1a271d9f58..91b388ba17 100644
      pub fn parse_command_line(input: &str) -> Result<Self> {
          let mut hostname: Option<String> = None;
          let mut username: Option<String> = None;
-@@ -2008,6 +2155,7 @@ impl SshConnectionOptions {
+@@ -2007,6 +2154,7 @@ impl SshConnectionOptions {
              nickname: None,
              upload_binary_over_ssh: false,
              connection_timeout: None,
@@ -2671,7 +2671,7 @@ index 1a271d9f58..91b388ba17 100644
          })
      }
  
-@@ -3398,4 +3546,125 @@ mod tests {
+@@ -3397,4 +3545,125 @@ mod tests {
              .stderr(Stdio::piped());
          Ok(command)
      }
@@ -2798,7 +2798,7 @@ index 1a271d9f58..91b388ba17 100644
 +    }
  }
 diff --git a/crates/remote_connection/src/remote_connection.rs b/crates/remote_connection/src/remote_connection.rs
-index 15645b9b9b..5ba0b84e0f 100644
+index c87ba6c533..0c1bacff26 100644
 --- a/crates/remote_connection/src/remote_connection.rs
 +++ b/crates/remote_connection/src/remote_connection.rs
 @@ -5,8 +5,8 @@ use askpass::EncryptedPassword;
@@ -2865,9 +2865,9 @@ index 15645b9b9b..5ba0b84e0f 100644
          cx.notify();
      }
  
-@@ -258,16 +281,19 @@ impl RemoteConnectionModal {
-                 (format!("mock-{}", options.id), None, false, false)
-             }
+@@ -260,16 +283,19 @@ impl RemoteConnectionModal {
+             #[allow(unreachable_patterns)]
+             _ => unreachable!(),
          };
 +        let modal_id = cx.entity_id();
          Self {
@@ -2887,7 +2887,7 @@ index 15645b9b9b..5ba0b84e0f 100644
              }),
              finished: false,
              paths,
-@@ -443,6 +469,7 @@ pub struct RemoteClientDelegate {
+@@ -445,6 +471,7 @@ pub struct RemoteClientDelegate {
      window: AnyWindowHandle,
      ui: WeakEntity<RemoteConnectionPrompt>,
      known_password: Option<EncryptedPassword>,
@@ -2895,7 +2895,7 @@ index 15645b9b9b..5ba0b84e0f 100644
  }
  
  impl RemoteClientDelegate {
-@@ -455,29 +482,79 @@ impl RemoteClientDelegate {
+@@ -457,29 +484,79 @@ impl RemoteClientDelegate {
              window,
              ui,
              known_password,
@@ -2983,7 +2983,7 @@ index 15645b9b9b..5ba0b84e0f 100644
          }
      }
  
-@@ -640,7 +717,7 @@ impl remote::RemoteClientDelegate for BackgroundRemoteClientDelegate {
+@@ -642,7 +719,7 @@ impl remote::RemoteClientDelegate for BackgroundRemoteClientDelegate {
      fn ask_password(
          &self,
          prompt: String,
@@ -2992,7 +2992,7 @@ index 15645b9b9b..5ba0b84e0f 100644
          _cancellation: oneshot::Receiver<()>,
          _cx: &mut AsyncApp,
      ) {
-@@ -648,6 +725,8 @@ impl remote::RemoteClientDelegate for BackgroundRemoteClientDelegate {
+@@ -650,6 +727,8 @@ impl remote::RemoteClientDelegate for BackgroundRemoteClientDelegate {
              "Pooled remote connection unexpectedly requires a password \
               (prompt: {prompt})"
          );
@@ -3001,7 +3001,7 @@ index 15645b9b9b..5ba0b84e0f 100644
      }
  
      fn set_status(&self, _status: Option<&str>, _cx: &mut AsyncApp) {}
-@@ -721,11 +800,7 @@ pub fn connect(
+@@ -723,11 +802,7 @@ pub fn connect(
      let (tx, mut rx) = oneshot::channel();
      ui.update(cx, |ui, _cx| ui.set_cancellation_tx(tx));
  
@@ -3014,7 +3014,7 @@ index 15645b9b9b..5ba0b84e0f 100644
  
      cx.spawn(async move |cx| {
          let connection = remote::connect(connection_options, delegate.clone(), cx);
-@@ -842,6 +917,63 @@ mod tests {
+@@ -844,6 +919,63 @@ mod tests {
          assert!(prompt.read_with(cx, |prompt, _| prompt.prompt.is_some()));
      }
  
@@ -3103,10 +3103,10 @@ index a0f8373b06..cfa034a1e2 100644
          self.active_modal.is_some()
      }
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index ef93a8e3cc..75b7a18de9 100644
+index 58d54b6993..5f287040cd 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -9147,6 +9147,10 @@ impl Workspace {
+@@ -9098,6 +9098,10 @@ impl Workspace {
          self.modal_layer.read(cx).active_modal()
      }
  
@@ -3118,10 +3118,10 @@ index ef93a8e3cc..75b7a18de9 100644
      /// it will be hidden. If a different modal is active, it will be replaced with the new one.
      /// If no modal is active, the new modal will be shown.
 diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
-index c20f4ab9dd..ec39e5bd05 100644
+index b9eb541d87..cc669e50d4 100644
 --- a/crates/zed/src/main.rs
 +++ b/crates/zed/src/main.rs
-@@ -1920,6 +1920,7 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1919,6 +1919,7 @@ pub(crate) async fn restore_or_create_workspace(
      let kvp = cx.update(|cx| KeyValueStore::global(cx));
      if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
          let mut error_count = 0;
@@ -3129,7 +3129,7 @@ index c20f4ab9dd..ec39e5bd05 100644
          for multi_workspace in multi_workspaces {
              let result = match &multi_workspace.active_workspace.location {
                  SerializedWorkspaceLocation::Local => {
-@@ -1929,12 +1930,6 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1928,12 +1929,6 @@ pub(crate) async fn restore_or_create_workspace(
                  }
                  SerializedWorkspaceLocation::Remote(connection_options) => {
                      let mut connection_options = connection_options.clone();
@@ -3142,7 +3142,7 @@ index c20f4ab9dd..ec39e5bd05 100644
  
                      let paths = multi_workspace
                          .active_workspace
-@@ -1945,6 +1940,15 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1944,6 +1939,15 @@ pub(crate) async fn restore_or_create_workspace(
                          .collect::<Vec<_>>();
                      let state = multi_workspace.state.clone();
                      async {
@@ -3158,7 +3158,7 @@ index c20f4ab9dd..ec39e5bd05 100644
                          let window = open_remote_project(
                              connection_options,
                              paths,
-@@ -1978,7 +1982,11 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1977,7 +1981,11 @@ pub(crate) async fn restore_or_create_workspace(
          }
  
          if error_count > 0 {
@@ -3172,7 +3172,7 @@ index c20f4ab9dd..ec39e5bd05 100644
              // Try to find an active workspace to show the toast
              let toast_shown = cx.update(|cx| show_toast_in_active_workspace(&message, cx));
 diff --git a/crates/zed/src/zed/open_listener.rs b/crates/zed/src/zed/open_listener.rs
-index 38360b0586..c6d542b594 100644
+index 5bd23af02d..1f113b3b6b 100644
 --- a/crates/zed/src/zed/open_listener.rs
 +++ b/crates/zed/src/zed/open_listener.rs
 @@ -949,11 +949,18 @@ async fn open_workspaces(

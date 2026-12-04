@@ -385,6 +385,10 @@
     ],
     [
       "agent_ui",
+      "test_database_with_the_upstream_delta_clones_history_opens_with_fork_migrations"
+    ],
+    [
+      "agent_ui",
       "test_empty_workspace_keeps_agent_toolbar_with_threads_in_panel"
     ],
     [
@@ -461,7 +465,15 @@
     ],
     [
       "agent_ui",
+      "test_restore_path_moves_delta_clones_with_the_folder_path"
+    ],
+    [
+      "agent_ui",
       "test_restore_path_write_retries_atomically_after_database_failure"
+    ],
+    [
+      "agent_ui",
+      "test_saving_without_delta_clones_clears_the_stored_clones"
     ],
     [
       "agent_ui",
@@ -482,6 +494,10 @@
     [
       "agent_ui",
       "test_terminal_daemon_locator_remains_immutable_in_cache_and_database"
+    ],
+    [
+      "agent_ui",
+      "test_terminal_database_with_the_upstream_delta_clones_history_opens_with_fork_migrations"
     ],
     [
       "agent_ui",
@@ -865,6 +881,10 @@
     ],
     [
       "sidebar",
+      "test_compact_hover_keeps_thread_and_terminal_rename_editors"
+    ],
+    [
+      "sidebar",
       "test_concurrent_legacy_restores_reserve_one_original_client_across_projects"
     ],
     [
@@ -1220,6 +1240,14 @@
       "test_worktree_restore_retries_after_partial_archive_removal"
     ],
     [
+      "sqlez",
+      "test_relocated_migration_runs_skipped_steps_once"
+    ],
+    [
+      "sqlez",
+      "test_relocation_requires_identical_sql_and_an_existing_column"
+    ],
+    [
       "terminal",
       "test_init_command_skips_exit_without_child_status"
     ],
@@ -1309,6 +1337,10 @@
     ],
     [
       "workspace",
+      "test_rekey_project_group_keeps_old_group_only_for_a_retained_workspace"
+    ],
+    [
+      "workspace",
       "test_remove_keeps_user_selection_during_local_fallback_open"
     ],
     [
@@ -1342,6 +1374,10 @@
     [
       "workspace",
       "test_remove_workspace_clears_session_binding"
+    ],
+    [
+      "workspace",
+      "test_replacing_the_active_workspace_leaves_one_group_for_the_same_project"
     ],
     [
       "workspace",

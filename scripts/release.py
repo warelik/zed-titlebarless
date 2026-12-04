@@ -1551,6 +1551,17 @@ def verified_policy_bundle(candidate, pr):
     return policy_bundle_proof(candidate, pr) is not None
 
 
+PRODUCT_IDENTITY_FIELDS = ("repository", "application_sha", "upstream_sha",
+                           "patchset_sha256", "recipe_sha256", "platform")
+
+
+def same_published_product(candidate, published_candidate):
+    return (isinstance(candidate, dict) and isinstance(published_candidate, dict)
+            and all(published_candidate.get(key) == candidate.get(key)
+                    and candidate.get(key) is not None
+                    for key in PRODUCT_IDENTITY_FIELDS))
+
+
 def check_shared_publication(repo, config, sha, upstream, patchset, *, allow_closed=False,
                              after_publication=False):
     reviewed = os.environ.get("REVIEW_CONFIG_SHA", config)
@@ -1567,6 +1578,7 @@ def check_shared_publication(repo, config, sha, upstream, patchset, *, allow_clo
         raise ValueError("Publication has no matching complete shared candidate identity")
     maintenance.load().candidate_identity(candidate)
     accepted = json.loads(os.environ["MAINTENANCE_BASELINE"])
+    published_candidate = None
     if is_initial_baseline_proof(accepted, repo):
         if after_publication:
             raw_release_id = os.environ.get("RELEASE_ID", "")
@@ -1601,9 +1613,15 @@ def check_shared_publication(repo, config, sha, upstream, patchset, *, allow_clo
         if native != accepted.get("variable"):
             raise ValueError("Accepted baseline changed after the exact-source review pair")
     else:
-        fresh, _, _ = accepted_baseline(repo)
+        fresh, published_candidate, _ = accepted_baseline(repo)
         if fresh != accepted:
             raise ValueError("Accepted baseline changed after the exact-source review pair")
+    if (not allow_closed and not after_publication
+            and os.environ.get("FORK_FINAL_CANDIDATE", None) == ""
+            and not os.environ.get("REPAIR_PR")
+            and not os.environ.get("RELEASE_ID")
+            and same_published_product(candidate, published_candidate)):
+        allow_closed = verified_policy_bundle(candidate, int(os.environ["CANDIDATE_PR"]))
     return _shared_pair_from_environment(candidate, accepted, allow_closed=allow_closed)
 
 
@@ -4649,7 +4667,11 @@ def prepare(app, *, shared=False):
                     "the application commit as its sole parent.\n\n" if shared else "")
                  + "Review-only PR: publication uses the exact application commit; no merge or live-editor changes.")})
     pr = pull["number"]
-    closed_bundle_reuse = bool(shared and verified_policy_bundle(shared_candidate, pr))
+    closed_bundle_reuse = bool(
+        shared and existing and not state and recovery_run is None
+        and accepted_value is not None
+        and same_published_product(shared_candidate, accepted_value.get("candidate"))
+        and verified_policy_bundle(shared_candidate, pr))
     if (pull["state"] == "closed" and pull["head"]["sha"] == full_sha
             and not closed_bundle_reuse):
         pull = api(f"repos/{repo}/pulls/{pr}", method="PATCH", data={"state": "open"})
