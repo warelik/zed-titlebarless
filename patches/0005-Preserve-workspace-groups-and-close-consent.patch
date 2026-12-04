@@ -200,7 +200,7 @@ index afaa96392b..f259696b95 100644
                              let path = path.clone();
                              let db = EditorDb::global(cx);
 diff --git a/crates/editor/src/items.rs b/crates/editor/src/items.rs
-index f5f2bb66b7..ca1bd07f63 100644
+index f5f2bb66b7..eedceccb48 100644
 --- a/crates/editor/src/items.rs
 +++ b/crates/editor/src/items.rs
 @@ -1,7 +1,7 @@
@@ -225,6 +225,15 @@ index f5f2bb66b7..ca1bd07f63 100644
  use git::status::GitSummary;
  use gpui::{
      AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font,
+@@ -24,7 +28,7 @@ use language::{
+     proto::serialize_anchor as serialize_text_anchor,
+ };
+ use lsp::DiagnosticSeverity;
+-use multi_buffer::{BufferOffset, MultiBufferOffset, MultiBufferRow, PathKey};
++use multi_buffer::{BufferOffset, MultiBufferOffset, MultiBufferRow, PathKey, ToOffset};
+ use project::{
+     File, Project, ProjectItem as _, ProjectPath,
+     git_store::GitStore,
 @@ -39,6 +43,7 @@ use std::{
      any::{Any, TypeId},
      borrow::Cow,
@@ -351,6 +360,7 @@ index f5f2bb66b7..ca1bd07f63 100644
 +    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
 +        let mut state = DefaultHasher::new();
 +        let multi_buffer = self.buffer.read(cx);
++        let snapshot = multi_buffer.snapshot(cx);
 +        if let Some(buffer) = multi_buffer.as_singleton() {
 +            true.hash(&mut state);
 +            buffer.entity_id().hash(&mut state);
@@ -382,11 +392,10 @@ index f5f2bb66b7..ca1bd07f63 100644
 +        } else {
 +            false.hash(&mut state);
 +            multi_buffer.is_dirty(cx).hash(&mut state);
-+            multi_buffer.non_text_state_update_count().hash(&mut state);
++            snapshot.non_text_state_update_count().hash(&mut state);
 +        }
 +        self.should_serialize_buffer().hash(&mut state);
 +        self.read_only.hash(&mut state);
-+        let snapshot = multi_buffer.snapshot(cx);
 +        self.display_map
 +            .read(cx)
 +            .live_folded_offset_ranges(&snapshot)
