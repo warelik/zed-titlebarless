@@ -2161,7 +2161,7 @@ index cfa034a1e2..84dfa9c103 100644
  
  impl Render for ModalLayer {
 diff --git a/crates/workspace/src/multi_workspace.rs b/crates/workspace/src/multi_workspace.rs
-index 8b9afecd3c..d45e61f3db 100644
+index 8b9afecd3c..e7cdf4ae42 100644
 --- a/crates/workspace/src/multi_workspace.rs
 +++ b/crates/workspace/src/multi_workspace.rs
 @@ -1,5 +1,7 @@
@@ -2721,7 +2721,7 @@ index 8b9afecd3c..d45e61f3db 100644
          self.activate(workspace.clone(), None, window, cx);
          workspace
      }
-@@ -1890,71 +2131,210 @@ impl MultiWorkspace {
+@@ -1890,71 +2131,212 @@ impl MultiWorkspace {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> Task<Result<bool>> {
@@ -2951,9 +2951,13 @@ index 8b9afecd3c..d45e61f3db 100644
 +                    let retained_group_keys: collections::HashSet<_> = this
                          .held
                          .iter()
-                         .filter(|held| held.pinned && !workspaces.contains(&held.workspace))
-                         .map(|held| held.workspace.read(cx).project_group_key(cx))
+-                        .filter(|held| held.pinned && !workspaces.contains(&held.workspace))
+-                        .map(|held| held.workspace.read(cx).project_group_key(cx))
 -                        .collect::<Vec<_>>();
++                        .filter(|held| held.pinned)
++                        .map(|held| &held.workspace)
++                        .filter(|workspace| !workspaces.contains(workspace))
++                        .map(|workspace| workspace.read(cx).project_group_key(cx))
 +                        .collect();
  
                      this.project_groups.retain(|group| {
@@ -2963,7 +2967,7 @@ index 8b9afecd3c..d45e61f3db 100644
                      });
                      cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
                  }
-@@ -1964,7 +2344,14 @@ impl MultiWorkspace {
+@@ -1964,7 +2346,14 @@ impl MultiWorkspace {
                          continue;
                      }
                      if this.held_index(workspace).is_some() {
@@ -2979,7 +2983,7 @@ index 8b9afecd3c..d45e61f3db 100644
                          removed_any = true;
                      }
                  }
-@@ -2013,15 +2400,16 @@ impl MultiWorkspace {
+@@ -2013,15 +2402,16 @@ impl MultiWorkspace {
                              cx.new(|cx| Workspace::new(None, project, app_state, window, cx))
                          });
  
@@ -3004,7 +3008,7 @@ index 8b9afecd3c..d45e61f3db 100644
                  }
  
                  if removed_any {
-@@ -2029,21 +2417,63 @@ impl MultiWorkspace {
+@@ -2029,21 +2419,63 @@ impl MultiWorkspace {
                      cx.notify();
                  }
  
@@ -3080,7 +3084,7 @@ index 8b9afecd3c..d45e61f3db 100644
                  .await?;
              }
  
-@@ -2059,14 +2489,9 @@ impl MultiWorkspace {
+@@ -2059,14 +2491,9 @@ impl MultiWorkspace {
          cx: &mut Context<Self>,
      ) -> Task<Result<Entity<Workspace>>> {
          if self.multi_workspace_enabled(cx) {

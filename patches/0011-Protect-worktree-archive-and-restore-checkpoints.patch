@@ -16897,7 +16897,7 @@ index 5f325fef89..99cf24e223 100644
              "terminal tab {ix} must return to single row when max_tab_rows = 1"
          );
 diff --git a/crates/workspace/src/multi_workspace.rs b/crates/workspace/src/multi_workspace.rs
-index 5f0cb84177..e7b7b18227 100644
+index 920ca4adfb..0b0115e1e9 100644
 --- a/crates/workspace/src/multi_workspace.rs
 +++ b/crates/workspace/src/multi_workspace.rs
 @@ -1024,7 +1024,7 @@ impl MultiWorkspace {
@@ -16966,7 +16966,7 @@ index 5f0cb84177..e7b7b18227 100644
          cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(old_active_workspace.entity_id()));
          old_active_workspace.update(cx, |workspace, _cx| workspace.clear_serialization_for_detach());
  
-@@ -2913,3 +2914,52 @@ impl Render for MultiWorkspace {
+@@ -2915,3 +2916,52 @@ impl Render for MultiWorkspace {
          )
      }
  }

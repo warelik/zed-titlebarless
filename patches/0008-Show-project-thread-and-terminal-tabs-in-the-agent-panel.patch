@@ -8760,7 +8760,7 @@ index 8cf8cdacd0..f3a083e05d 100644
              let has_top_spacer = top_spacer.is_some();
              let create_resize_handle = || {
 diff --git a/crates/workspace/src/multi_workspace.rs b/crates/workspace/src/multi_workspace.rs
-index d45e61f3db..5f0cb84177 100644
+index e7cdf4ae42..920ca4adfb 100644
 --- a/crates/workspace/src/multi_workspace.rs
 +++ b/crates/workspace/src/multi_workspace.rs
 @@ -168,6 +168,29 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
@@ -8955,7 +8955,7 @@ index d45e61f3db..5f0cb84177 100644
              let sidebar_focus_handle = self.sidebar.as_ref().map(|s| s.focus_handle(cx));
              workspace.update(cx, |workspace, _| {
                  workspace.set_sidebar_focus_handle(sidebar_focus_handle);
-@@ -2600,7 +2691,10 @@ impl Render for MultiWorkspace {
+@@ -2602,7 +2693,10 @@ impl Render for MultiWorkspace {
          let sidebar_side = self.sidebar_side(cx);
          let sidebar_on_right = sidebar_side == SidebarSide::Right;
  
