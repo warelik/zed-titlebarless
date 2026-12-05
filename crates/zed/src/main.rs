@@ -231,7 +231,8 @@ fn main() {
 
     // `zed --crash-handler` Makes zed operate in minidump crash handler mode
     if let Some(socket) = &args.crash_handler {
-        crashes::crash_server(socket.as_path(), paths::logs_dir().clone());
+        crashes::crash_server(socket.as_path(), args.crash_handler_logs_dir.clone()
+            .unwrap_or_else(|| paths::logs_dir().clone()));
         return;
     }
 
@@ -424,6 +425,7 @@ fn main() {
                 },
                 |pid| paths::temp_dir().join(format!("zed-crash-handler-{pid}")),
                 move |duration| background_executor.timer(duration),
+                paths::logs_dir().clone(),
             )),
         )
     } else {
@@ -1919,6 +1921,7 @@ pub(crate) async fn restore_or_create_workspace(
     let kvp = cx.update(|cx| KeyValueStore::global(cx));
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
         let mut error_count = 0;
+        let mut ssh_profile_error = None;
         for multi_workspace in multi_workspaces {
             let result = match &multi_workspace.active_workspace.location {
                 SerializedWorkspaceLocation::Local => {
@@ -1928,12 +1931,6 @@ pub(crate) async fn restore_or_create_workspace(
                 }
                 SerializedWorkspaceLocation::Remote(connection_options) => {
                     let mut connection_options = connection_options.clone();
-                    if let RemoteConnectionOptions::Ssh(options) = &mut connection_options {
-                        cx.update(|cx| {
-                            RemoteSettings::get_global(cx)
-                                .fill_connection_options_from_settings(options)
-                        });
-                    }
 
                     let paths = multi_workspace
                         .active_workspace
@@ -1944,6 +1941,15 @@ pub(crate) async fn restore_or_create_workspace(
                         .collect::<Vec<_>>();
                     let state = multi_workspace.state.clone();
                     async {
+                        if let RemoteConnectionOptions::Ssh(options) = &mut connection_options {
+                            cx.update(|cx| {
+                                RemoteSettings::get_global(cx)
+                                    .fill_persisted_workspace_ssh_options(options)
+                            })
+                            .inspect_err(|error| {
+                                ssh_profile_error.get_or_insert_with(|| error.to_string());
+                            })?;
+                        }
                         let window = open_remote_project(
                             connection_options,
                             paths,
@@ -1977,7 +1983,11 @@ pub(crate) async fn restore_or_create_workspace(
         }
 
         if error_count > 0 {
-            let message = restore_errors_message(error_count);
+            let mut message = restore_errors_message(error_count);
+            if let Some(error) = ssh_profile_error {
+                message.push(' ');
+                message.push_str(&error);
+            }
 
             // Try to find an active workspace to show the toast
             let toast_shown = cx.update(|cx| show_toast_in_active_workspace(&message, cx));
@@ -2222,6 +2232,8 @@ struct Args {
     /// process communicating over a socket.
     #[arg(long, hide = true)]
     crash_handler: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "crash_handler")]
+    crash_handler_logs_dir: Option<PathBuf>,
 
     /// Run zed in the foreground, only used on Windows, to match the behavior on macOS.
     #[arg(long)]

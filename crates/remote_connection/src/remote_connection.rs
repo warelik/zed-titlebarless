@@ -5,12 +5,14 @@ use askpass::EncryptedPassword;
 use auto_update::AutoUpdater;
 use futures::{FutureExt as _, channel::oneshot, select};
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, DismissEvent, Entity, EventEmitter, Focusable, FontFeatures,
-    ParentElement as _, Render, SharedString, Task, TextStyleRefinement, WeakEntity,
+    AnyWindowHandle, App, AsyncApp, DismissEvent, Entity, EntityId, EventEmitter, Focusable,
+    FontFeatures, ParentElement as _, Render, SharedString, Task, TextStyleRefinement, WeakEntity,
 };
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use release_channel::ReleaseChannel;
-use remote::{ConnectionIdentifier, RemoteClient, RemoteConnectionOptions, RemotePlatform};
+use remote::{
+    ConnectionIdentifier, RemoteClient, RemoteConnection, RemoteConnectionOptions, RemotePlatform,
+};
 use semver::Version;
 use settings::Settings;
 use theme_settings::ThemeSettings;
@@ -24,6 +26,7 @@ use workspace::{DismissDecision, ModalView, Workspace};
 pub struct RemoteConnectionPrompt {
     connection_string: SharedString,
     nickname: Option<SharedString>,
+    host_modal: Option<EntityId>,
     is_wsl: bool,
     is_devcontainer: bool,
     status_message: Option<SharedString>,
@@ -67,6 +70,7 @@ impl RemoteConnectionPrompt {
         Self {
             connection_string: connection_string.into(),
             nickname: nickname.map(|nickname| nickname.into()),
+            host_modal: None,
             is_wsl,
             is_devcontainer,
             editor,
@@ -77,6 +81,10 @@ impl RemoteConnectionPrompt {
             is_password_prompt: false,
             is_masked: true,
         }
+    }
+
+    pub fn set_host_modal(&mut self, modal_id: EntityId) {
+        self.host_modal = Some(modal_id);
     }
 
     pub fn set_cancellation_tx(&mut self, tx: oneshot::Sender<()>) {
@@ -107,7 +115,24 @@ impl RemoteConnectionPrompt {
             .ok();
         }));
         self.status_message.take();
-        window.focus(&self.editor.focus_handle(cx), cx);
+        let prompt_entity = cx.entity();
+        let host_modal = self.host_modal;
+        let is_displayed = window
+            .root::<workspace::MultiWorkspace>()
+            .flatten()
+            .is_none_or(|multi_workspace| {
+                let workspace = multi_workspace.read(cx).workspace().read(cx);
+                if let Some(host_modal) = host_modal {
+                    workspace.active_modal_entity_id(cx) == Some(host_modal)
+                } else {
+                    workspace
+                        .active_modal::<RemoteConnectionModal>(cx)
+                        .is_some_and(|modal| modal.read(cx).prompt == prompt_entity)
+                }
+            });
+        if is_displayed {
+            window.focus(&self.editor.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -260,16 +285,19 @@ impl RemoteConnectionModal {
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         };
+        let modal_id = cx.entity_id();
         Self {
             prompt: cx.new(|cx| {
-                RemoteConnectionPrompt::new(
+                let mut prompt = RemoteConnectionPrompt::new(
                     connection_string,
                     nickname,
                     is_wsl,
                     is_devcontainer,
                     window,
                     cx,
-                )
+                );
+                prompt.set_host_modal(modal_id);
+                prompt
             }),
             finished: false,
             paths,
@@ -445,6 +473,7 @@ pub struct RemoteClientDelegate {
     window: AnyWindowHandle,
     ui: WeakEntity<RemoteConnectionPrompt>,
     known_password: Option<EncryptedPassword>,
+    reconnect_origin: Option<gpui::EntityId>,
 }
 
 impl RemoteClientDelegate {
@@ -457,7 +486,13 @@ impl RemoteClientDelegate {
             window,
             ui,
             known_password,
+            reconnect_origin: None,
         }
+    }
+
+    pub fn with_reconnect_origin(mut self, reconnect_origin: Option<gpui::EntityId>) -> Self {
+        self.reconnect_origin = reconnect_origin;
+        self
     }
 }
 
@@ -465,21 +500,65 @@ impl remote::RemoteClientDelegate for RemoteClientDelegate {
     fn ask_password(
         &self,
         prompt: String,
-        tx: oneshot::Sender<EncryptedPassword>,
+        tx: oneshot::Sender<Result<EncryptedPassword, askpass::AskPassCancelReason>>,
         cancellation: oneshot::Receiver<()>,
         cx: &mut AsyncApp,
     ) {
         let mut known_password = self.known_password.clone();
         if let Some(password) = known_password.take() {
-            tx.send(password).ok();
-        } else {
-            self.window
-                .update(cx, |_, window, cx| {
-                    self.ui.update(cx, |modal, cx| {
-                        modal.set_prompt(prompt, tx, cancellation, window, cx);
-                    })
-                })
+            tx.send(Ok(password)).ok();
+            return;
+        }
+
+        let Some(ui) = self.ui.upgrade() else {
+            log::warn!(
+                "SSH password requested during background reconnect, but interactive prompt is unavailable"
+            );
+            tx.send(Err(askpass::AskPassCancelReason::PromptUnavailable))
                 .ok();
+            return;
+        };
+
+        let (modal_tx, modal_rx) = oneshot::channel();
+        let prompt_result = self.window.update(cx, |_, window, cx| {
+            let switched_workspace = self.reconnect_origin.is_some_and(|origin| {
+                window
+                    .root::<workspace::MultiWorkspace>()
+                    .flatten()
+                    .is_some_and(|multi_workspace| {
+                        multi_workspace.read(cx).workspace().entity_id() != origin
+                    })
+            });
+            if switched_workspace {
+                return false;
+            }
+            ui.update(cx, |modal, cx| {
+                modal.set_prompt(prompt, modal_tx, cancellation, window, cx);
+            });
+            true
+        });
+
+        match prompt_result {
+            Ok(true) => {
+                cx.spawn(async move |_cx| {
+                    let result = modal_rx
+                        .await
+                        .map_err(|_| askpass::AskPassCancelReason::CancelledByUser);
+                    tx.send(result).ok();
+                })
+                .detach();
+            }
+            Ok(false) => {
+                tx.send(Err(askpass::AskPassCancelReason::CancelledByUser))
+                    .ok();
+            }
+            Err(_) => {
+                log::warn!(
+                    "SSH password requested during background reconnect, but interactive prompt window is unavailable"
+                );
+                tx.send(Err(askpass::AskPassCancelReason::PromptUnavailable))
+                    .ok();
+            }
         }
     }
 
@@ -554,7 +633,7 @@ impl RemoteClientDelegate {
 /// Shows a [`RemoteConnectionModal`] on the given workspace and establishes
 /// a remote connection. This is a convenience wrapper around
 /// [`RemoteConnectionModal`] and [`connect`] suitable for use as the
-/// `connect_remote` callback in [`MultiWorkspace::find_or_create_workspace`].
+/// `connect_remote` callback in [`workspace::MultiWorkspace::find_or_create_workspace`].
 ///
 /// When the global connection pool already has a live connection for the
 /// given options, the modal is skipped entirely and the connection is
@@ -565,27 +644,56 @@ pub fn connect_with_modal(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<Option<Entity<RemoteClient>>>> {
-    if remote::has_active_connection(&connection_options, cx) {
-        return connect_reusing_pool(connection_options, cx);
+    connect_with_modal_scoped(workspace, connection_options, window, cx).0
+}
+
+/// Returns the connection task and the ID of the dialog, if this call opened one.
+/// A pooled connection does not open a dialog. An existing remote dialog is left alone.
+pub fn connect_with_modal_scoped(
+    workspace: &Entity<Workspace>,
+    connection_options: RemoteConnectionOptions,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Task<Result<Option<Entity<RemoteClient>>>>, Option<EntityId>) {
+    if let Some(connection) = remote::active_connection(&connection_options, cx) {
+        return (connect_reusing_pool(connection, cx), None);
+    }
+    if let Some(connection) = remote::active_connection_for_options(&connection_options, cx) {
+        return (
+            connect_reusing_pool_with_options(connection, Some(connection_options), cx),
+            None,
+        );
     }
 
     workspace.update(cx, |workspace, cx| {
+        if workspace.active_modal::<RemoteConnectionModal>(cx).is_some() {
+            return (
+                Task::ready(Err(anyhow::anyhow!(
+                    "Another remote connection dialog is already open"
+                ))),
+                None,
+            );
+        }
         workspace.toggle_modal(window, cx, |window, cx| {
             RemoteConnectionModal::new(&connection_options, Vec::new(), window, cx)
         });
         let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx) else {
-            return Task::ready(Err(anyhow::anyhow!(
-                "Failed to open remote connection dialog"
-            )));
+            return (
+                Task::ready(Err(anyhow::anyhow!(
+                    "Failed to open remote connection dialog"
+                ))),
+                None,
+            );
         };
         let prompt = modal.read(cx).prompt.clone();
-        connect(
+        let task = connect(
             ConnectionIdentifier::setup(),
             connection_options,
             prompt,
             window,
             cx,
-        )
+        );
+        (task, Some(modal.entity_id()))
     })
 }
 
@@ -606,23 +714,45 @@ pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::As
         .ok();
 }
 
-/// Creates a [`RemoteClient`] by reusing an existing connection from the
-/// global pool. No interactive UI is shown. This should only be called
-/// when [`remote::has_active_connection`] returns `true`.
+/// Dismisses the dialog opened by a specific connection attempt, if it is still active.
+pub fn dismiss_owned_connection_modal(
+    workspace: &Entity<Workspace>,
+    modal_id: EntityId,
+    cx: &mut gpui::AsyncWindowContext,
+) {
+    workspace
+        .update_in(cx, |workspace, _window, cx| {
+            if let Some(modal) = workspace.active_modal::<RemoteConnectionModal>(cx)
+                && modal.entity_id() == modal_id
+            {
+                modal.update(cx, |modal, cx| modal.finished(cx));
+            }
+        })
+        .ok();
+}
+
+/// Creates a [`RemoteClient`] with a live pooled transport without showing interactive UI.
 pub fn connect_reusing_pool(
-    connection_options: RemoteConnectionOptions,
+    connection: Arc<dyn RemoteConnection>,
+    cx: &mut App,
+) -> Task<Result<Option<Entity<RemoteClient>>>> {
+    connect_reusing_pool_with_options(connection, None, cx)
+}
+
+pub fn connect_reusing_pool_with_options(
+    connection: Arc<dyn RemoteConnection>,
+    connection_options: Option<RemoteConnectionOptions>,
     cx: &mut App,
 ) -> Task<Result<Option<Entity<RemoteClient>>>> {
     let delegate: Arc<dyn remote::RemoteClientDelegate> = Arc::new(BackgroundRemoteClientDelegate);
 
     cx.spawn(async move |cx| {
-        let connection = remote::connect(connection_options, delegate.clone(), cx).await?;
-
         let (_cancel_guard, cancel_rx) = oneshot::channel::<()>();
         cx.update(|cx| {
-            RemoteClient::new(
+            RemoteClient::new_with_connection_options(
                 ConnectionIdentifier::setup(),
                 connection,
+                connection_options,
                 cancel_rx,
                 delegate,
                 cx,
@@ -642,7 +772,7 @@ impl remote::RemoteClientDelegate for BackgroundRemoteClientDelegate {
     fn ask_password(
         &self,
         prompt: String,
-        _tx: oneshot::Sender<EncryptedPassword>,
+        tx: oneshot::Sender<Result<EncryptedPassword, askpass::AskPassCancelReason>>,
         _cancellation: oneshot::Receiver<()>,
         _cx: &mut AsyncApp,
     ) {
@@ -650,6 +780,8 @@ impl remote::RemoteClientDelegate for BackgroundRemoteClientDelegate {
             "Pooled remote connection unexpectedly requires a password \
              (prompt: {prompt})"
         );
+        tx.send(Err(askpass::AskPassCancelReason::PromptUnavailable))
+            .ok();
     }
 
     fn set_status(&self, _status: Option<&str>, _cx: &mut AsyncApp) {}
@@ -723,11 +855,7 @@ pub fn connect(
     let (tx, mut rx) = oneshot::channel();
     ui.update(cx, |ui, _cx| ui.set_cancellation_tx(tx));
 
-    let delegate = Arc::new(RemoteClientDelegate {
-        window,
-        ui: ui.downgrade(),
-        known_password,
-    });
+    let delegate = Arc::new(RemoteClientDelegate::new(window, ui.downgrade(), known_password));
 
     cx.spawn(async move |cx| {
         let connection = remote::connect(connection_options, delegate.clone(), cx);
@@ -842,6 +970,63 @@ mod tests {
         cx.run_until_parked();
 
         assert!(prompt.read_with(cx, |prompt, _| prompt.prompt.is_some()));
+    }
+
+    #[gpui::test]
+    async fn dropped_prompt_ui_answers_prompt_unavailable(cx: &mut TestAppContext) {
+        initialize_test(cx);
+
+        let window = cx.add_window(|window, cx| Editor::single_line(window, cx));
+        let prompt = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    RemoteConnectionPrompt::new(
+                        "example.com".to_string(),
+                        None,
+                        false,
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("test window should remain open");
+        let prompt_weak = prompt.downgrade();
+        drop(prompt);
+
+        let delegate = RemoteClientDelegate::new(window.into(), prompt_weak, None);
+        let (response_sender, response_receiver) = oneshot::channel();
+        let (_cancellation_sender, cancellation_receiver) = oneshot::channel();
+        remote::RemoteClientDelegate::ask_password(
+            &delegate,
+            "Password:".to_string(),
+            response_sender,
+            cancellation_receiver,
+            &mut cx.to_async(),
+        );
+
+        assert!(matches!(
+            response_receiver.await,
+            Ok(Err(askpass::AskPassCancelReason::PromptUnavailable))
+        ));
+    }
+
+    #[gpui::test]
+    async fn background_delegate_answers_prompt_unavailable(cx: &mut TestAppContext) {
+        let (response_sender, response_receiver) = oneshot::channel();
+        let (_cancellation_sender, cancellation_receiver) = oneshot::channel();
+        remote::RemoteClientDelegate::ask_password(
+            &BackgroundRemoteClientDelegate,
+            "Password:".to_string(),
+            response_sender,
+            cancellation_receiver,
+            &mut cx.to_async(),
+        );
+
+        assert!(matches!(
+            response_receiver.await,
+            Ok(Err(askpass::AskPassCancelReason::PromptUnavailable))
+        ));
     }
 
     fn initialize_test(cx: &mut TestAppContext) {

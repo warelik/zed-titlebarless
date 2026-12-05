@@ -53,7 +53,8 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use util::paths::{PathStyle, RemotePathBuf};
@@ -72,6 +73,9 @@ pub struct MockRemoteConnection {
     message_interceptors: parking_lot::Mutex<Option<MessageInterceptors>>,
     path_style: parking_lot::Mutex<PathStyle>,
     reported_options: parking_lot::Mutex<Option<RemoteConnectionOptions>>,
+    run_git_locally: AtomicBool,
+    git_program: parking_lot::Mutex<Option<String>>,
+    killed: AtomicBool,
     pub(crate) proxy_tx: parking_lot::Mutex<
         Option<
             mpsc::UnboundedSender<(
@@ -114,6 +118,7 @@ unsafe impl Sync for SendableCx {}
 #[derive(Default)]
 pub struct MockConnectionRegistry {
     pending: HashMap<u64, (oneshot::Receiver<()>, Arc<MockRemoteConnection>)>,
+    connected: HashMap<u64, Weak<MockRemoteConnection>>,
 }
 
 impl Global for MockConnectionRegistry {}
@@ -125,6 +130,7 @@ impl MockConnectionRegistry {
         opts: &MockConnectionOptions,
     ) -> Option<impl Future<Output = Arc<MockRemoteConnection>> + use<>> {
         let (guard, con) = self.pending.remove(&opts.id)?;
+        self.connected.insert(opts.id, Arc::downgrade(&con));
         Some(async move {
             _ = guard.await;
             con
@@ -150,9 +156,35 @@ impl MockConnection {
         });
     }
 
+    /// Selects the executable used for local mock Git commands.
+    pub fn set_git_program(
+        options: &RemoteConnectionOptions,
+        program: Option<String>,
+        cx: &mut App,
+    ) {
+        let RemoteConnectionOptions::Mock(options) = options else {
+            panic!("this requires a mock connection");
+        };
+        let registry = cx.global::<MockConnectionRegistry>();
+        let connection = registry
+            .pending
+            .get(&options.id)
+            .map(|(_, connection)| connection.clone())
+            .or_else(|| registry.connected.get(&options.id).and_then(Weak::upgrade))
+            .expect("the mock connection must exist before setting its Git program");
+        *connection.git_program.lock() = program;
+    }
+
     /// Makes the connection report `path_style`, as a connection to a host of another OS would.
     pub fn set_path_style(options: &RemoteConnectionOptions, path_style: PathStyle, cx: &mut App) {
         *Self::pending(options, cx).path_style.lock() = path_style;
+    }
+
+    /// Runs Git commands on the test host when the mock server uses real repositories.
+    pub fn run_git_locally(options: &RemoteConnectionOptions, cx: &mut App) {
+        Self::pending(options, cx)
+            .run_git_locally
+            .store(true, Ordering::Relaxed);
     }
 
     /// Makes the connection report `reported` as its options, as a real connection reports the
@@ -229,6 +261,9 @@ impl MockConnection {
             message_interceptors: parking_lot::Mutex::new(None),
             path_style: parking_lot::Mutex::new(PathStyle::local()),
             reported_options: parking_lot::Mutex::new(None),
+            run_git_locally: AtomicBool::new(false),
+            git_program: parking_lot::Mutex::new(None),
+            killed: AtomicBool::new(false),
             proxy_tx: Default::default(),
             proxy_exit_code: Default::default(),
         });
@@ -236,9 +271,11 @@ impl MockConnection {
         let (tx, rx) = oneshot::channel();
 
         client_cx.update(|cx| {
-            cx.default_global::<MockConnectionRegistry>()
-                .pending
-                .insert(opts.id, (rx, connection));
+            let registry = cx.default_global::<MockConnectionRegistry>();
+            if let Some(previous) = registry.connected.remove(&opts.id).and_then(|weak| weak.upgrade()) {
+                previous.killed.store(true, Ordering::SeqCst);
+            }
+            registry.pending.insert(opts.id, (rx, connection));
         });
 
         (server_client.into(), tx)
@@ -254,11 +291,12 @@ struct MessageInterceptors {
 #[async_trait(?Send)]
 impl RemoteConnection for MockRemoteConnection {
     async fn kill(&self) -> Result<()> {
+        self.killed.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     fn has_been_killed(&self) -> bool {
-        false
+        self.killed.load(Ordering::SeqCst)
     }
 
     fn build_command(
@@ -266,10 +304,21 @@ impl RemoteConnection for MockRemoteConnection {
         program: Option<String>,
         args: &[String],
         env: &HashMap<String, String>,
-        _working_dir: Option<String>,
-        _port_forward: Option<(u16, String, u16)>,
+        working_dir: Option<String>,
+        port_forward: Option<(u16, String, u16)>,
         interactive: Interactive,
     ) -> Result<CommandTemplate> {
+        if self.run_git_locally.load(Ordering::Relaxed) && program.as_deref() == Some("git") {
+            anyhow::ensure!(
+                working_dir.is_none() && port_forward.is_none() && interactive == Interactive::No,
+                "mock Git only supports direct noninteractive commands"
+            );
+            return Ok(CommandTemplate {
+                program: self.git_program.lock().clone().unwrap_or_else(|| "git".into()),
+                args: args.to_vec(),
+                env: env.clone(),
+            });
+        }
         let shell_program = program.unwrap_or_else(|| "sh".to_string());
         let mut shell_args = Vec::new();
         match interactive {
@@ -526,7 +575,9 @@ impl RemoteClientDelegate for MockDelegate {
     fn ask_password(
         &self,
         _prompt: String,
-        _sender: futures::channel::oneshot::Sender<askpass::EncryptedPassword>,
+        _sender: futures::channel::oneshot::Sender<
+            Result<askpass::EncryptedPassword, askpass::AskPassCancelReason>,
+        >,
         _cancellation: futures::channel::oneshot::Receiver<()>,
         _cx: &mut AsyncApp,
     ) {

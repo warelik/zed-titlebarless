@@ -3,7 +3,7 @@ use crate::stash::GitStash;
 use crate::status::{
     DiffTreeType, FileStatus, GitStatus, StatusCode, TrackedStatus, TreeDiff, TreeDiffStatus,
 };
-use crate::{Oid, RunHook, SHA256_HEX_LENGTH, SHORT_SHA_LENGTH};
+use crate::{Oid, RunHook, SHA1_HEX_LENGTH, SHA256_HEX_LENGTH, SHORT_SHA_LENGTH};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_channel::Sender;
 use collections::HashMap;
@@ -24,11 +24,11 @@ use text::LineEnding;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
 use std::process::{ExitStatus, Output};
 use std::str::FromStr;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use std::{
     cmp::Ordering,
     path::{Path, PathBuf},
@@ -45,6 +45,256 @@ use uuid::Uuid;
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
+
+/// Returns the safety options applied to internal Git commands.
+///
+/// Remote callers must pass `false` when repository trust is not available to
+/// the caller. This keeps direct remote commands aligned with `GitBinary`.
+pub fn git_command_options(is_trusted: bool) -> impl Iterator<Item = &'static str> {
+    const COMMON: &[&str] = &[
+        // Fsmonitor hooks can execute commands from repository configuration.
+        "-c",
+        "core.fsmonitor=false",
+        // Prepended signature lines would corrupt our --format parsers.
+        "-c",
+        "log.showSignature=false",
+        "--no-optional-locks",
+        "--no-pager",
+    ];
+    const UNTRUSTED: &[&str] = &[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.sshCommand=ssh",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "diff.external=",
+    ];
+    let untrusted: &[&str] = if is_trusted { &[] } else { UNTRUSTED };
+    COMMON.iter().chain(untrusted).copied()
+}
+
+/// Verifies an absent ref without following symbolic references.
+pub async fn verify_git_ref_absent(
+    mut command: util::command::Command,
+    ref_name: &str,
+    oid_length: usize,
+) -> Result<bool> {
+    anyhow::ensure!(!ref_name.contains('\0'), "invalid reference name");
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("update-ref has no stdin")?;
+    let input = format!("verify {ref_name}\0{}\0", "0".repeat(oid_length));
+    let (output, sent) = futures::join!(child.output(), async move {
+        stdin.write_all(input.as_bytes()).await
+    });
+    sent.context("could not send reference verification to Git")?;
+    Ok(output?.status.success())
+}
+
+/// Only a queued archive job can be abandoned without waiting for Git.
+#[derive(Clone, Default)]
+pub struct ArchiveJobStartGate(Arc<AtomicU8>);
+
+impl ArchiveJobStartGate {
+    const QUEUED: u8 = 0;
+    const STARTED: u8 = 1;
+    const ABORTED: u8 = 2;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn try_start(&self) -> bool {
+        self.transition(Self::STARTED)
+    }
+
+    pub fn try_abort(&self) -> bool {
+        self.transition(Self::ABORTED)
+    }
+
+    fn transition(&self, next: u8) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        self.0.compare_exchange(Self::QUEUED, next, AcqRel, Acquire).is_ok()
+    }
+}
+
+static ARCHIVE_GIT_COMMAND_TIMEOUT_MS: AtomicU64 = AtomicU64::new(30_000);
+
+pub fn archive_git_command_timeout() -> Duration {
+    Duration::from_millis(
+        ARCHIVE_GIT_COMMAND_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct ArchiveGitTimeoutGuard {
+    previous_ms: u64,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ArchiveGitTimeoutGuard {
+    fn drop(&mut self) {
+        ARCHIVE_GIT_COMMAND_TIMEOUT_MS.store(self.previous_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_archive_git_command_timeout_for_test(timeout: Duration) -> ArchiveGitTimeoutGuard {
+    let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+    let previous_ms = ARCHIVE_GIT_COMMAND_TIMEOUT_MS.swap(timeout_ms, std::sync::atomic::Ordering::Relaxed);
+    ArchiveGitTimeoutGuard { previous_ms }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static ARCHIVE_GIT_BINARY_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct ArchiveGitBinaryGuard {
+    previous: Option<PathBuf>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ArchiveGitBinaryGuard {
+    fn drop(&mut self) {
+        *ARCHIVE_GIT_BINARY_OVERRIDE.lock() = self.previous.take();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_archive_git_binary_for_test(path: Option<PathBuf>) -> ArchiveGitBinaryGuard {
+    let previous = std::mem::replace(&mut *ARCHIVE_GIT_BINARY_OVERRIDE.lock(), path);
+    ArchiveGitBinaryGuard { previous }
+}
+
+fn archive_git_timeout_error() -> anyhow::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "git operation timed out").into()
+}
+
+fn archive_git_timed_out(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+}
+
+#[doc(hidden)]
+pub async fn with_archive_git_read_deadline<T>(
+    executor: &BackgroundExecutor,
+    deadline: Instant,
+    cancel: Option<async_channel::Receiver<()>>,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(archive_git_timeout_error());
+    }
+    let timeout = executor.timer(remaining).fuse();
+    let canceled = async move {
+        if let Some(cancel) = cancel {
+            let _ = cancel.recv().await;
+        } else {
+            futures::future::pending::<()>().await;
+        }
+    }
+    .fuse();
+    let read = read.fuse();
+    futures::pin_mut!(timeout, canceled, read);
+    select_biased! {
+        _ = timeout => Err(archive_git_timeout_error()),
+        _ = canceled => Err(anyhow!("worktree restoration was canceled")),
+        result = read => {
+            if Instant::now() >= deadline {
+                Err(archive_git_timeout_error())
+            } else {
+                result
+            }
+        },
+    }
+}
+
+async fn run_command_to_output(
+    mut command: util::command::Command,
+    input: Option<&[u8]>,
+) -> Result<Output> {
+    let mut child = command
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().context("git command has no stdin")?;
+        let (output, sent) = futures::join!(child.output(), async move {
+            stdin.write_all(input).await
+        });
+        let output = output?;
+        if output.status.success() {
+            sent.context("could not send input to Git")?;
+        }
+        Ok(output)
+    } else {
+        Ok(child.output().await?)
+    }
+}
+
+async fn run_bounded_git_command(executor: &BackgroundExecutor, command: util::command::Command) -> Result<Output> {
+    run_bounded_git_command_with_input(executor, command, None).await
+}
+
+async fn run_bounded_git_command_with_input(
+    executor: &BackgroundExecutor,
+    command: util::command::Command,
+    input: Option<&[u8]>,
+) -> Result<Output> {
+    let output = run_command_to_output(command, input).fuse();
+    let timeout = executor.timer(archive_git_command_timeout()).fuse();
+    futures::pin_mut!(output, timeout);
+    select_biased! {
+        result = output => result,
+        _ = timeout => Err(archive_git_timeout_error()),
+    }
+}
+
+async fn run_cancelable_git_command(
+    executor: &BackgroundExecutor,
+    cancel: &async_channel::Receiver<()>,
+    command: util::command::Command,
+) -> Result<Output> {
+    anyhow::ensure!(!cancel.is_closed(), "worktree restoration was canceled");
+    let output = run_bounded_git_command(executor, command).fuse();
+    let canceled = cancel.recv().fuse();
+    futures::pin_mut!(output, canceled);
+    select_biased! {
+        _ = canceled => Err(anyhow!("worktree restoration was canceled")),
+        result = output => result,
+    }
+}
+
+fn git_stdout(output: Output) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        output.status.success(),
+        GitBinaryCommandError {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            status: output.status,
+        }
+    );
+    Ok(output.stdout)
+}
+
+fn git_text(output: Output) -> Result<String> {
+    let mut stdout = String::from_utf8(git_stdout(output)?)?;
+    if stdout.ends_with(['\r', '\n']) {
+        stdout.truncate(stdout.trim_end_matches(['\r', '\n']).len());
+    }
+    Ok(stdout)
+}
 
 /// Format string used in graph log to get initial data for the git graph
 /// %H - Full commit hash
@@ -91,9 +341,33 @@ fn linked_worktree_git_dir(worktree_path: &Path) -> Result<PathBuf> {
     Ok(worktree_path.join(git_dir))
 }
 
+fn read_worktree_created_at(worktree_path: &Path) -> Result<Option<SystemTime>> {
+    match std::fs::metadata(worktree_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to stat {}", worktree_path.display()));
+        }
+        Ok(_) => {}
+    }
+    let git_dir = linked_worktree_git_dir(worktree_path)?;
+    let metadata = std::fs::metadata(&git_dir)
+        .with_context(|| format!("failed to stat {}", git_dir.display()))?;
+    let created_at = metadata
+        .created()
+        .with_context(|| format!("creation time unavailable for {}", git_dir.display()))?;
+    Ok(Some(created_at))
+}
+
 fn normalize_git_metadata_path(path: PathBuf) -> Result<PathBuf> {
     paths::normalize_lexically(&path)
         .map_err(|_| anyhow!("git metadata path escapes its filesystem root: {path:?}"))
+}
+
+fn canonicalize_git_index_path(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().context("Git index path has no parent")?;
+    let name = path.file_name().context("Git index path has no filename")?;
+    Ok(std::fs::canonicalize(parent)?.join(name))
 }
 
 /// Commit data needed for the git graph visualization.
@@ -275,6 +549,13 @@ pub struct Worktree {
     pub is_bare: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct ArchiveCheckpoint {
+    pub head_sha: String,
+    pub staged_sha: String,
+    pub unstaged_sha: String,
+}
+
 /// Describes how a new worktree should choose or create its checked-out HEAD.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum CreateWorktreeTarget {
@@ -372,16 +653,19 @@ pub fn parse_worktrees_from_str<T: AsRef<str>>(
         let mut is_bare = false;
 
         for line in entry.lines() {
-            let line = line.trim();
+            // Keep trailing spaces in worktree paths: they are valid path
+            // characters. Other porcelain fields still accept surrounding
+            // whitespace.
+            let line = line.trim_start();
             if line.is_empty() {
                 continue;
             }
             if let Some(rest) = line.strip_prefix("worktree ") {
                 path = Some(rest.to_string());
             } else if let Some(rest) = line.strip_prefix("HEAD ") {
-                sha = Some(rest.to_string());
+                sha = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("branch ") {
-                ref_name = Some(rest.to_string());
+                ref_name = Some(rest.trim().to_string());
             } else if line == "bare" {
                 is_bare = true;
             }
@@ -403,6 +687,80 @@ pub fn parse_worktrees_from_str<T: AsRef<str>>(
     }
 
     worktrees
+}
+
+fn is_full_git_oid(sha: &str) -> bool {
+    matches!(sha.len(), SHA1_HEX_LENGTH | SHA256_HEX_LENGTH)
+        && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Parses `git worktree list --porcelain -z` for archive occupancy checks.
+/// Keeps the record order; the caller identifies the main checkout for its host.
+pub fn parse_archive_worktrees(raw: &[u8]) -> Result<Vec<Worktree>> {
+    anyhow::ensure!(raw.ends_with(b"\0\0"), "incomplete Git worktree list");
+    let mut fields = raw[..raw.len() - 1].split(|byte| *byte == 0);
+    let mut worktrees = Vec::new();
+    while let Some(field) = fields.next() {
+        let path = field
+            .strip_prefix(b"worktree ")
+            .filter(|path| !path.is_empty())
+            .context("missing path in Git worktree record")?;
+        let path = PathBuf::from(std::str::from_utf8(path)?);
+        let mut sha = None;
+        let mut ref_name = None;
+        let mut is_bare = false;
+        let mut detached = false;
+        let mut locked = false;
+        let mut prunable = false;
+        for field in fields.by_ref() {
+            if field.is_empty() {
+                break;
+            } else if let Some(head) = field.strip_prefix(b"HEAD ")
+                && sha.is_none()
+            {
+                let head = std::str::from_utf8(head)?;
+                anyhow::ensure!(
+                    is_full_git_oid(head),
+                    "invalid HEAD in Git worktree record"
+                );
+                sha = Some(head);
+            } else if let Some(branch) = field.strip_prefix(b"branch ")
+                && ref_name.is_none()
+                && !branch.is_empty()
+            {
+                ref_name = Some(std::str::from_utf8(branch)?);
+            } else if field == b"bare" && !is_bare {
+                is_bare = true;
+            } else if field == b"detached" && !detached {
+                detached = true;
+            } else if (field == b"locked" || field.starts_with(b"locked ")) && !locked {
+                locked = true;
+            } else if (field == b"prunable" || field.starts_with(b"prunable ")) && !prunable {
+                prunable = true;
+            } else {
+                bail!("unexpected or duplicate field in Git worktree record");
+            }
+        }
+        if is_bare {
+            anyhow::ensure!(
+                worktrees.is_empty() && sha.is_none() && ref_name.is_none() && !detached,
+                "invalid bare Git worktree record"
+            );
+        } else {
+            anyhow::ensure!(
+                sha.is_some() && (ref_name.is_some() != detached),
+                "incomplete Git worktree record"
+            );
+        }
+        worktrees.push(Worktree {
+            path,
+            ref_name: ref_name.map(Into::into),
+            sha: sha.unwrap_or_default().into(),
+            is_main: false,
+            is_bare,
+        });
+    }
+    Ok(worktrees)
 }
 
 fn main_worktree_index(raw_worktrees: &str, worktrees: &[Worktree]) -> Option<usize> {
@@ -879,6 +1237,12 @@ pub trait GitRepository: Send + Sync {
         path: PathBuf,
     ) -> BoxFuture<'_, Result<()>>;
 
+    fn create_archive_worktree_detached(
+        &self,
+        path: PathBuf,
+        commit: String,
+    ) -> BoxFuture<'_, Result<()>>;
+
     fn checkout_branch_in_worktree(
         &self,
         branch_name: String,
@@ -1060,9 +1424,45 @@ pub trait GitRepository: Send + Sync {
         path_prefixes: &[RepoPath],
     ) -> BoxFuture<'static, Result<crate::status::GitDiffStat>>;
 
-    /// Creates two detached commits capturing the current staged and unstaged
-    /// state without moving any branch. Returns (staged_sha, unstaged_sha).
-    fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>>;
+    fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
+        async move {
+            let checkpoint = self.capture_archive_checkpoint().await?;
+            Ok((checkpoint.staged_sha, checkpoint.unstaged_sha))
+        }
+        .boxed()
+    }
+
+    /// Lists registered worktrees within the archive operation's deadline.
+    fn archive_worktrees(
+        &self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<Vec<Worktree>>>;
+
+    /// Resolves HEAD without suppressing errors or exceeding the archive deadline.
+    fn archive_head_sha(
+        &self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<String>>;
+
+    /// Reads linked-worktree creation time; only a missing checkout returns None.
+    fn archive_worktree_created_at(
+        &self,
+        deadline: Instant,
+        worktree_path: PathBuf,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>>;
+
+    /// Creates two detached commits capturing the index and worktree at HEAD.
+    fn capture_archive_checkpoint(&self) -> BoxFuture<'_, Result<ArchiveCheckpoint>>;
+
+    /// Checks that a linked worktree still matches the checkpoint and can be
+    /// removed without deleting ignored data or a nested repository.
+    fn worktree_matches_archive_checkpoint(
+        &self,
+        path: PathBuf,
+        checkpoint: ArchiveCheckpoint,
+    ) -> BoxFuture<'_, Result<bool>>;
 
     /// Restores the working directory and index from archive checkpoint SHAs.
     /// Assumes HEAD is already at the correct commit (original_commit_hash).
@@ -1073,6 +1473,13 @@ pub trait GitRepository: Send + Sync {
         staged_sha: String,
         unstaged_sha: String,
     ) -> BoxFuture<'_, Result<()>>;
+
+    fn finish_local_archive_restore(
+        &self,
+        checkpoint: ArchiveCheckpoint,
+        branch_name: Option<String>,
+        cancel: async_channel::Receiver<()>,
+    ) -> BoxFuture<'_, Result<Option<String>>>;
 
     fn load_commit_template(&self) -> BoxFuture<'_, Result<Option<GitCommitTemplate>>>;
 
@@ -1109,6 +1516,12 @@ pub trait GitRepository: Send + Sync {
     fn update_ref(&self, ref_name: String, commit: String) -> BoxFuture<'_, Result<()>>;
 
     fn delete_ref(&self, ref_name: String) -> BoxFuture<'_, Result<()>>;
+
+    fn delete_ref_if_matches(
+        &self,
+        ref_name: String,
+        expected_commit: String,
+    ) -> BoxFuture<'_, Result<()>>;
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>>;
 
@@ -1159,9 +1572,21 @@ pub struct RealGitRepository {
 
 #[derive(Debug)]
 pub enum RefEdit {
-    Create { ref_name: String, commit: String },
-    Update { ref_name: String, commit: String },
-    Delete { ref_name: String },
+    Create {
+        ref_name: String,
+        commit: String,
+    },
+    Update {
+        ref_name: String,
+        commit: String,
+    },
+    Delete {
+        ref_name: String,
+    },
+    DeleteIfMatches {
+        ref_name: String,
+        expected_commit: String,
+    },
 }
 
 impl RefEdit {
@@ -1181,6 +1606,17 @@ impl RefEdit {
             Self::Delete { ref_name } => {
                 vec!["update-ref".into(), "-d".into(), ref_name.into()]
             }
+            Self::DeleteIfMatches {
+                ref_name,
+                expected_commit,
+            } => vec![
+                "update-ref".into(),
+                "--no-deref".into(),
+                "-d".into(),
+                "--".into(),
+                ref_name.into(),
+                expected_commit.into(),
+            ],
         }
     }
 }
@@ -1286,6 +1722,22 @@ impl RealGitRepository {
             self.executor.clone(),
             self.is_trusted(),
         )
+    }
+
+    fn archive_git_binary(&self) -> GitBinary {
+        let git = self.git_binary().isolated_repo_env();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(path) = ARCHIVE_GIT_BINARY_OVERRIDE.lock().clone() {
+            return GitBinary { git_binary_path: path, ..git };
+        }
+        git
+    }
+
+    fn archive_git_binary_in_worktree(&self) -> Result<GitBinary> {
+        Ok(GitBinary {
+            working_directory: self.working_directory()?,
+            ..self.archive_git_binary()
+        })
     }
 
     fn edit_ref(&self, edit: RefEdit) -> BoxFuture<'_, Result<()>> {
@@ -2267,26 +2719,7 @@ impl GitRepository for RealGitRepository {
         worktree_path: PathBuf,
     ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
         self.executor
-            .spawn(async move {
-                match std::fs::metadata(&worktree_path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(None);
-                    }
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("failed to stat {}", worktree_path.display())
-                        });
-                    }
-                    Ok(_) => {}
-                }
-                let git_dir = linked_worktree_git_dir(&worktree_path)?;
-                let metadata = std::fs::metadata(&git_dir)
-                    .with_context(|| format!("failed to stat {}", git_dir.display()))?;
-                let created_at = metadata.created().with_context(|| {
-                    format!("creation time unavailable for {}", git_dir.display())
-                })?;
-                Ok(Some(created_at))
-            })
+            .spawn(async move { read_worktree_created_at(&worktree_path) })
             .boxed()
     }
 
@@ -2334,6 +2767,31 @@ impl GitRepository for RealGitRepository {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     anyhow::bail!("git worktree add failed: {stderr}");
                 }
+            })
+            .boxed()
+    }
+
+    fn create_archive_worktree_detached(
+        &self,
+        path: PathBuf,
+        commit: String,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.archive_git_binary();
+        let executor = self.executor.clone();
+        self.executor
+            .spawn(async move {
+                std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
+                let args: [OsString; 6] = [
+                    "worktree".into(), "add".into(), "--detach".into(), "--".into(),
+                    path.as_os_str().into(), commit.into(),
+                ];
+                let output = run_bounded_git_command(&executor, git.build_command(&args)).await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git worktree add failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(())
             })
             .boxed()
     }
@@ -2846,6 +3304,66 @@ impl GitRepository for RealGitRepository {
         self.edit_ref(RefEdit::Delete { ref_name })
     }
 
+    fn delete_ref_if_matches(
+        &self,
+        ref_name: String,
+        expected_commit: String,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.archive_git_binary();
+        let executor = self.executor.clone();
+        self.executor
+            .spawn(async move {
+                anyhow::ensure!(
+                    matches!(expected_commit.len(), 40 | 64)
+                        && expected_commit.bytes().all(|b| b.is_ascii_hexdigit())
+                        && expected_commit.bytes().any(|b| b != b'0'),
+                    "invalid expected commit for deleting {ref_name}"
+                );
+                let oid_length = expected_commit.len();
+                let args = RefEdit::DeleteIfMatches {
+                    ref_name: ref_name.clone(),
+                    expected_commit,
+                }
+                .into_args();
+                let output = run_bounded_git_command(&executor, git.build_command(&args)).await?;
+                if output.status.success() {
+                    return Ok(());
+                }
+                let error = GitBinaryCommandError {
+                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                    status: output.status,
+                };
+                if error.status.code() != Some(1) {
+                    return Err(error.into());
+                }
+                // A retry after a database failure can find the ref already deleted.
+                let verify = verify_git_ref_absent(
+                    git.build_command(&["update-ref", "--no-deref", "--stdin", "-z"]),
+                    &ref_name,
+                    oid_length,
+                )
+                .fuse();
+                let timeout = executor.timer(archive_git_command_timeout()).fuse();
+                futures::pin_mut!(verify, timeout);
+                let absent = select_biased! {
+                    result = verify => result,
+                    _ = timeout => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "git operation timed out",
+                    ).into()),
+                }
+                .with_context(|| {
+                    format!("could not verify {ref_name} after deletion failed: {error:#}")
+                })?;
+                if absent {
+                    return Ok(());
+                }
+                Err(error.into())
+            })
+            .boxed()
+    }
+
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary();
         self.executor
@@ -3098,11 +3616,95 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
-    fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
+    fn archive_worktrees(
+        &self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<Vec<Worktree>>> {
+        async move {
+            with_archive_git_read_deadline(&self.executor, deadline, cancel, async {
+                let command = self
+                    .archive_git_binary()
+                    .build_command(&["worktree", "list", "--porcelain", "-z"]);
+                let stdout = git_stdout(run_command_to_output(command, None).await?)?;
+                let mut worktrees = parse_archive_worktrees(&stdout)?;
+                anyhow::ensure!(
+                    worktrees.iter().all(|worktree| worktree.path.is_absolute()),
+                    "Git worktree list contains a relative path"
+                );
+                let main = &mut worktrees[0];
+                if !main.is_bare {
+                    let conventional_path = original_repo_path_from_common_dir(&self.common_dir);
+                    if self.git_dir == self.common_dir {
+                        let working_directory = self.working_directory()?;
+                        // With --separate-git-dir, Git reports the metadata directory as primary.
+                        if conventional_path.as_ref() != Some(&working_directory) {
+                            anyhow::ensure!(
+                                working_directory.is_absolute(),
+                                "Git working directory is not absolute"
+                            );
+                            main.path = working_directory;
+                        }
+                    } else {
+                        anyhow::ensure!(
+                            conventional_path.as_ref() == Some(&main.path),
+                            "cannot identify the primary Git worktree"
+                        );
+                    }
+                    main.is_main = true;
+                }
+                Ok(worktrees)
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn archive_head_sha(
+        &self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<String>> {
+        async move {
+            with_archive_git_read_deadline(&self.executor, deadline, cancel, async {
+                let command = self
+                    .archive_git_binary()
+                    .build_command(&["rev-parse", "--verify", "HEAD"]);
+                let output = git_stdout(run_command_to_output(command, None).await?)?;
+                let mut sha = String::from_utf8(output)?;
+                if let Some(line) = sha
+                    .strip_suffix("\r\n")
+                    .or_else(|| sha.strip_suffix('\n'))
+                {
+                    sha.truncate(line.len());
+                }
+                anyhow::ensure!(is_full_git_oid(&sha), "Git HEAD is not a full object ID");
+                Ok(sha)
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn archive_worktree_created_at(
+        &self,
+        deadline: Instant,
+        worktree_path: PathBuf,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        async move {
+            with_archive_git_read_deadline(&self.executor, deadline, None, async move {
+                smol::unblock(move || read_worktree_created_at(&worktree_path)).await
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn capture_archive_checkpoint(&self) -> BoxFuture<'_, Result<ArchiveCheckpoint>> {
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
-                let mut git = git?.envs(checkpoint_author_envs());
+                let mut git = git?.isolated_repo_env().envs(checkpoint_author_envs());
                 let head_sha = git
                     .run(&["rev-parse", "HEAD"])
                     .await
@@ -3125,28 +3727,61 @@ impl GitRepository for RealGitRepository {
                     .await
                     .context("failed to create staged commit")?;
 
-                // Capture the full state (staged + unstaged + untracked) using
-                // a temporary index so we don't disturb the real one.
+                let (full_tree, _) = git.archive_worktree_tree(&staged_tree, false).await?;
                 let unstaged_sha = git
-                    .with_temp_index(async |git| {
-                        git.run(&["add", "--all"]).await?;
-                        let full_tree = git.run(&["write-tree"]).await?;
-                        let sha = git
-                            .run(&[
-                                "commit-tree",
-                                &full_tree,
-                                "-p",
-                                &staged_sha,
-                                "-m",
-                                "WIP unstaged",
-                            ])
-                            .await?;
-                        Ok(sha)
-                    })
+                    .run(&[
+                        "commit-tree",
+                        &full_tree,
+                        "-p",
+                        &staged_sha,
+                        "-m",
+                        "WIP unstaged",
+                    ])
                     .await
                     .context("failed to create unstaged commit")?;
 
-                Ok((staged_sha, unstaged_sha))
+                Ok(ArchiveCheckpoint {
+                    head_sha,
+                    staged_sha,
+                    unstaged_sha,
+                })
+            })
+            .boxed()
+    }
+
+    fn worktree_matches_archive_checkpoint(
+        &self,
+        path: PathBuf,
+        checkpoint: ArchiveCheckpoint,
+    ) -> BoxFuture<'_, Result<bool>> {
+        let executor = self.executor.clone();
+        let git_binary_path = self.any_git_binary_path.clone();
+        let is_trusted = self.is_trusted();
+        self.executor
+            .spawn(async move {
+                let git_dir = linked_worktree_git_dir(&path)?;
+                let mut git = GitBinary::new(git_binary_path, path, git_dir, executor, is_trusted)
+                    .isolated_repo_env();
+                let staged_tree = git
+                    .run(&["rev-parse", &format!("{}^{{tree}}", checkpoint.staged_sha)])
+                    .await?;
+                let full_tree = git
+                    .run(&[
+                        "rev-parse",
+                        &format!("{}^{{tree}}", checkpoint.unstaged_sha),
+                    ])
+                    .await?;
+                let (current_tree, has_ignored) =
+                    git.archive_worktree_tree(&staged_tree, true).await?;
+                if has_ignored || current_tree != full_tree {
+                    return Ok(false);
+                }
+                let entries = git.run_bytes(&["ls-tree", "-rz", &full_tree]).await?;
+                Ok(!entries
+                    .split(|byte| *byte == 0)
+                    .any(|entry| entry.starts_with(b"160000 "))
+                    && git.run(&["write-tree"]).await? == staged_tree
+                    && git.run(&["rev-parse", "HEAD"]).await? == checkpoint.head_sha)
             })
             .boxed()
     }
@@ -3159,12 +3794,27 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
-                let git = git?;
-                // First, set the index AND working tree to match the unstaged
-                // tree. --reset -u computes a tree-level diff between the
-                // current index and unstaged_sha's tree and applies additions,
-                // modifications, and deletions to the working directory.
-                git.run(&["read-tree", "--reset", "-u", &unstaged_sha])
+                let git = git?.isolated_repo_env();
+                let expected_head = git.run(&["rev-parse", &format!("{staged_sha}^")]).await?;
+                anyhow::ensure!(
+                    git.run(&[
+                        "status",
+                        "--porcelain=v1",
+                        "--untracked-files=all",
+                        "--ignored=matching",
+                        "--ignore-submodules=none",
+                    ])
+                    .await?
+                    .is_empty(),
+                    "refusing to apply the archive checkpoint to a modified worktree"
+                );
+                let actual_head = git.run(&["rev-parse", "HEAD"]).await?;
+                anyhow::ensure!(
+                    actual_head == expected_head,
+                    "archive checkpoint expected HEAD {expected_head}, found {actual_head}",
+                );
+                // Two-tree merge refuses to overwrite a conflicting local file.
+                git.run(&["read-tree", "-m", "-u", &expected_head, &unstaged_sha])
                     .await
                     .context("failed to restore working directory from unstaged commit")?;
 
@@ -3176,6 +3826,144 @@ impl GitRepository for RealGitRepository {
                     .context("failed to restore index from staged commit")?;
 
                 Ok(())
+            })
+            .boxed()
+    }
+
+    fn finish_local_archive_restore(
+        &self,
+        checkpoint: ArchiveCheckpoint,
+        branch_name: Option<String>,
+        cancel: async_channel::Receiver<()>,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
+        let git = self.archive_git_binary_in_worktree();
+        let executor = self.executor.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let ArchiveCheckpoint {
+                    head_sha,
+                    staged_sha,
+                    unstaged_sha,
+                } = checkpoint;
+                for sha in [&head_sha, &staged_sha, &unstaged_sha] {
+                    anyhow::ensure!(
+                        matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "invalid archive commit ID"
+                    );
+                }
+                let read = async |args: &[&str]| {
+                    git_text(run_cancelable_git_command(&executor, &cancel, git.build_command(args)).await?)
+                };
+                let bounded = async |args: &[&str]| {
+                    git_stdout(run_bounded_git_command(&executor, git.build_command(args)).await?)
+                };
+                let resolved_index = PathBuf::from(
+                    read(&["rev-parse", "--path-format=absolute", "--git-path", "index"]).await?,
+                );
+                anyhow::ensure!(
+                    canonicalize_git_index_path(&resolved_index)?
+                        == canonicalize_git_index_path(&git.git_directory.join("index"))?,
+                    "local Git uses an unexpected index"
+                );
+                let commits = read(&[
+                    "rev-parse", "HEAD", &format!("{staged_sha}^"), &format!("{unstaged_sha}^"),
+                ]).await?;
+                anyhow::ensure!(
+                    commits.lines().eq([unstaged_sha.as_str(), &head_sha, &staged_sha]),
+                    "checkout HEAD or checkpoint history has changed"
+                );
+                anyhow::ensure!(
+                    read(&[
+                        "status", "--porcelain=v1", "--untracked-files=all",
+                        "--ignored=matching", "--ignore-submodules=none",
+                    ]).await?.is_empty(),
+                    "refusing to apply the archive checkpoint to a modified worktree"
+                );
+                anyhow::ensure!(!cancel.is_closed(), "worktree restoration was canceled");
+                // Finish or time out this index/HEAD transition once it has started.
+                bounded(&["read-tree", "-m", &unstaged_sha, &staged_sha]).await?;
+                bounded(&["diff-index", "--quiet", "--cached", &staged_sha, "--"]).await?;
+                bounded(&["update-ref", "--no-deref", "HEAD", &head_sha, &unstaged_sha]).await?;
+
+                let Some(branch_name) = branch_name else {
+                    return Ok(None);
+                };
+                let branch = format!("refs/heads/{branch_name}");
+                let reattach = async {
+                    read(&["check-ref-format", &branch]).await?;
+                    anyhow::ensure!(!cancel.is_closed(), "worktree restoration was canceled");
+                    let worktrees = read(&["worktree", "list", "--porcelain"]).await?;
+                    anyhow::ensure!(
+                        !worktrees.lines().any(|line| line.strip_prefix("branch ") == Some(branch.as_str())),
+                        "the branch is already checked out in a worktree"
+                    );
+                    let output = run_cancelable_git_command(
+                        &executor,
+                        &cancel,
+                        git.build_command(&["show-ref", "--exists", &branch]),
+                    ).await?;
+                    let branch_command = match output.status.code() {
+                        Some(0) => "verify",
+                        Some(2) => "create",
+                        _ => anyhow::bail!(
+                            "could not check local branch: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ),
+                    };
+                    anyhow::ensure!(!cancel.is_closed(), "worktree restoration was canceled");
+                    let updates = format!(
+                        "start\0option no-deref\0{branch_command} {branch}\0{head_sha}\0symref-update HEAD\0{branch}\0oid\0{head_sha}\0commit\0"
+                    );
+                    let output = run_bounded_git_command_with_input(
+                        &executor,
+                        git.build_command(&["update-ref", "--stdin", "-z"]),
+                        Some(updates.as_bytes()),
+                    ).await?;
+                    anyhow::ensure!(
+                        output.status.success()
+                            && std::str::from_utf8(&output.stdout)?.lines()
+                                .eq(["start: ok", "commit: ok"]),
+                        "git did not acknowledge the branch transaction: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    );
+                    Ok::<_, anyhow::Error>(())
+                }.await;
+                if let Err(error) = reattach {
+                    anyhow::ensure!(!cancel.is_closed(), "worktree restoration was canceled");
+                    if archive_git_timed_out(&error) {
+                        return Err(error);
+                    }
+                    log::warn!("Could not reattach archive restore to {branch_name:?}: {error:#}");
+                    return Ok(Some(format!(
+                        "Restored at a detached HEAD. Git could not safely reattach branch {branch_name:?}."
+                    )));
+                }
+                let branch_users = match bounded(&["worktree", "list", "--porcelain", "-z"]).await {
+                    Err(error) if archive_git_timed_out(&error) => return Err(error),
+                    result => result,
+                };
+                if !branch_users.is_ok_and(|worktrees| {
+                    worktrees
+                        .split(|byte| *byte == 0)
+                        .filter(|field| field.strip_prefix(b"branch ") == Some(branch.as_bytes()))
+                        .count()
+                        == 1
+                }) {
+                    // Another checkout can take the branch during the transaction.
+                    let target = String::from_utf8(
+                        bounded(&["symbolic-ref", "--quiet", "--no-recurse", "HEAD"]).await?
+                    )?;
+                    anyhow::ensure!(
+                        target.trim_end_matches(['\r', '\n']) == branch,
+                        "restored HEAD changed before detaching"
+                    );
+                    bounded(&["update-ref", "--no-deref", "HEAD", &head_sha, &head_sha]).await?;
+                    return Ok(Some(format!(
+                        "Restored at a detached HEAD. Git could not safely reattach branch {branch_name:?}."
+                    )));
+                }
+                Ok(None)
             })
             .boxed()
     }
@@ -3704,6 +4492,7 @@ pub(crate) struct GitBinary {
     index_file_path: Option<PathBuf>,
     envs: HashMap<String, String>,
     is_trusted: bool,
+    isolate_repo_env: bool,
 }
 
 impl GitBinary {
@@ -3722,12 +4511,50 @@ impl GitBinary {
             index_file_path: None,
             envs: HashMap::default(),
             is_trusted,
+            isolate_repo_env: false,
         }
     }
 
     fn envs(mut self, envs: HashMap<String, String>) -> Self {
         self.envs = envs;
         self
+    }
+
+    fn isolated_repo_env(mut self) -> Self {
+        self.isolate_repo_env = true;
+        self
+    }
+
+    async fn archive_worktree_tree(
+        &mut self,
+        staged_tree: &str,
+        check_ignored: bool,
+    ) -> Result<(String, bool)> {
+        self.with_temp_index(async |git| {
+            // Rebuild the index so cached stat data and assume-unchanged flags
+            // cannot mask changes in the working tree.
+            git.run(&["read-tree", "--empty"]).await?;
+            git.run(&["read-tree", staged_tree]).await?;
+            git.run(&["add", "--all"]).await?;
+            let tree = git.run(&["write-tree"]).await?;
+            // Check against the temporary index. A live intent-to-add entry can
+            // hide an ignored file from ls-files without adding it to either tree.
+            let has_ignored = check_ignored
+                && !git
+                    .run_bytes(&[
+                        "ls-files",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "--directory",
+                        "-z",
+                    ])
+                    .await?
+                    .is_empty();
+            Ok((tree, has_ignored))
+        })
+        .await
+        .context("failed to capture the worktree tree")
     }
 
     pub async fn with_temp_index<R>(
@@ -3785,6 +4612,13 @@ impl GitBinary {
     where
         S: AsRef<OsStr>,
     {
+        Ok(String::from_utf8(self.run_bytes(args).await?)?)
+    }
+
+    async fn run_bytes<S>(&self, args: &[S]) -> Result<Vec<u8>>
+    where
+        S: AsRef<OsStr>,
+    {
         let mut command = self.build_command(args);
         let output = command.output().await?;
         anyhow::ensure!(
@@ -3795,7 +4629,7 @@ impl GitBinary {
                 status: output.status,
             }
         );
-        Ok(String::from_utf8(output.stdout)?)
+        Ok(output.stdout)
     }
 
     pub(crate) fn build_command<S>(&self, args: &[S]) -> util::command::Command
@@ -3816,23 +4650,15 @@ impl GitBinary {
     {
         let mut command = new_command(&self.git_binary_path);
         command.current_dir(&self.working_directory);
-        // Disabled to stop malicious actors from running arbitrary commands via fsmonitor hooks
-        command.args(["-c", "core.fsmonitor=false"]);
-        // Prepended signature lines would corrupt our --format parsers.
-        command.args(["-c", "log.showSignature=false"]);
-        command.arg("--no-optional-locks");
-        // Internal commands must be non-interactive so background tasks never block on user input.
-        command.arg("--no-pager");
-
-        if !self.is_trusted {
-            command.args(["-c", "core.hooksPath=/dev/null"]);
-            command.args(["-c", "core.sshCommand=ssh"]);
-            command.args(["-c", "credential.helper="]);
-            command.args(["-c", "protocol.ext.allow=never"]);
-            command.args(["-c", "diff.external="]);
-        }
+        command.args(git_command_options(self.is_trusted));
         for (key, value) in config {
             command.args(["-c", &format!("{key}={value}")]);
+        }
+        if self.isolate_repo_env {
+            command.arg("--git-dir").arg(&self.git_directory);
+            if self.working_directory != self.git_directory {
+                command.arg("--work-tree").arg(&self.working_directory);
+            }
         }
         // If the `diff` command is being used, we'll want to add the
         // `--no-ext-diff` flag when working on an untrusted repository,
@@ -3850,10 +4676,30 @@ impl GitBinary {
             command.args(args);
         }
 
+        if self.isolate_repo_env {
+            command.envs(&self.envs);
+            for key in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_COMMON_DIR",
+                "GIT_NAMESPACE",
+                "GIT_PREFIX",
+                "GIT_SUPER_PREFIX",
+                "GIT_CEILING_DIRECTORIES",
+                "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            ] {
+                command.env_remove(key);
+            }
+        }
         if let Some(index_file_path) = self.index_file_path.as_ref() {
             command.env("GIT_INDEX_FILE", index_file_path);
         }
-        command.envs(&self.envs);
+        if !self.isolate_repo_env {
+            command.envs(&self.envs);
+        }
         command
     }
 
@@ -4029,6 +4875,9 @@ async fn run_askpass_command(
         // hooks), so completion is determined by the process itself.
         result = ask_pass.run(None).fuse() => {
             match result {
+                AskPassResult::PromptUnavailable => {
+                    Err(anyhow!("Password prompt unavailable"))?
+                }
                 AskPassResult::CancelledByUser => {
                     Err(anyhow!(REMOTE_CANCELLED_BY_USER))?
                 }
@@ -4404,6 +5253,80 @@ mod tests {
         let mut env = checkpoint_author_envs();
         env.insert("GIT_ASKPASS".to_string(), "false".to_string());
         env
+    }
+
+    #[test]
+    fn test_parse_archive_worktrees_requires_complete_nul_records() {
+        let sha = "a".repeat(SHA1_HEX_LENGTH);
+        let raw = format!(
+            "worktree /bare.git\0bare\0\0worktree /linked\npath with spaces \0HEAD {sha}\0detached\0locked reason\ncontinued\0prunable\0\0"
+        );
+        let worktrees = parse_archive_worktrees(raw.as_bytes()).unwrap();
+        assert_eq!(worktrees.len(), 2);
+        assert!(worktrees[0].is_bare);
+        assert_eq!(worktrees[0].path, Path::new("/bare.git"));
+        assert_eq!(worktrees[1].path, Path::new("/linked\npath with spaces "));
+        assert_eq!(worktrees[1].sha.as_ref(), sha.as_str());
+        for malformed in [
+            b"".as_slice(),
+            b"worktree /bare.git\0bare\0",
+            b"worktree /bare.git\0bare\0unknown field\0\0",
+            b"worktree /\xff\0bare\0\0",
+            b"worktree /linked\0HEAD 1234567\0detached\0\0",
+        ] {
+            assert!(parse_archive_worktrees(malformed).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_archive_git_reads_honor_deadline_and_cancel(cx: &mut TestAppContext) {
+        use std::{os::unix::fs::PermissionsExt as _, task::Poll};
+
+        let executor = cx.executor();
+        let dir = tempfile::tempdir().unwrap();
+        git_init_repo(dir.path());
+        let git_path = dir.path().join("blocked-git");
+        fs::write(&git_path, "#!/bin/sh\nexec /bin/sleep 120\n").unwrap();
+        fs::set_permissions(&git_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let repo = RealGitRepository::new(
+            &dir.path().join(".git"),
+            None,
+            Some(git_path),
+            executor.clone(),
+        )
+        .unwrap();
+
+        let remaining = Duration::from_secs(30);
+        let deadline = Instant::now() + remaining;
+        let mut head = repo.archive_head_sha(deadline, None);
+        let mut worktrees = repo.archive_worktrees(deadline, None);
+        assert!(futures::poll!(&mut head).is_pending());
+        assert!(futures::poll!(&mut worktrees).is_pending());
+        executor.advance_clock(remaining);
+        let Poll::Ready(Err(head_error)) = futures::poll!(&mut head) else {
+            panic!("archive HEAD did not time out");
+        };
+        let Poll::Ready(Err(worktrees_error)) = futures::poll!(&mut worktrees) else {
+            panic!("archive worktree list did not time out");
+        };
+        assert!(archive_git_timed_out(&head_error));
+        assert!(archive_git_timed_out(&worktrees_error));
+
+        let (sender, cancel) = async_channel::bounded(1);
+        let mut head = repo.archive_head_sha(deadline, Some(cancel.clone()));
+        let mut worktrees = repo.archive_worktrees(deadline, Some(cancel));
+        assert!(futures::poll!(&mut head).is_pending());
+        assert!(futures::poll!(&mut worktrees).is_pending());
+        sender.close();
+        assert_eq!(
+            head.await.unwrap_err().to_string(),
+            "worktree restoration was canceled"
+        );
+        assert_eq!(
+            worktrees.await.unwrap_err().to_string(),
+            "worktree restoration was canceled"
+        );
     }
 
     #[track_caller]
@@ -5035,6 +5958,18 @@ mod tests {
                 .await
                 .unwrap(),
             "true"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let worktrees = repository.archive_worktrees(deadline, None).await.unwrap();
+        assert_eq!(worktrees.len(), 1);
+        assert!(worktrees[0].is_bare);
+        assert_same_path(&worktrees[0].path, &repo_dir);
+        assert!(
+            repository
+                .archive_head_sha(deadline, None)
+                .await
+                .unwrap_err()
+                .is::<GitBinaryCommandError>()
         );
     }
 
@@ -6337,13 +7272,18 @@ mod tests {
 
         // Leading/trailing whitespace on lines should be tolerated
         let input =
-            "  worktree /home/user/project  \n  HEAD abc123  \n  branch refs/heads/main  \n\n";
+            "  worktree /home/user/project\n  HEAD abc123  \n  branch refs/heads/main  \n\n";
         let result = parse_worktrees_from_str(input, Some(Path::new("/home/user/project")));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
         assert_eq!(result[0].sha.as_ref(), "abc123");
         assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
         assert!(result[0].is_main);
+
+        // A trailing space in a real directory name must be preserved.
+        let input = "worktree /home/user/project \nHEAD abc123\nbranch refs/heads/main\n\n";
+        let result = parse_worktrees_from_str(input, None);
+        assert_eq!(result[0].path, PathBuf::from("/home/user/project "));
 
         // Windows-style line endings should be handled
         let input = "worktree /home/user/project\r\nHEAD abc123\r\nbranch refs/heads/main\r\n\r\n";
@@ -6445,6 +7385,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing, None);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            repo.archive_worktree_created_at(deadline, worktree_path)
+                .await
+                .unwrap(),
+            created_at
+        );
+        assert_eq!(
+            repo.archive_worktree_created_at(deadline, worktrees_dir.join("does-not-exist"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            repo.archive_worktree_created_at(deadline, worktrees_dir.clone())
+                .await
+                .is_err()
+        );
+        assert!(archive_git_timed_out(
+            &repo.archive_worktree_created_at(Instant::now(), worktrees_dir)
+                .await
+                .unwrap_err()
+        ));
     }
 
     #[gpui::test]
@@ -6505,11 +7469,29 @@ mod tests {
 
         assert_eq!(
             paths_and_main_flags(checkout.worktrees().await.unwrap()),
-            vec![(checkout_path, true), (linked_path.clone(), false)]
+            vec![(checkout_path.clone(), true), (linked_path.clone(), false)]
         );
         assert_eq!(
             paths_and_main_flags(linked.worktrees().await.unwrap()),
-            vec![(linked_path, false)]
+            vec![(linked_path.clone(), false)]
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            paths_and_main_flags(checkout.archive_worktrees(deadline, None).await.unwrap()),
+            vec![(checkout_path, true), (linked_path, false)]
+        );
+        assert_eq!(
+            checkout.archive_head_sha(deadline, None).await.unwrap(),
+            git_command_output(&checkout_dir, ["rev-parse", "--verify", "HEAD"])
+        );
+        assert_eq!(
+            linked
+                .archive_worktrees(deadline, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "cannot identify the primary Git worktree"
         );
     }
 
@@ -6784,6 +7766,247 @@ mod tests {
             "untracked"
         );
         assert!(!path.join("deleted").exists());
+    }
+
+    #[gpui::test]
+    async fn test_local_archive_restore_survives_branch_recreation_failure(
+        cx: &mut TestAppContext,
+    ) {
+        if let Some(child_checkout) = std::env::var_os("ZED_TEST_ARCHIVE_ENV_CHILD_CHECKOUT") {
+            cx.executor().allow_parking();
+            let child_checkout = PathBuf::from(child_checkout);
+            let checkpoint = ArchiveCheckpoint {
+                head_sha: std::env::var("ZED_TEST_ARCHIVE_ENV_HEAD_SHA").unwrap(),
+                staged_sha: std::env::var("ZED_TEST_ARCHIVE_ENV_STAGED_SHA").unwrap(),
+                unstaged_sha: std::env::var("ZED_TEST_ARCHIVE_ENV_UNSTAGED_SHA").unwrap(),
+            };
+            let linked = RealGitRepository::new(
+                &child_checkout.join(".git"),
+                None,
+                Some("git".into()),
+                cx.executor(),
+            )
+            .unwrap();
+            let (_cancel_tx, cancel) = async_channel::bounded::<()>(1);
+            let notice = linked
+                .finish_local_archive_restore(checkpoint, Some("topic".into()), cancel)
+                .await
+                .unwrap();
+            assert_eq!(
+                notice.as_deref(),
+                Some("Restored at a detached HEAD. Git could not safely reattach branch \"topic\"."),
+            );
+            return;
+        }
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let main = temp_dir.path().join("main");
+        let checkout = temp_dir.path().join("restored");
+        git_init_repo(&main);
+        fs::write(main.join("tracked"), "original").unwrap();
+        git_command(&main, ["add", "tracked"]);
+        git_command(&main, ["commit", "-m", "Initial commit"]);
+        git_command(&main, ["branch", "topic/other"]);
+        let repo =
+            RealGitRepository::new(&main.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+
+        fs::write(main.join("tracked"), "staged").unwrap();
+        git_command(&main, ["add", "tracked"]);
+        fs::write(main.join("tracked"), "unstaged").unwrap();
+        fs::write(main.join("untracked"), "untracked").unwrap();
+        let checkpoint = repo.capture_archive_checkpoint().await.unwrap();
+        let archive_ref = "refs/archived-worktrees/1";
+        git_command(&main, ["update-ref", archive_ref, &checkpoint.unstaged_sha]);
+        repo.create_worktree(
+            CreateWorktreeTarget::Detached {
+                base_sha: Some(checkpoint.unstaged_sha.clone()),
+            },
+            checkout.clone(),
+        )
+        .await
+        .unwrap();
+        let linked = RealGitRepository::new(
+            &checkout.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        // Git cannot create topic while topic/other exists.
+        let (_cancel_tx, cancel) = async_channel::bounded::<()>(1);
+        let notice = linked
+            .finish_local_archive_restore(checkpoint.clone(), Some("topic".into()), cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            notice.as_deref(),
+            Some("Restored at a detached HEAD. Git could not safely reattach branch \"topic\".")
+        );
+        assert_eq!(
+            git_command_output(&checkout, ["rev-parse", "HEAD"]),
+            checkpoint.head_sha
+        );
+        assert_eq!(
+            git_command_output(&checkout, ["rev-parse", "--abbrev-ref", "HEAD"]),
+            "HEAD"
+        );
+        assert_eq!(
+            git_command_output(&checkout, ["show", ":tracked"]),
+            "staged"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join("tracked")).unwrap(),
+            "unstaged"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.join("untracked")).unwrap(),
+            "untracked"
+        );
+        assert_eq!(
+            git_command_output(&main, ["rev-parse", archive_ref]),
+            checkpoint.unstaged_sha
+        );
+
+        let env_checkout = temp_dir.path().join("restored-env-isolated");
+        repo.create_worktree(
+            CreateWorktreeTarget::Detached {
+                base_sha: Some(checkpoint.unstaged_sha.clone()),
+            },
+            env_checkout.clone(),
+        )
+        .await
+        .unwrap();
+        let poisoned_index = temp_dir.path().join("poisoned.index");
+        let status = std::process::Command::new("git")
+            .current_dir(&main)
+            .env("GIT_INDEX_FILE", &poisoned_index)
+            .args(["read-tree", &checkpoint.unstaged_sha])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("ZED_TEST_ARCHIVE_ENV_CHILD_CHECKOUT", &env_checkout)
+            .env("ZED_TEST_ARCHIVE_ENV_HEAD_SHA", &checkpoint.head_sha)
+            .env("ZED_TEST_ARCHIVE_ENV_STAGED_SHA", &checkpoint.staged_sha)
+            .env("ZED_TEST_ARCHIVE_ENV_UNSTAGED_SHA", &checkpoint.unstaged_sha)
+            .env("GIT_INDEX_FILE", &poisoned_index)
+            .env("GIT_DIR", temp_dir.path().join("bogus-git-dir"))
+            .env("GIT_WORK_TREE", temp_dir.path().join("bogus-worktree"))
+            .args([
+                "test_local_archive_restore_survives_branch_recreation_failure",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated archive child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(
+            git_command_output(&env_checkout, ["rev-parse", "HEAD"]),
+            checkpoint.head_sha
+        );
+        assert_eq!(
+            git_command_output(&env_checkout, ["show", ":tracked"]),
+            "staged"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_worktree_removal_requires_current_archive_checkpoint(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let main = repo_dir.path().join("main");
+        let checkout = repo_dir.path().join("linked");
+        fs::create_dir(&main).unwrap();
+        git_init_repo(&main);
+        fs::write(main.join(".gitignore"), "ignored\n").unwrap();
+        fs::write(main.join("tracked"), "original").unwrap();
+        git_command(&main, ["add", "--all"]);
+        git_command(&main, ["commit", "-m", "Initial commit"]);
+
+        let repo =
+            RealGitRepository::new(&main.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        repo.create_worktree(
+            CreateWorktreeTarget::Detached { base_sha: None },
+            checkout.clone(),
+        )
+        .await
+        .unwrap();
+        let linked = RealGitRepository::new(
+            &checkout.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        fs::write(checkout.join("untracked"), "checkpointed").unwrap();
+        let checkpoint = linked.capture_archive_checkpoint().await.unwrap();
+        let matches =
+            || repo.worktree_matches_archive_checkpoint(checkout.clone(), checkpoint.clone());
+        assert!(matches().await.unwrap());
+
+        fs::write(checkout.join("untracked"), "after checkpoint").unwrap();
+        assert!(!matches().await.unwrap());
+        fs::write(checkout.join("untracked"), "checkpointed").unwrap();
+
+        git_command(&checkout, ["add", "untracked"]);
+        assert!(!matches().await.unwrap());
+        git_command(&checkout, ["reset", "--", "untracked"]);
+
+        fs::write(checkout.join("ignored"), "not in the checkpoint").unwrap();
+        assert!(!matches().await.unwrap());
+        fs::remove_file(checkout.join("ignored")).unwrap();
+        assert!(matches().await.unwrap());
+
+        git_command(&checkout, ["commit", "--allow-empty", "-m", "New HEAD"]);
+        assert!(!matches().await.unwrap());
+
+        fs::remove_file(checkout.join("untracked")).unwrap();
+        let nested = checkout.join("modules/example");
+        git_init_repo(&nested);
+        git_command(&nested, ["commit", "--allow-empty", "-m", "Nested HEAD"]);
+        let nested_head = git_command_output(&nested, ["rev-parse", "HEAD"]);
+        git_command(
+            &checkout,
+            [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                crate::commit::GITLINK_MODE,
+                &nested_head,
+                "modules/example",
+            ],
+        );
+        git_command(&checkout, ["commit", "-m", "Track nested repository"]);
+        let checkpoint = linked.capture_archive_checkpoint().await.unwrap();
+        assert_eq!(
+            checkpoint.head_sha,
+            git_command_output(&checkout, ["rev-parse", "HEAD"])
+        );
+        let index_tree = git_command_output(&checkout, ["write-tree"]);
+        for sha in [&checkpoint.staged_sha, &checkpoint.unstaged_sha] {
+            assert_eq!(
+                git_command_output(&checkout, ["rev-parse", &format!("{sha}^{{tree}}")]),
+                index_tree
+            );
+        }
+        assert!(
+            !repo
+                .worktree_matches_archive_checkpoint(checkout, checkpoint)
+                .await
+                .unwrap(),
+            "a nested gitlink must veto removal even when HEAD and both trees match"
+        );
     }
 
     #[gpui::test]

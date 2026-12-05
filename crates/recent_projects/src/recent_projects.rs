@@ -17,7 +17,9 @@ mod wsl_picker;
 
 use remote::RemoteConnectionOptions;
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
-pub use remote_connections::{navigate_to_positions, open_remote_project};
+pub use remote_connections::{
+    navigate_to_positions, open_remote_project, restore_project_group_connection_options,
+};
 
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{
@@ -916,12 +918,15 @@ impl PickerDelegate for RecentProjectsDelegate {
             .iter()
             .enumerate()
             .map(|(id, key)| {
-                let combined_string = key
-                    .path_list()
-                    .ordered_paths()
-                    .map(|path| path.compact().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .concat();
+                let combined_string = if key.path_list().is_empty() {
+                    key.display_name(&Default::default()).to_string()
+                } else {
+                    key.path_list()
+                        .ordered_paths()
+                        .map(|path| path.compact().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .concat()
+                };
                 StringMatchCandidate::new(id, &combined_string)
             })
             .collect();
@@ -935,12 +940,15 @@ impl PickerDelegate for RecentProjectsDelegate {
             .enumerate()
             .filter(|(_, workspace)| self.is_valid_recent_candidate(workspace, cx))
             .map(|(id, workspace)| {
-                let combined_string = workspace
-                    .identity_paths
-                    .ordered_paths()
-                    .map(|path| path.compact().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .concat();
+                let combined_string = if workspace.identity_paths.is_empty() {
+                    workspace.project_group_key().display_name(&Default::default()).to_string()
+                } else {
+                    workspace.identity_paths
+                        .ordered_paths()
+                        .map(|path| path.compact().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .concat()
+                };
                 StringMatchCandidate::new(id, &combined_string)
             })
             .collect();
@@ -1086,7 +1094,19 @@ impl PickerDelegate for RecentProjectsDelegate {
                             if let Some(task) = handle
                                 .update(cx, |multi_workspace, window, cx| {
                                     let modal_workspace = multi_workspace.workspace().clone();
-                                    multi_workspace.find_or_create_workspace(
+                                    let host = match host
+                                        .map(|host| restore_project_group_connection_options(host, cx))
+                                        .transpose()
+                                    {
+                                        Ok(host) => host,
+                                        Err(error) => {
+                                            modal_workspace.update(cx, |workspace, cx| {
+                                                workspace.show_error(error.to_string(), cx);
+                                            });
+                                            return None;
+                                        }
+                                    };
+                                    Some(multi_workspace.find_or_create_workspace(
                                         path_list,
                                         host,
                                         Some(key.clone()),
@@ -1103,9 +1123,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                                         None,
                                         window,
                                         cx,
-                                    )
+                                    ))
                                 })
                                 .log_err()
+                                .flatten()
                             {
                                 task.detach_and_log_err(cx);
                             }
@@ -1267,7 +1288,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
                     .collect();
-                let tooltip_path: SharedString = ordered_paths.join("\n").into();
+                let rootless_name = paths.is_empty().then(|| key.display_name(&Default::default()));
+                let tooltip_path: SharedString = rootless_name
+                    .clone()
+                    .unwrap_or_else(|| ordered_paths.join("\n").into());
                 let icon = icon_for_project_group(key);
                 let show_icon = self.filtered_entries_include_remote_project();
                 let path_style = self.path_style_for_project_group(key, window, cx);
@@ -1290,7 +1314,15 @@ impl PickerDelegate for RecentProjectsDelegate {
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix: None,
-                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
+                    match_label: if let Some(name) = rootless_name {
+                        HighlightedMatch {
+                            text: name.to_string(),
+                            highlight_positions: hit.positions.clone(),
+                            color: Color::Default,
+                        }
+                    } else {
+                        HighlightedMatch::join(match_labels.into_iter(), ", ")
+                    },
                     paths: path_highlights,
                     active: is_active,
                 };
@@ -1400,7 +1432,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
                     .collect();
+                let rootless_name = identity_paths.is_empty()
+                    .then(|| workspace.project_group_key().display_name(&Default::default()));
                 let tooltip_path: SharedString = match &location {
+                    _ if rootless_name.is_some() => rootless_name.clone().unwrap(),
                     SerializedWorkspaceLocation::Remote(options) => {
                         let host = options.display_name();
                         if ordered_paths.len() == 1 {
@@ -1435,7 +1470,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
 
                 let prefix = match &location {
-                    SerializedWorkspaceLocation::Remote(options) => {
+                    SerializedWorkspaceLocation::Remote(options) if rootless_name.is_none() => {
                         Some(SharedString::from(options.display_name()))
                     }
                     _ => None,
@@ -1443,7 +1478,15 @@ impl PickerDelegate for RecentProjectsDelegate {
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix,
-                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
+                    match_label: if let Some(name) = rootless_name {
+                        HighlightedMatch {
+                            text: name.to_string(),
+                            highlight_positions: hit.positions.clone(),
+                            color: Color::Default,
+                        }
+                    } else {
+                        HighlightedMatch::join(match_labels.into_iter(), ", ")
+                    },
                     paths,
                     active: false,
                 };
@@ -2097,10 +2140,13 @@ impl RecentProjectsDelegate {
                         requesting_window: replace_window,
                         ..Default::default()
                     };
-                    if let RemoteConnectionOptions::Ssh(connection) = &mut connection {
-                        RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(connection);
-                    };
+                    if let RemoteConnectionOptions::Ssh(connection) = &mut connection
+                        && let Err(error) = RemoteSettings::get_global(cx)
+                            .fill_persisted_workspace_ssh_options(connection)
+                    {
+                        workspace.show_error(error.to_string(), cx);
+                        return;
+                    }
                     let paths = candidate_workspace_paths.paths().to_vec();
                     cx.spawn_in(window, async move |_, cx| {
                         open_remote_project(connection.clone(), paths, app_state, open_options, cx)
@@ -2306,20 +2352,28 @@ impl RecentProjectsDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-            let key_for_remove = key.clone();
-            cx.defer(move |cx| {
-                handle
-                    .update(cx, |multi_workspace, window, cx| {
-                        multi_workspace
-                            .remove_project_group(&key_for_remove, window, cx)
-                            .detach_and_log_err(cx);
-                    })
-                    .log_err();
-            });
-        }
-
-        self.window_project_groups.retain(|k| k != &key);
+        let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() else {
+            return;
+        };
+        cx.spawn_in(window, async move |picker, cx| {
+            let task = handle.update(cx, |multi_workspace, window, cx| {
+                multi_workspace.remove_project_group(&key, window, cx)
+            })?;
+            task.await?;
+            // Read authoritative state after consent. False can mean either a
+            // cancelled close or successful removal of an unloaded group; a
+            // concurrently opened member can also keep the group alive.
+            let groups = handle.update(cx, |multi_workspace, _, _| {
+                multi_workspace.project_group_keys()
+            })?;
+            picker.update_in(cx, |picker, window, cx| {
+                picker.delegate.window_project_groups = groups;
+                let query = picker.query(cx);
+                picker.update_matches(query, window, cx);
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn is_current_workspace(
@@ -2365,7 +2419,9 @@ impl RecentProjectsDelegate {
             .or_else(|| {
                 self.workspaces
                     .iter()
-                    .find(|workspace| key.matches_identity(&workspace.project_group_key()))
+                    .find(|workspace| {
+                        key.matches_persisted_route(&workspace.project_group_key())
+                    })
                     .and_then(|workspace| workspace.path_style)
             })
             .unwrap_or_else(PathStyle::local)
@@ -2381,7 +2437,7 @@ impl RecentProjectsDelegate {
     fn is_in_current_window_groups(&self, workspace: &RecentWorkspace) -> bool {
         self.window_project_groups
             .iter()
-            .any(|key| key.matches_identity(&workspace.project_group_key()))
+            .any(|key| key.matches_persisted_route(&workspace.project_group_key()))
     }
 
     fn is_open_folder(&self, workspace: &RecentWorkspace) -> bool {
@@ -2397,11 +2453,10 @@ impl RecentProjectsDelegate {
         for workspace_path in workspace.paths.paths() {
             for open_folder in &self.open_folders {
                 if workspace_path == &open_folder.path
-                    && workspace_host.map(|o| o.identity())
-                        == open_folder
-                            .connection_options
-                            .as_ref()
-                            .map(|o| o.identity())
+                    && project::same_persisted_remote_route(
+                        workspace_host,
+                        open_folder.connection_options.as_ref(),
+                    )
                 {
                     return true;
                 }
@@ -3040,6 +3095,51 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_remove_project_group_waits_for_close_consent(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state.fs.as_fake().insert_tree("/close-project", json!({"file.txt": ""})).await;
+        let project = project::Project::test(app_state.fs.clone(), ["/close-project".as_ref()], cx).await;
+        let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            MultiWorkspace::test_new(project, window, cx)
+        });
+        multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let dirty = cx.new(|cx| workspace::item::test::TestItem::new(cx).with_dirty(true));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(dirty.clone()), None, true, window, cx);
+        });
+        let picker = multi_workspace.update_in(cx, |mw, window, cx| {
+            let groups = mw.project_group_keys();
+            cx.new(|cx| Picker::list(RecentProjectsDelegate::new(
+                workspace.downgrade(), false, cx.focus_handle(), vec![], groups,
+                ProjectPickerStyle::Modal,
+            ), window, cx))
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.remove_project_group(key.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert!(picker.read_with(cx, |picker, _| picker.delegate.window_project_groups.contains(&key)));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(dirty.read_with(cx, |item, _| item.is_dirty));
+        assert!(picker.read_with(cx, |picker, _| picker.delegate.window_project_groups.contains(&key)));
+        assert!(multi_workspace.read_with(cx, |mw, _| mw.project_group_keys().contains(&key)));
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.remove_project_group(key.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(!picker.read_with(cx, |picker, _| picker.delegate.window_project_groups.contains(&key)));
+        assert!(!multi_workspace.read_with(cx, |mw, _| mw.project_group_keys().contains(&key)));
+    }
+
+    #[gpui::test]
     async fn test_remote_project_group_confirm_does_not_create_local_workspace(
         cx: &mut TestAppContext,
     ) {
@@ -3281,5 +3381,209 @@ mod tests {
         assert_eq!(name_highlight.highlight_positions, vec![0]);
         assert_eq!(path_highlight.text, String::from(r"C:\éx\"));
         assert_eq!(path_highlight.highlight_positions, vec![3]);
+    }
+
+    #[gpui::test]
+    fn test_recent_projects_keep_distinct_named_ssh_routes_for_same_endpoint(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let route = |nickname: &str, jump: &str| {
+            RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                host: "host.example.com".into(),
+                username: Some("user".into()),
+                port: Some(22),
+                nickname: Some(nickname.into()),
+                args: Some(vec!["-J".into(), jump.into()]),
+                ..Default::default()
+            })
+        };
+        let route_a = route("bastion-a", "bastion-a");
+        let route_b = route("bastion-b", "bastion-b");
+        let paths = PathList::new(&[PathBuf::from("/repo")]);
+        let open_folder = OpenFolderEntry {
+            worktree_id: WorktreeId::from_usize(0),
+            name: "repo".into(),
+            path: PathBuf::from("/repo"),
+            branch: None,
+            is_active: false,
+            connection_options: Some(route_a.clone()),
+        };
+        let recent = |id, connection| RecentWorkspace {
+            workspace_id: WorkspaceId::from_i64(id),
+            location: SerializedWorkspaceLocation::Remote(connection),
+            paths: paths.clone(),
+            identity_paths: paths.clone(),
+            path_style: Some(PathStyle::Unix),
+            timestamp: Utc::now(),
+        };
+        let workspaces = vec![recent(1, route_a.clone()), recent(2, route_b.clone())];
+        let picker_group = ProjectGroupKey::new(Some(route_a.clone()), paths.clone());
+        let sidebar_group = picker_group.clone();
+        assert!(!picker_group.matches_persisted_route(&ProjectGroupKey::new(
+            Some(route_b.clone()),
+            paths.clone(),
+        )));
+
+        let picker_workspaces = workspaces.clone();
+        let (picker, visual_cx) = cx.add_window_view(move |window, cx| {
+            let mut delegate = RecentProjectsDelegate::new(
+                WeakEntity::new_invalid(),
+                false,
+                cx.focus_handle(),
+                vec![open_folder],
+                vec![picker_group],
+                ProjectPickerStyle::Modal,
+            );
+            delegate.set_workspaces(picker_workspaces);
+            Picker::list(delegate, window, cx)
+        });
+        visual_cx.run_until_parked();
+        draw(visual_cx);
+        let recent_ids = picker.read_with(visual_cx, |picker, _| {
+            picker
+                .delegate
+                .filtered_entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ProjectPickerEntry::RecentProject(hit) => Some(hit.candidate_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(recent_ids, vec![1]);
+
+        let sidebar_recent = visual_cx.update(|window, cx| {
+            crate::sidebar_recent_projects::SidebarRecentProjects::popover(
+                WeakEntity::new_invalid(),
+                vec![sidebar_group],
+                cx.focus_handle(),
+                window,
+                cx,
+            )
+        });
+        let sidebar_picker = sidebar_recent.read_with(visual_cx, |sidebar, _| sidebar.picker.clone());
+        sidebar_picker.update_in(visual_cx, |picker, window, cx| {
+            picker.delegate.set_workspaces(workspaces);
+            picker.update_matches(String::new(), window, cx);
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            sidebar_picker.read_with(visual_cx, |picker, _| picker.delegate.match_count()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn test_recent_projects_separate_docker_and_podman_while_deduping_docker_names(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let docker = remote::DockerConnectionOptions {
+            name: "dev".into(),
+            remote_user: "user".into(),
+            container_id: "container-id".into(),
+            upload_binary_over_docker_exec: false,
+            use_podman: false,
+            remote_env: Default::default(),
+        };
+        let docker_renamed = RemoteConnectionOptions::Docker(remote::DockerConnectionOptions {
+            name: "dev-renamed".into(),
+            ..docker.clone()
+        });
+        let podman = RemoteConnectionOptions::Docker(remote::DockerConnectionOptions {
+            use_podman: true,
+            ..docker.clone()
+        });
+        let group_paths = PathList::new(&[PathBuf::from("/group-project")]);
+        let folder_path = PathBuf::from("/folder-project");
+        let folder_paths = PathList::new(std::slice::from_ref(&folder_path));
+        let docker_group = ProjectGroupKey::new(
+            Some(RemoteConnectionOptions::Docker(docker.clone())),
+            group_paths.clone(),
+        );
+        let docker_folder = OpenFolderEntry {
+            worktree_id: WorktreeId::from_usize(0),
+            name: "folder-project".into(),
+            path: folder_path,
+            branch: None,
+            is_active: false,
+            connection_options: Some(RemoteConnectionOptions::Docker(docker)),
+        };
+        let recent = |id, paths: &PathList, connection, path_style| RecentWorkspace {
+            workspace_id: WorkspaceId::from_i64(id),
+            location: SerializedWorkspaceLocation::Remote(connection),
+            paths: paths.clone(),
+            identity_paths: paths.clone(),
+            path_style: Some(path_style),
+            timestamp: Utc::now(),
+        };
+        let workspaces = vec![
+            recent(1, &group_paths, podman.clone(), PathStyle::Unix),
+            recent(2, &group_paths, docker_renamed.clone(), PathStyle::Windows),
+            recent(3, &folder_paths, docker_renamed, PathStyle::Unix),
+            recent(4, &folder_paths, podman, PathStyle::Unix),
+        ];
+        let picker_group = docker_group.clone();
+        let picker_workspaces = workspaces.clone();
+        let (picker, visual_cx) = cx.add_window_view(move |window, cx| {
+            let mut delegate = RecentProjectsDelegate::new(
+                WeakEntity::new_invalid(),
+                false,
+                cx.focus_handle(),
+                vec![docker_folder],
+                vec![picker_group],
+                ProjectPickerStyle::Modal,
+            );
+            delegate.set_workspaces(picker_workspaces);
+            Picker::list(delegate, window, cx)
+        });
+        visual_cx.run_until_parked();
+        draw(visual_cx);
+        assert_eq!(
+            visual_cx.update(|window, cx| {
+                picker.read(cx).delegate.path_style_for_project_group(&docker_group, window, cx)
+            }),
+            PathStyle::Windows,
+        );
+        let recent_ids = picker.read_with(visual_cx, |picker, _| {
+            picker
+                .delegate
+                .filtered_entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ProjectPickerEntry::RecentProject(hit) => Some(hit.candidate_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(recent_ids, vec![0, 3]);
+
+        let sidebar_recent = visual_cx.update(|window, cx| {
+            crate::sidebar_recent_projects::SidebarRecentProjects::popover(
+                WeakEntity::new_invalid(),
+                vec![docker_group],
+                cx.focus_handle(),
+                window,
+                cx,
+            )
+        });
+        let sidebar_picker = sidebar_recent.read_with(visual_cx, |sidebar, _| sidebar.picker.clone());
+        for (input, expected_count) in [
+            (vec![workspaces[1].clone()], 0),
+            (vec![workspaces[0].clone()], 1),
+            (vec![workspaces[0].clone(), workspaces[1].clone()], 1),
+        ] {
+            sidebar_picker.update_in(visual_cx, |picker, window, cx| {
+                picker.delegate.set_workspaces(input);
+                picker.update_matches(String::new(), window, cx);
+            });
+            visual_cx.run_until_parked();
+            assert_eq!(
+                sidebar_picker.read_with(visual_cx, |picker, _| picker.delegate.match_count()),
+                expected_count,
+            );
+        }
     }
 }

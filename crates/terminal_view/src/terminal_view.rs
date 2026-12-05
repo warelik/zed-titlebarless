@@ -24,6 +24,7 @@ use settings::{
 use std::{
     any::Any,
     cmp,
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range as StdRange,
     path::{Path, PathBuf},
     rc::Rc,
@@ -52,7 +53,8 @@ use workspace::{
     CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
     item::{
-        HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
+        HighlightedText, Item, ItemEvent, ItemSettings, SerializableItem, TabContentParams,
+        TabTooltipContent,
     },
     register_serializable_item,
     searchable::{
@@ -86,6 +88,13 @@ pub struct SendText(String);
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Action)]
 #[action(namespace = terminal)]
 pub struct SendKeystroke(String);
+
+impl SendKeystroke {
+    pub fn keystroke(&self) -> &str {
+        &self.0
+    }
+}
+
 
 actions!(
     terminal,
@@ -1325,6 +1334,7 @@ fn subscribe_for_terminal_events(
                     ),
                 },
                 Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
+                Event::ProcessExited => {}
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                 Event::SelectionsChanged => {
                     window.invalidate_character_coordinates();
@@ -1573,6 +1583,21 @@ impl Render for TerminalView {
 impl Item for TerminalView {
     type Event = ItemEvent;
 
+    fn reconnect_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut state = DefaultHasher::new();
+        let terminal = self.terminal().read(cx);
+        terminal.task().is_some().hash(&mut state);
+        terminal.working_directory().hash(&mut state);
+        self.custom_title.hash(&mut state);
+        state.finish()
+    }
+
+    fn mark_for_reconnect_reserialize(&mut self, cx: &mut Context<Self>) {
+        if self.terminal().read(cx).task().is_none() {
+            self.needs_serialize = true;
+        }
+    }
+
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             let terminal = self.terminal().read(cx);
@@ -1628,10 +1653,17 @@ impl Item for TerminalView {
             None => (IconName::Terminal, Color::Muted, None),
         };
 
+        // The tab switcher always asks for middle truncation; terminal titles only follow it
+        // when a maximum tab width is configured, so the default layout is unchanged.
+        let truncate_title_middle =
+            params.truncate_title_middle && ItemSettings::get_global(cx).max_width.is_some();
         let self_handle = self.self_handle.clone();
         h_flex()
             .gap_1()
             .group("term-tab-icon")
+            .when(truncate_title_middle, |this| {
+                this.w_full().min_w_0().overflow_hidden()
+            })
             .when(!params.selected, |this| {
                 this.track_focus(&self.focus_handle)
             })
@@ -1662,10 +1694,12 @@ impl Item for TerminalView {
             .child(
                 div()
                     .relative()
+                    .when(truncate_title_middle, |this| this.flex_1().min_w_0())
                     .child(
                         Label::new(title)
                             .single_line()
                             .color(params.text_color())
+                            .when(truncate_title_middle, |this| this.truncate_middle())
                             .when(self.is_renaming(), |this| this.alpha(0.)),
                     )
                     .when_some(self.rename_editor.clone(), |this, editor| {
@@ -1996,7 +2030,7 @@ impl SerializableItem for TerminalView {
 
     fn serialize(
         &mut self,
-        _workspace: &mut Workspace,
+        workspace: &mut Workspace,
         item_id: workspace::ItemId,
         _closing: bool,
         cx: &mut Context<Self>,
@@ -2010,7 +2044,7 @@ impl SerializableItem for TerminalView {
             return None;
         }
 
-        let workspace_id = self.workspace_id?;
+        let workspace_id = workspace.database_id()?;
         let cwd = terminal.working_directory();
         let custom_title = self.custom_title.clone();
         self.needs_serialize = false;
@@ -2082,6 +2116,9 @@ impl SerializableItem for TerminalView {
                     );
                     if custom_title.is_some() {
                         view.custom_title = custom_title;
+                    }
+                    if view.terminal().read(cx).task().is_none() {
+                        view.needs_serialize = true;
                     }
                     view
                 })
@@ -3511,6 +3548,97 @@ mod tests {
             view.set_custom_title(Some("new_label".to_string()), cx);
             assert!(view.needs_serialize);
         });
+    }
+
+    #[gpui::test]
+    async fn test_terminal_view_reconnect_fingerprint_and_reserialize(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        let workspace_id = cx
+            .update(|cx| workspace::WorkspaceDb::global(cx))
+            .next_id()
+            .await
+            .unwrap();
+        workspace.update(cx, |workspace, _| {
+            workspace.database_id_handle().set(Some(workspace_id));
+        });
+        let terminal = project
+            .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+            .await
+            .unwrap();
+        let terminal_view = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    TerminalView::new(
+                        terminal,
+                        workspace.downgrade(),
+                        Some(workspace_id),
+                        project.downgrade(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let old_id = terminal_view.entity_id().as_u64();
+        let serialized = workspace.update(cx, |workspace, cx| {
+            terminal_view.update(cx, |view, cx| {
+                let before = view.reconnect_state_fingerprint(cx);
+                view.set_custom_title(Some("original-title".into()), cx);
+                assert_ne!(before, view.reconnect_state_fingerprint(cx));
+                SerializableItem::serialize(view, workspace, old_id, false, cx).unwrap()
+            })
+        });
+        serialized.await.unwrap();
+        let rewritten = workspace.update(cx, |workspace, cx| {
+            terminal_view.update(cx, |view, cx| {
+                assert!(!view.needs_serialize);
+                view.custom_title = Some("reconnect-title".into());
+                view.mark_for_reconnect_reserialize(cx);
+                SerializableItem::serialize(view, workspace, old_id, false, cx).unwrap()
+            })
+        });
+        rewritten.await.unwrap();
+
+        let restored = window
+            .update(cx, |_, window, cx| {
+                TerminalView::deserialize(
+                    project.clone(),
+                    workspace.downgrade(),
+                    workspace_id,
+                    old_id,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let new_id = restored.entity_id().as_u64();
+        workspace
+            .update(cx, |workspace, cx| {
+                restored.update(cx, |view, cx| {
+                    assert!(view.needs_serialize);
+                    assert_eq!(view.custom_title(), Some("reconnect-title"));
+                    SerializableItem::serialize(view, workspace, new_id, false, cx).unwrap()
+                })
+            })
+            .await
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                TerminalView::cleanup(workspace_id, vec![new_id], window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let db = cx.update(|cx| TerminalDb::global(cx));
+        assert_eq!(db.get_custom_title(old_id, workspace_id).unwrap(), None);
+        assert_eq!(
+            db.get_custom_title(new_id, workspace_id).unwrap().as_deref(),
+            Some("reconnect-title"),
+        );
     }
 
     #[gpui::test]

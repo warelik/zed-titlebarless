@@ -1,5 +1,5 @@
 use gpui::{
-    AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
+    AnyView, App, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle, Global, ManagedView,
     MouseButton, Subscription, WeakFocusHandle,
 };
 use ui::prelude::*;
@@ -271,8 +271,18 @@ impl ModalLayer {
         active_modal.modal.view().downcast::<V>().ok()
     }
 
+    pub(crate) fn active_modal_entity_id(&self) -> Option<EntityId> {
+        self.active_modal
+            .as_ref()
+            .map(|modal| modal.modal.view().entity_id())
+    }
+
     pub fn has_active_modal(&self) -> bool {
         self.active_modal.is_some()
+    }
+
+    pub fn active_modal_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.active_modal.as_ref()?.modal.focus_handle(cx))
     }
 }
 

@@ -2755,6 +2755,11 @@ impl Window {
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
 
+    /// Changes whenever focus moves, even if it later returns to the same element.
+    pub fn focus_generation(&self) -> u64 {
+        self.focus_generation
+    }
+
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
     /// previously focused element that can still receive focus, making it a suitable target
     /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.
@@ -3463,6 +3468,12 @@ impl Window {
     #[cfg(target_os = "macos")]
     pub fn set_native_titlebar_visibility(&self, visible: bool) {
         self.platform_window.set_native_titlebar_visibility(visible);
+    }
+
+    /// Returns the size of a macOS traffic light button, which depends on the SDK the app links against.
+    #[cfg(target_os = "macos")]
+    pub fn traffic_light_size(&self) -> Option<Size<Pixels>> {
+        self.platform_window.traffic_light_size()
     }
 
     /// Sets the application identifier.
