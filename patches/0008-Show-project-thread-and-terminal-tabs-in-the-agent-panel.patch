@@ -9459,7 +9459,7 @@ index e849fa779e..5abd11f59a 100644
              })
              .unwrap_or_default()
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 5c2823d184..0ab35a3971 100644
+index 558a7f3405..e8dfe6f7a6 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -31,11 +31,12 @@ mod workspace_settings;
@@ -9480,7 +9480,7 @@ index 5c2823d184..0ab35a3971 100644
  };
  pub use path_list::{PathList, SerializedPathList};
  pub use remote::RemoteConnectionIdentity;
-@@ -428,15 +429,26 @@ pub fn panel_row_height(cx: &App) -> Option<Pixels> {
+@@ -430,15 +431,26 @@ pub fn panel_row_height(cx: &App) -> Option<Pixels> {
  /// then (and with the title bar in place) they keep the stock inset. The headers' reserved width
  /// (`TRAFFIC_LIGHT_PADDING`) assumes that stock inset, so the centred lights leave up to ~2.5px
  /// more room before the first tab (compact density): not worth reading the live size every frame.
@@ -9514,7 +9514,7 @@ index 5c2823d184..0ab35a3971 100644
      window.set_traffic_light_position(point(inset, inset));
  }
  
-@@ -1898,7 +1910,7 @@ pub struct Workspace {
+@@ -1900,7 +1912,7 @@ pub struct Workspace {
      dirty_items: HashMap<EntityId, Subscription>,
      active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
      leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
@@ -9523,7 +9523,7 @@ index 5c2823d184..0ab35a3971 100644
      app_state: Arc<AppState>,
      dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
      _subscriptions: Vec<Subscription>,
-@@ -2493,7 +2505,7 @@ impl Workspace {
+@@ -2524,7 +2536,7 @@ impl Workspace {
              traffic_light_header_height: ui::Tab::content_height(cx),
              dirty_items: Default::default(),
              active_call,
@@ -9532,7 +9532,7 @@ index 5c2823d184..0ab35a3971 100644
              app_state,
              _observe_current_user,
              _apply_leader_updates,
-@@ -8175,7 +8187,7 @@ impl Workspace {
+@@ -8206,7 +8218,7 @@ impl Workspace {
  
      pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
          if window.is_window_active() {
@@ -9541,7 +9541,7 @@ index 5c2823d184..0ab35a3971 100644
                  let db = WorkspaceDb::global(cx);
                  cx.background_spawn(async move { db.update_timestamp(database_id).await })
                      .detach();
-@@ -8243,7 +8255,12 @@ impl Workspace {
+@@ -8274,7 +8286,12 @@ impl Workspace {
      }
  
      pub fn database_id(&self) -> Option<WorkspaceId> {
@@ -9555,7 +9555,7 @@ index 5c2823d184..0ab35a3971 100644
      }
  
      pub fn serialization_revoked(&self) -> bool {
-@@ -8252,7 +8269,7 @@ impl Workspace {
+@@ -8283,7 +8300,7 @@ impl Workspace {
  
      #[cfg(any(test, feature = "test-support"))]
      pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
@@ -9564,7 +9564,7 @@ index 5c2823d184..0ab35a3971 100644
      }
  
      pub fn session_id(&self) -> Option<String> {
-@@ -8271,7 +8288,7 @@ impl Workspace {
+@@ -8302,7 +8319,7 @@ impl Workspace {
          };
  
          let window_bounds = window.inner_window_bounds();
@@ -9573,7 +9573,7 @@ index 5c2823d184..0ab35a3971 100644
          let has_paths = !self.root_paths(cx).is_empty();
          let db = WorkspaceDb::global(cx);
          let kvp = db::kvp::KeyValueStore::global(cx);
-@@ -8505,6 +8522,7 @@ impl Workspace {
+@@ -8536,6 +8553,7 @@ impl Workspace {
  
      fn revoke_serialization(&mut self) {
          self.serialization_revoked = true;
@@ -9581,7 +9581,7 @@ index 5c2823d184..0ab35a3971 100644
          self.clear_serialization_for_detach();
      }
  
-@@ -9536,7 +9554,8 @@ impl Workspace {
+@@ -9567,7 +9585,8 @@ impl Workspace {
  
      #[cfg(any(test, feature = "test-support"))]
      pub fn set_random_database_id(&mut self) {
@@ -9591,7 +9591,7 @@ index 5c2823d184..0ab35a3971 100644
      }
  
      #[cfg(any(test, feature = "test-support"))]
-@@ -11356,7 +11375,17 @@ impl Render for Workspace {
+@@ -11387,7 +11406,17 @@ impl Render for Workspace {
                                          })
                                          .into_any_element(),
                                  };

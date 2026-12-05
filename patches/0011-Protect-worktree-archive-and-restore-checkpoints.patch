@@ -8048,7 +8048,7 @@ index 0d8a3fe6cd..e8946edfa7 100644
  picker = { workspace = true, features = ["test-support"] }
  project = { workspace = true, features = ["test-support"] }
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 524db498f6..3537937b21 100644
+index 524db498f6..3c7c563cb2 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -149,9 +149,47 @@ pub fn restore_project_group_connection_options(
@@ -8413,7 +8413,7 @@ index 524db498f6..3537937b21 100644
      #[test]
      fn test_fresh_ssh_open_marks_direct_route_after_settings_resolution() {
          let settings = RemoteSettings {
-@@ -2315,6 +2637,1599 @@ mod tests {
+@@ -2315,6 +2637,1686 @@ mod tests {
          );
      }
  
@@ -9862,6 +9862,7 @@ index 524db498f6..3537937b21 100644
 +                    cx,
 +                );
 +            });
++            cx.run_until_parked();
 +            reopened
 +                .update(cx, |multi_workspace, window, cx| {
 +                    multi_workspace.workspace().update(cx, |workspace, cx| {
@@ -9882,6 +9883,92 @@ index 524db498f6..3537937b21 100644
 +            .unwrap()
 +            .await;
 +        assert_eq!(db.test_breakpoint_rows(reconnected_db_id), expected_breakpoints);
++
++        let mut live = store.read_with(cx, |store, _| {
++            store.all_breakpoints().remove(main_path.as_path()).unwrap()
++        });
++        assert_eq!(live.len(), 1);
++        let breakpoint = live.pop().unwrap();
++        assert_eq!(breakpoint.bp, project::debugger::breakpoint_store::Breakpoint::new_standard());
++        reopened_buffer.update(cx, |buffer, cx| {
++            assert_eq!(breakpoint.position, buffer.anchor_before(language::Point::new(0, 2)));
++            buffer.edit([(0_usize..0, "// header\n")], None, cx);
++        });
++        reopened_project
++            .update(cx, |project, cx| project.save_buffer(reopened_buffer.clone(), cx))
++            .await
++            .unwrap();
++        cx.run_until_parked();
++        assert_eq!(
++            reopened_buffer.read_with(cx, |buffer, _| buffer
++                .text_snapshot()
++                .summary_for_anchor::<language::Point>(&breakpoint.position)),
++            language::Point::new(1, 2),
++        );
++        let flush_reopened = |cx: &mut TestAppContext| {
++            reopened
++                .update(cx, |multi_workspace, window, cx| {
++                    multi_workspace.workspace().update(cx, |workspace, cx| {
++                        workspace.flush_serialization(window, cx)
++                    })
++                })
++                .unwrap()
++        };
++        flush_reopened(cx).await;
++        let mut rows = db.test_breakpoint_rows(reconnected_db_id);
++        rows.sort_unstable();
++        let mut expected = vec![
++            (main_path.clone(), 0),
++            (main_path.clone(), 1),
++            expected_breakpoints[2].clone(),
++        ];
++        expected.sort_unstable();
++        assert_eq!(rows, expected);
++
++        store.update(cx, |store, cx| {
++            store.toggle_breakpoint(
++                reopened_buffer.clone(),
++                breakpoint.clone(),
++                project::debugger::breakpoint_store::BreakpointEditAction::Toggle,
++                cx,
++            );
++        });
++        cx.run_until_parked();
++        flush_reopened(cx).await;
++        let mut rows = db.test_breakpoint_rows(reconnected_db_id);
++        rows.sort_unstable();
++        let mut expected = vec![(main_path.clone(), 0), expected_breakpoints[2].clone()];
++        expected.sort_unstable();
++        assert_eq!(rows, expected);
++        assert!(store.read_with(cx, |store, _| {
++            store.all_breakpoints().get(main_path.as_path()).is_none_or(Vec::is_empty)
++        }));
++
++        store.update(cx, |store, cx| {
++            store.toggle_breakpoint(
++                reopened_buffer.clone(),
++                breakpoint.clone(),
++                project::debugger::breakpoint_store::BreakpointEditAction::Toggle,
++                cx,
++            );
++        });
++        cx.run_until_parked();
++        assert_eq!(
++            store.read_with(cx, |store, _| {
++                store.all_breakpoints().get(main_path.as_path()).cloned().unwrap_or_default()
++            }),
++            vec![breakpoint],
++        );
++        flush_reopened(cx).await;
++        let mut rows = db.test_breakpoint_rows(reconnected_db_id);
++        rows.sort_unstable();
++        let mut expected = vec![
++            (main_path.clone(), 0),
++            (main_path.clone(), 1),
++            expected_breakpoints[2].clone(),
++        ];
++        expected.sort_unstable();
++        assert_eq!(rows, expected);
 +
 +        reopened
 +            .read_with(cx, |multi_workspace, cx| {
@@ -10013,7 +10100,7 @@ index 524db498f6..3537937b21 100644
      fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
          cx.update(|cx| {
              let state = AppState::test(cx);
-@@ -2343,7 +4258,14 @@ mod tests {
+@@ -2343,7 +4345,14 @@ mod tests {
          remote_fs
              .insert_tree(
                  path!("/project"),
