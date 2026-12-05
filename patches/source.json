@@ -369,6 +369,10 @@
     ],
     [
       "agent_ui",
+      "test_archive_session_delete_failure_leaves_pending_until_retry"
+    ],
+    [
+      "agent_ui",
       "test_close_during_unavailable_pending_restore_preserves_existing_metadata"
     ],
     [
@@ -394,6 +398,10 @@
     [
       "agent_ui",
       "test_created_worktrees_separate_docker_and_podman_routes"
+    ],
+    [
+      "agent_ui",
+      "test_cross_channel_import_reads_optional_columns_independently"
     ],
     [
       "agent_ui",
@@ -728,6 +736,10 @@
       "test_unknown_legacy_daemon_requires_a_positive_session_match"
     ],
     [
+      "project",
+      "test_worktree_created_at_rpc_timeout_round_trip"
+    ],
+    [
       "recent_projects",
       "test_embedded_add_ssh_server_prompt_focuses_only_active_workspace"
     ],
@@ -849,7 +861,23 @@
     ],
     [
       "sidebar",
+      "test_archive_restore_guard_survives_window_close"
+    ],
+    [
+      "sidebar",
       "test_archive_restore_notices_use_activated_workspace"
+    ],
+    [
+      "sidebar",
+      "test_archive_restore_pooled_open_preserves_unrelated_modal"
+    ],
+    [
+      "sidebar",
+      "test_archive_restore_reused_workspace_preserves_unrelated_modal"
+    ],
+    [
+      "sidebar",
+      "test_archive_restore_settlement_preserves_replacement_modal"
     ],
     [
       "sidebar",
@@ -874,6 +902,10 @@
     [
       "sidebar",
       "test_cancel_archive_restore_dismisses_original_workspace_modal"
+    ],
+    [
+      "sidebar",
+      "test_cancel_archive_restore_preserves_replacement_modal"
     ],
     [
       "sidebar",
