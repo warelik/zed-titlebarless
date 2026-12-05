@@ -345,7 +345,15 @@
     ],
     [
       "agent_ui",
+      "test_archive_cleanup_marker_write_failure_releases_reservation"
+    ],
+    [
+      "agent_ui",
       "test_archive_cleanup_retries_after_ref_deletion"
+    ],
+    [
+      "agent_ui",
+      "test_archive_restore_and_delete_reservations_are_mutually_exclusive"
     ],
     [
       "agent_ui",
@@ -354,6 +362,10 @@
     [
       "agent_ui",
       "test_archive_route_matches_ssh_arguments_and_rejects_unknown_targets"
+    ],
+    [
+      "agent_ui",
+      "test_archive_routes_match_renamed_docker_by_identity_and_engine"
     ],
     [
       "agent_ui",
@@ -450,6 +462,22 @@
     [
       "agent_ui",
       "test_panel_load_preserves_terminal_from_another_remote_connection"
+    ],
+    [
+      "agent_ui",
+      "test_partial_archive_cleanup_reloads_and_retries_delete"
+    ],
+    [
+      "agent_ui",
+      "test_remote_archive_head_requires_one_full_nonzero_object_id"
+    ],
+    [
+      "agent_ui",
+      "test_remote_archive_worktree_list_preserves_paths_and_checkout_kind"
+    ],
+    [
+      "agent_ui",
+      "test_remote_archive_worktree_list_rejects_malformed_records"
     ],
     [
       "agent_ui",
@@ -609,7 +637,15 @@
     ],
     [
       "git",
+      "test_archive_git_reads_honor_deadline_and_cancel"
+    ],
+    [
+      "git",
       "test_local_archive_restore_survives_branch_recreation_failure"
+    ],
+    [
+      "git",
+      "test_parse_archive_worktrees_requires_complete_nul_records"
     ],
     [
       "git",
@@ -813,6 +849,10 @@
     ],
     [
       "sidebar",
+      "test_archive_restore_notices_use_activated_workspace"
+    ],
+    [
+      "sidebar",
       "test_archive_selected_thread_archives_closed_linked_worktree"
     ],
     [
@@ -830,6 +870,10 @@
     [
       "sidebar",
       "test_cancel_archive_restore_before_checkout_creation"
+    ],
+    [
+      "sidebar",
+      "test_cancel_archive_restore_dismisses_original_workspace_modal"
     ],
     [
       "sidebar",
@@ -913,6 +957,10 @@
     ],
     [
       "sidebar",
+      "test_delete_archived_thread_in_other_window_waits_for_restore"
+    ],
+    [
+      "sidebar",
       "test_discard_mixed_workspace_draft_closes_only_archived_worktree_items"
     ],
     [
@@ -934,6 +982,10 @@
     [
       "sidebar",
       "test_failed_close_terminal_entry_retains_metadata_until_session_kill_succeeds"
+    ],
+    [
+      "sidebar",
+      "test_find_workspace_across_windows_ignores_detached_and_staged_workspaces"
     ],
     [
       "sidebar",
@@ -1038,6 +1090,10 @@
     [
       "sidebar",
       "test_rename_thread_from_sidebar_updates_title_override"
+    ],
+    [
+      "sidebar",
+      "test_restore_rootless_local_thread_uses_held_workspace_when_remote_is_active"
     ],
     [
       "sidebar",

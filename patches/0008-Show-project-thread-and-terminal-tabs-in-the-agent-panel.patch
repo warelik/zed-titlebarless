@@ -2177,10 +2177,27 @@ index 006c7f33c9..f5c6f30d31 100644
      }
  }
 diff --git a/crates/agent_ui/src/threads_archive_view.rs b/crates/agent_ui/src/threads_archive_view.rs
-index 76b86e3ece..633e395691 100644
+index 76b86e3ece..4546b61f19 100644
 --- a/crates/agent_ui/src/threads_archive_view.rs
 +++ b/crates/agent_ui/src/threads_archive_view.rs
-@@ -42,8 +42,8 @@ use ui::{
+@@ -10,7 +10,6 @@ use crate::thread_metadata_store::{
+ use crate::{Agent, ArchiveSelectedThread, RemoveSelectedThread};
+ 
+ use agent::ThreadStore;
+-use agent_client_protocol::v2::schema as acp;
+ use agent_settings::AgentSettings;
+ use chrono::{DateTime, Datelike as _, Local, NaiveDate, TimeDelta, Utc};
+ use collections::HashMap;
+@@ -32,7 +31,7 @@ use platform_title_bar::{
+     SidebarWindowControls, TitleBarSettings, apply_title_bar_insets, sidebar_header_height,
+     traffic_light_drag_area,
+ };
+-use project::{AgentId, AgentServerStore};
++use project::AgentServerStore;
+ use settings::Settings as _;
+ use theme::ActiveTheme;
+ use ui::{
+@@ -42,8 +41,8 @@ use ui::{
  use util::ResultExt;
  use util::paths::PathExt;
  use workspace::{
@@ -2191,7 +2208,7 @@ index 76b86e3ece..633e395691 100644
  };
  
  use zed_actions::agents_sidebar::FocusSidebarFilter;
-@@ -155,6 +155,7 @@ pub struct ThreadsArchiveView {
+@@ -155,6 +154,7 @@ pub struct ThreadsArchiveView {
      agent_connection_store: WeakEntity<AgentConnectionStore>,
      agent_server_store: WeakEntity<AgentServerStore>,
      restoring: HashSet<ThreadId>,
@@ -2199,7 +2216,7 @@ index 76b86e3ece..633e395691 100644
      archived_thread_ids: HashSet<ThreadId>,
      archived_branch_names: HashMap<ThreadId, HashMap<PathBuf, String>>,
      _load_branch_names_task: Task<()>,
-@@ -229,6 +230,7 @@ impl ThreadsArchiveView {
+@@ -229,6 +229,7 @@ impl ThreadsArchiveView {
              agent_connection_store,
              agent_server_store,
              restoring: HashSet::default(),
@@ -2207,16 +2224,56 @@ index 76b86e3ece..633e395691 100644
              archived_thread_ids: HashSet::default(),
              archived_branch_names: HashMap::default(),
              _load_branch_names_task: Task::ready(()),
-@@ -445,7 +447,7 @@ impl ThreadsArchiveView {
+@@ -439,13 +440,16 @@ impl ThreadsArchiveView {
+         self.archive_thread(thread.thread_id, cx);
+     }
+ 
+-    fn unarchive_thread(
++    pub(crate) fn unarchive_thread(
+         &mut self,
+         thread: ThreadMetadata,
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
 -        if self.restoring.contains(&thread.thread_id) {
++        if self.refuse_archive_cleanup_pending(thread.thread_id, cx) {
++            return;
++        }
 +        if self.restoring.contains(&thread.thread_id) || self.deleting.contains(&thread.thread_id) {
              return;
          }
  
-@@ -689,7 +691,9 @@ impl ThreadsArchiveView {
+@@ -460,6 +464,29 @@ impl ThreadsArchiveView {
+         cx.emit(ThreadsArchiveViewEvent::Activate { thread });
+     }
+ 
++    fn refuse_archive_cleanup_pending(&self, thread_id: ThreadId, cx: &mut App) -> bool {
++        if !ThreadMetadataStore::global(cx)
++            .read(cx)
++            .is_archive_cleanup_pending(thread_id)
++        {
++            return false;
++        }
++        self.workspace
++            .update(cx, |workspace, cx| {
++                struct ArchiveCleanupPending;
++                workspace.show_toast(
++                    Toast::new(
++                        NotificationId::unique::<ArchiveCleanupPending>(),
++                        "This thread is pending permanent deletion. Choose Delete Thread to retry.",
++                    )
++                    .autohide(),
++                    cx,
++                );
++            })
++            .ok();
++        true
++    }
++
+     fn show_project_picker_for_thread(
+         &mut self,
+         thread: ThreadMetadata,
+@@ -689,7 +716,9 @@ impl ThreadsArchiveView {
                          }
                      }));
  
@@ -2227,18 +2284,80 @@ index 76b86e3ece..633e395691 100644
                      base.status(AgentThreadStatus::Running)
                          .action_slot(
                              IconButton::new("cancel-restore", IconName::Close)
-@@ -816,36 +820,71 @@ impl ThreadsArchiveView {
-         agent: AgentId,
+@@ -726,17 +755,9 @@ impl ThreadsArchiveView {
+                                 }
+                             })
+                             .on_click({
+-                                let agent = thread.agent_id.clone();
+                                 let thread_id = thread.thread_id;
+-                                let session_id = thread.session_id.clone();
+                                 cx.listener(move |this, _, _, cx| {
+-                                    this.preserve_selection_on_next_update = true;
+-                                    this.delete_thread(
+-                                        thread_id,
+-                                        session_id.clone(),
+-                                        agent.clone(),
+-                                        cx,
+-                                    );
++                                    this.request_delete_thread(thread_id, cx);
+                                     cx.stop_propagation();
+                                 })
+                             }),
+@@ -800,59 +821,106 @@ impl ThreadsArchiveView {
+             return;
+         };
+ 
+-        self.preserve_selection_on_next_update = true;
+-        self.delete_thread(
+-            thread.thread_id,
+-            thread.session_id.clone(),
+-            thread.agent_id.clone(),
+-            cx,
+-        );
++        self.request_delete_thread(thread.thread_id, cx);
+     }
+ 
+-    fn delete_thread(
++    fn request_delete_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
++        if let Some(task) = self.delete_thread(thread_id, cx) {
++            task.detach_and_log_err(cx);
++        }
++    }
++
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn test_delete_thread(
+         &mut self,
+         thread_id: ThreadId,
+-        session_id: Option<acp::SessionId>,
+-        agent: AgentId,
          cx: &mut Context<Self>,
-     ) {
+-    ) {
 -        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx));
 -
 -        let agent = Agent::from(agent);
--
++    ) -> Option<Task<anyhow::Result<()>>> {
++        self.delete_thread(thread_id, cx)
++    }
+ 
 -        let Some(agent_connection_store) = self.agent_connection_store.upgrade() else {
+-            return;
++    fn delete_thread(
++        &mut self,
++        thread_id: ThreadId,
++        cx: &mut Context<Self>,
++    ) -> Option<Task<anyhow::Result<()>>> {
 +        let store = ThreadMetadataStore::global(cx);
-+        let Some(metadata) = store.read(cx).entry(thread_id) else {
-             return;
++        let metadata = store.read(cx).entry(thread_id)?;
++        let session_id = metadata.session_id.clone();
++        let agent = Agent::from(metadata.agent_id.clone());
++        if self.restoring.contains(&thread_id) || self.deleting.contains(&thread_id) {
++            return None;
++        }
++        let Some(cleanup) =
++            store.update(cx, |store, cx| store.start_archive_cleanup(thread_id, cx))
++        else {
++            self.show_delete_error("Another window is restoring or deleting this thread.", cx);
++            return None;
          };
 -        let fs = <dyn Fs>::global(cx);
 -
@@ -2251,47 +2370,24 @@ index 76b86e3ece..633e395691 100644
 -        cx.spawn(async move |_this, cx| {
 -            crate::thread_worktree_archive::cleanup_thread_archived_worktrees(thread_id, cx).await;
 -
-+        let remote_connection = metadata.remote_connection.clone();
-+        if self.restoring.contains(&thread_id) || !self.deleting.insert(thread_id) {
-+            return;
-+        }
++        self.deleting.insert(thread_id);
++        self.preserve_selection_on_next_update = true;
 +        cx.notify();
-+        let pending_archive = store.read(cx).cancel_pending_archive(thread_id);
-+        let agent = Agent::from(agent);
 +        let agent_connection_store = self.agent_connection_store.clone();
-+        let workspace = self.workspace.clone();
-+        cx.spawn(async move |this, cx| {
-+            if let Some(pending_archive) = pending_archive {
-+                pending_archive.await;
-+            }
-+            let cleanup = crate::thread_worktree_archive::cleanup_thread_archived_worktrees(
-+                thread_id,
-+                remote_connection.as_ref(),
-+                cx,
-+            )
-+            .await;
++        Some(cx.spawn(async move |this, cx| {
++            let cleanup = cleanup.await;
 +            this.update(cx, |this, cx| {
 +                this.deleting.remove(&thread_id);
++                if let Err(error) = &cleanup {
++                    this.show_delete_error(
++                        &format!("Could not delete archived thread: {error:#}"),
++                        cx,
++                    );
++                }
 +                cx.notify();
 +            })
 +            .ok();
-+            if let Err(error) = cleanup {
-+                workspace
-+                    .update(cx, |workspace, cx| {
-+                        struct DeleteArchivedThreadError;
-+                        workspace.show_toast(
-+                            Toast::new(
-+                                NotificationId::unique::<DeleteArchivedThreadError>(),
-+                                format!("Could not delete archived thread: {error:#}"),
-+                            )
-+                            .autohide(),
-+                            cx,
-+                        );
-+                    })
-+                    .ok();
-+                return Err(error);
-+            }
-+            store.update(cx, |store, cx| store.delete(thread_id, cx));
++            cleanup?;
 +            let (Some(agent_connection_store), Some(session_id)) =
 +                (agent_connection_store.upgrade(), session_id)
 +            else {
@@ -2300,7 +2396,11 @@ index 76b86e3ece..633e395691 100644
 +            let task = agent_connection_store.update(cx, |store, cx| {
 +                let fs = <dyn Fs>::global(cx);
 +                store
-+                    .request_connection(agent.clone(), agent.server(fs, ThreadStore::global(cx)), cx)
++                    .request_connection(
++                        agent.clone(),
++                        agent.server(fs, ThreadStore::global(cx)),
++                        cx,
++                    )
 +                    .read(cx)
 +                    .wait_for_connection()
 +            });
@@ -2325,6 +2425,65 @@ index 76b86e3ece..633e395691 100644
                  } else {
                      Task::ready(Ok(()))
                  }
+             });
+             task.await
+-        })
+-        .detach_and_log_err(cx);
++        }))
++    }
++
++    fn show_delete_error(&self, message: &str, cx: &mut App) {
++        self.workspace
++            .update(cx, |workspace, cx| {
++                struct DeleteArchivedThreadError;
++                workspace.show_toast(
++                    Toast::new(
++                        NotificationId::unique::<DeleteArchivedThreadError>(),
++                        message.to_owned(),
++                    )
++                    .autohide(),
++                    cx,
++                );
++            })
++            .ok();
+     }
+ 
+     fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+@@ -1246,14 +1314,20 @@ impl ProjectPickerDelegate {
+         window: &mut Window,
+         cx: &mut Context<Picker<Self>>,
+     ) {
+-        self.thread.worktree_paths =
+-            super::thread_metadata_store::WorktreePaths::from_folder_paths(&paths);
+-        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+-            store.update_working_directories(self.thread.thread_id, paths, cx);
+-        });
+-
++        let thread_id = self.thread.thread_id;
+         self.archive_view
+             .update(cx, |view, cx| {
++                let store = ThreadMetadataStore::global(cx);
++                if view.refuse_archive_cleanup_pending(thread_id, cx)
++                    || store.read(cx).entry(thread_id).is_none()
++                {
++                    return;
++                }
++                self.thread.worktree_paths =
++                    super::thread_metadata_store::WorktreePaths::from_folder_paths(&paths);
++                store.update(cx, |store, cx| {
++                    store.update_working_directories(thread_id, paths, cx)
++                });
+                 view.selection = None;
+                 view.reset_filter_editor_text(window, cx);
+                 cx.emit(ThreadsArchiveViewEvent::Activate {
+@@ -1787,6 +1861,7 @@ async fn load_project_picker_workspaces(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use agent_client_protocol::v2::schema as acp;
+     use db::sqlez::statement::Statement;
+     use std::path::Path;
+     use util::path;
 diff --git a/crates/fs/src/fake_git_repo.rs b/crates/fs/src/fake_git_repo.rs
 index 249d83874a..69b198c5f3 100644
 --- a/crates/fs/src/fake_git_repo.rs
@@ -7740,10 +7899,10 @@ index 1545ef5c20..5f325fef89 100644
  }
 diff --git a/crates/sidebar/src/thread_tabs.rs b/crates/sidebar/src/thread_tabs.rs
 new file mode 100644
-index 0000000000..39471eac3a
+index 0000000000..8f2c590a51
 --- /dev/null
 +++ b/crates/sidebar/src/thread_tabs.rs
-@@ -0,0 +1,949 @@
+@@ -0,0 +1,958 @@
 +use super::*;
 +use gpui::{Bounds, Point, ScrollHandle};
 +use std::ops::Range;
@@ -8534,7 +8693,14 @@ index 0000000000..39471eac3a
 +                    this.selection = None;
 +                    match &thread_workspace {
 +                        ThreadEntryWorkspace::Open(workspace) => {
-+                            this.activate_thread(metadata.clone(), workspace, false, window, cx);
++                            this.activate_thread(
++                                metadata.clone(),
++                                workspace,
++                                false,
++                                None,
++                                window,
++                                cx,
++                            );
 +                        }
 +                        ThreadEntryWorkspace::Closed {
 +                            folder_paths,
@@ -8544,6 +8710,8 @@ index 0000000000..39471eac3a
 +                                metadata.clone(),
 +                                folder_paths.clone(),
 +                                project_group_key,
++                                None,
++                                Vec::new(),
 +                                window,
 +                                cx,
 +                            );
