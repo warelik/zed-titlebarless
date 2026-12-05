@@ -200,7 +200,7 @@ index afaa96392b..f259696b95 100644
                              let path = path.clone();
                              let db = EditorDb::global(cx);
 diff --git a/crates/editor/src/items.rs b/crates/editor/src/items.rs
-index f5f2bb66b7..eedceccb48 100644
+index f5f2bb66b7..cd0a232ac1 100644
 --- a/crates/editor/src/items.rs
 +++ b/crates/editor/src/items.rs
 @@ -1,7 +1,7 @@
@@ -263,7 +263,7 @@ index f5f2bb66b7..eedceccb48 100644
      item::{FollowEvent, ProjectItemKind},
      searchable::SearchOptions,
  };
-@@ -632,6 +640,25 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
+@@ -632,6 +640,31 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
      }
  }
  
@@ -286,10 +286,16 @@ index f5f2bb66b7..eedceccb48 100644
 +        .or_else(|| File::from_dyn(Some(file)).map(|file| file.abs_path(cx)))
 +}
 +
++fn reconnect_buffer_is_dirty(buffer: &Buffer) -> bool {
++    // Disconnect makes the buffer read-only without saving its edits.
++    buffer.is_dirty()
++        || (buffer.capability() == Capability::ReadOnly && buffer.has_unsaved_edits())
++}
++
  impl Item for Editor {
      type Event = EditorEvent;
  
-@@ -915,6 +942,201 @@ impl Item for Editor {
+@@ -915,6 +948,201 @@ impl Item for Editor {
          self.buffer().read(cx).read(cx).is_dirty()
      }
  
@@ -366,7 +372,7 @@ index f5f2bb66b7..eedceccb48 100644
 +            buffer.entity_id().hash(&mut state);
 +            let buffer = buffer.read(cx);
 +            buffer.version().hash(&mut state);
-+            buffer.is_dirty().hash(&mut state);
++            reconnect_buffer_is_dirty(buffer).hash(&mut state);
 +            buffer.non_text_state_update_count().hash(&mut state);
 +            buffer.saved_mtime().hash(&mut state);
 +            buffer
@@ -428,7 +434,7 @@ index f5f2bb66b7..eedceccb48 100644
 +                    .context("cannot identify file-backed editor during reconnect")
 +            })
 +            .transpose()?;
-+        let is_dirty = buffer_read.is_dirty();
++        let is_dirty = reconnect_buffer_is_dirty(buffer_read);
 +        let mtime = buffer_read.saved_mtime();
 +        let content_language_detection_enabled = buffer_read.content_language_detection_enabled();
 +        let buffer_toggled_read_only = buffer_read.has_user_read_only_override();
@@ -491,7 +497,7 @@ index f5f2bb66b7..eedceccb48 100644
      fn capability(&self, cx: &App) -> Capability {
          self.capability(cx)
      }
-@@ -1119,7 +1341,7 @@ impl Item for Editor {
+@@ -1119,7 +1347,7 @@ impl Item for Editor {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -500,7 +506,7 @@ index f5f2bb66b7..eedceccb48 100644
          if let Some(workspace_entity) = &workspace.weak_handle().upgrade() {
              cx.subscribe(
                  workspace_entity,
-@@ -1250,6 +1472,293 @@ impl Item for Editor {
+@@ -1250,6 +1478,293 @@ impl Item for Editor {
      }
  }
  
@@ -794,7 +800,7 @@ index f5f2bb66b7..eedceccb48 100644
  impl SerializableItem for Editor {
      fn serialized_item_kind() -> &'static str {
          "Editor"
-@@ -1272,12 +1781,15 @@ impl SerializableItem for Editor {
+@@ -1272,12 +1787,15 @@ impl SerializableItem for Editor {
  
      fn deserialize(
          project: Entity<Project>,
@@ -811,7 +817,7 @@ index f5f2bb66b7..eedceccb48 100644
          let serialized_editor = match EditorDb::global(cx)
              .get_serialized_editor(item_id, workspace_id)
              .context("Failed to query editor state")
-@@ -1356,7 +1868,9 @@ impl SerializableItem for Editor {
+@@ -1356,7 +1874,9 @@ impl SerializableItem for Editor {
                          cx.new(|cx| {
                              let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
  
@@ -822,7 +828,7 @@ index f5f2bb66b7..eedceccb48 100644
                              editor
                          })
                      })
-@@ -1394,7 +1908,9 @@ impl SerializableItem for Editor {
+@@ -1394,7 +1914,9 @@ impl SerializableItem for Editor {
                                  let mut editor =
                                      Editor::for_buffer(buffer, Some(project), window, cx);
  
@@ -833,7 +839,7 @@ index f5f2bb66b7..eedceccb48 100644
                                  editor
                              })
                          })
-@@ -1423,7 +1939,9 @@ impl SerializableItem for Editor {
+@@ -1423,7 +1945,9 @@ impl SerializableItem for Editor {
                                  cx.new(|cx| {
                                      let mut editor =
                                          Editor::for_buffer(buffer, Some(project), window, cx);
@@ -844,7 +850,7 @@ index f5f2bb66b7..eedceccb48 100644
                                      editor
                                  })
                              })
-@@ -1451,7 +1969,9 @@ impl SerializableItem for Editor {
+@@ -1451,7 +1975,9 @@ impl SerializableItem for Editor {
                      cx.new(|cx| {
                          let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
  
@@ -855,7 +861,7 @@ index f5f2bb66b7..eedceccb48 100644
                          editor
                      })
                  })
-@@ -2870,22 +3390,12 @@ mod tests {
+@@ -2870,22 +3396,12 @@ mod tests {
          project: Entity<Project>,
          cx: &mut VisualTestContext,
      ) -> Entity<Editor> {
@@ -3992,7 +3998,7 @@ index 48a31d39f6..61e644cd0f 100644
 +        .unwrap();
 +}
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 293680d47d..f1465d3aec 100644
+index 84b3c0cbdb..9e2945630d 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -5,7 +5,8 @@ use crate::{
@@ -5380,7 +5386,7 @@ index c53629406e..8043a38491 100644
                  });
                  save_all.ok()
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 5f287040cd..558a7f3405 100644
+index d5251df49f..f24f154c3a 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -70,8 +70,10 @@ use gpui::{
@@ -6663,7 +6669,7 @@ index 5f287040cd..558a7f3405 100644
                  item_ids_by_kind
                      .into_iter()
                      .map(|(item_kind, loaded_items)| {
-@@ -9973,9 +10514,31 @@ impl Drop for StopRestoringOnDrop {
+@@ -9983,9 +10524,31 @@ impl Drop for StopRestoringOnDrop {
  }
  
  fn open_items(
@@ -6695,7 +6701,7 @@ index 5f287040cd..558a7f3405 100644
      window: &mut Window,
      cx: &mut Context<Workspace>,
  ) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
-@@ -9993,16 +10556,24 @@ fn open_items(
+@@ -10003,16 +10566,24 @@ fn open_items(
              }
          });
      let restored_items = serialized_workspace.map(|serialized_workspace| {
@@ -6730,7 +6736,7 @@ index 5f287040cd..558a7f3405 100644
      });
  
      cx.spawn_in(window, async move |workspace, cx| {
-@@ -10085,6 +10656,11 @@ fn open_items(
+@@ -10095,6 +10666,11 @@ fn open_items(
  
          let tasks = futures::future::join_all(tasks);
          for (ix, path_open_result) in tasks.await.into_iter().flatten() {
@@ -6742,7 +6748,7 @@ index 5f287040cd..558a7f3405 100644
              opened_items[ix] = Some(path_open_result);
          }
  
-@@ -11166,10 +11742,15 @@ pub async fn apply_restored_multiworkspace_state(
+@@ -11176,10 +11752,15 @@ pub async fn apply_restored_multiworkspace_state(
      if !project_groups.is_empty() {
          // Resolve linked worktree paths to their main repo paths so
          // stale keys from previous sessions get normalized and deduped.
@@ -6761,7 +6767,7 @@ index 5f287040cd..558a7f3405 100644
                  continue;
              }
              let mut resolved_paths = Vec::new();
-@@ -11185,9 +11766,15 @@ pub async fn apply_restored_multiworkspace_state(
+@@ -11195,9 +11776,15 @@ pub async fn apply_restored_multiworkspace_state(
                      resolved_paths.push(path.to_path_buf());
                  }
              }
@@ -6779,7 +6785,7 @@ index 5f287040cd..558a7f3405 100644
                  resolved_groups.push(SerializedProjectGroupState {
                      key: resolved,
                      expanded,
-@@ -11441,6 +12028,8 @@ async fn join_channel_internal(
+@@ -11451,6 +12038,8 @@ async fn join_channel_internal(
  
  fn serialize_pane_handle(
      pane_handle: &Entity<Pane>,
@@ -6788,7 +6794,7 @@ index 5f287040cd..558a7f3405 100644
      window: &mut Window,
      cx: &mut App,
  ) -> SerializedPane {
-@@ -11457,7 +12046,13 @@ fn serialize_pane_handle(
+@@ -11467,7 +12056,13 @@ fn serialize_pane_handle(
              .items()
              .enumerate()
              .filter_map(|(index, handle)| {
@@ -6803,7 +6809,7 @@ index 5f287040cd..558a7f3405 100644
                      if pinned_region.contains(&index) {
                          pinned_count -= 1;
                      }
-@@ -11465,15 +12060,19 @@ fn serialize_pane_handle(
+@@ -11475,15 +12070,19 @@ fn serialize_pane_handle(
                  };
  
                  Some(SerializedItem {
@@ -6828,7 +6834,7 @@ index 5f287040cd..558a7f3405 100644
      };
  
      SerializedPane::new(items, active, pinned_count)
-@@ -11639,8 +12238,13 @@ fn matches_remote_location(
+@@ -11649,8 +12248,13 @@ fn matches_remote_location(
      requested: &RemoteConnectionOptions,
  ) -> bool {
      match (connection, requested) {
@@ -6844,7 +6850,7 @@ index 5f287040cd..558a7f3405 100644
          }
          (RemoteConnectionOptions::Wsl(connection), RemoteConnectionOptions::Wsl(requested)) => {
              // The WSL username is not consistently populated in the workspace location, so ignore it for now.
-@@ -11649,7 +12253,10 @@ fn matches_remote_location(
+@@ -11659,7 +12263,10 @@ fn matches_remote_location(
          (
              RemoteConnectionOptions::Docker(connection),
              RemoteConnectionOptions::Docker(requested),
@@ -6856,7 +6862,7 @@ index 5f287040cd..558a7f3405 100644
          #[cfg(any(test, feature = "test-support"))]
          (RemoteConnectionOptions::Mock(connection), RemoteConnectionOptions::Mock(requested)) => {
              connection.id == requested.id
-@@ -11658,35 +12265,48 @@ fn matches_remote_location(
+@@ -11668,35 +12275,48 @@ fn matches_remote_location(
      }
  }
  
@@ -6931,7 +6937,7 @@ index 5f287040cd..558a7f3405 100644
      }
  }
  
-@@ -11811,16 +12431,23 @@ pub fn find_existing_workspace(
+@@ -11821,16 +12441,23 @@ pub fn find_existing_workspace(
                          }
  
                          let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
@@ -6965,7 +6971,7 @@ index 5f287040cd..558a7f3405 100644
                              }
                          };
  
-@@ -12311,6 +12938,28 @@ pub fn create_and_open_local_file(
+@@ -12321,6 +12948,28 @@ pub fn create_and_open_local_file(
      })
  }
  
@@ -6994,7 +7000,7 @@ index 5f287040cd..558a7f3405 100644
  pub fn open_remote_project_with_new_connection(
      window: WindowHandle<MultiWorkspace>,
      remote_connection: Arc<dyn RemoteConnection>,
-@@ -12318,27 +12967,51 @@ pub fn open_remote_project_with_new_connection(
+@@ -12328,27 +12977,51 @@ pub fn open_remote_project_with_new_connection(
      delegate: Arc<dyn RemoteClientDelegate>,
      app_state: Arc<AppState>,
      paths: Vec<PathBuf>,
@@ -7056,7 +7062,7 @@ index 5f287040cd..558a7f3405 100644
          };
  
          let project = cx.update(|cx| {
-@@ -12354,7 +13027,7 @@ pub fn open_remote_project_with_new_connection(
+@@ -12364,7 +13037,7 @@ pub fn open_remote_project_with_new_connection(
              )
          });
  
@@ -7065,7 +7071,7 @@ index 5f287040cd..558a7f3405 100644
              project,
              paths,
              workspace_id,
-@@ -12363,9 +13036,16 @@ pub fn open_remote_project_with_new_connection(
+@@ -12373,9 +13046,16 @@ pub fn open_remote_project_with_new_connection(
              window,
              None,
              None,
@@ -7082,7 +7088,7 @@ index 5f287040cd..558a7f3405 100644
          Ok((Some(workspace), items))
      })
  }
-@@ -12393,12 +13073,63 @@ pub fn open_remote_project_with_existing_connection(
+@@ -12403,12 +13083,63 @@ pub fn open_remote_project_with_existing_connection(
              window,
              provisional_project_group_key,
              source_workspace,
@@ -7147,7 +7153,7 @@ index 5f287040cd..558a7f3405 100644
  async fn open_remote_project_inner(
      project: Entity<Project>,
      paths: Vec<PathBuf>,
-@@ -12408,17 +13139,32 @@ async fn open_remote_project_inner(
+@@ -12418,17 +13149,32 @@ async fn open_remote_project_inner(
      window: WindowHandle<MultiWorkspace>,
      provisional_project_group_key: Option<ProjectGroupKey>,
      source_workspace: Option<WeakEntity<Workspace>>,
@@ -7186,7 +7192,7 @@ index 5f287040cd..558a7f3405 100644
          match result {
              Ok((_, project_path)) => {
                  project_paths_to_open.push((path, Some(project_path)));
-@@ -12429,80 +13175,247 @@ async fn open_remote_project_inner(
+@@ -12439,80 +13185,247 @@ async fn open_remote_project_inner(
          };
      }
  
@@ -7486,7 +7492,7 @@ index 5f287040cd..558a7f3405 100644
          && items.iter().all(Option::is_none)
          && let Ok(task) = window.update(cx, |_, window, cx| {
              workspace.update(cx, |workspace, cx| workspace.open_readme(window, cx))
-@@ -12511,6 +13424,138 @@ async fn open_remote_project_inner(
+@@ -12521,6 +13434,138 @@ async fn open_remote_project_inner(
          task.await;
      }
  
@@ -7625,7 +7631,7 @@ index 5f287040cd..558a7f3405 100644
      workspace.update(cx, |workspace, cx| {
          for error in project_path_errors {
              if error.error_code() == proto::ErrorCode::DevServerProjectPathDoesNotExist {
-@@ -12523,10 +13568,10 @@ async fn open_remote_project_inner(
+@@ -12533,10 +13578,10 @@ async fn open_remote_project_inner(
          }
      });
  
@@ -7638,7 +7644,7 @@ index 5f287040cd..558a7f3405 100644
  }
  
  fn deserialize_remote_project(
-@@ -12536,12 +13581,10 @@ fn deserialize_remote_project(
+@@ -12546,12 +13591,10 @@ fn deserialize_remote_project(
  ) -> Task<Result<(WorkspaceId, Option<SerializedWorkspace>)>> {
      let db = cx.update(|cx| WorkspaceDb::global(cx));
      cx.background_spawn(async move {
@@ -7653,7 +7659,7 @@ index 5f287040cd..558a7f3405 100644
          let workspace_id = if let Some(workspace_id) =
              serialized_workspace.as_ref().map(|workspace| workspace.id)
          {
-@@ -13295,11 +14338,10 @@ pub fn remote_workspace_position_from_db(
+@@ -13305,11 +14348,10 @@ pub fn remote_workspace_position_from_db(
      let kvp = db::kvp::KeyValueStore::global(cx);
  
      cx.background_spawn(async move {
@@ -7667,7 +7673,7 @@ index 5f287040cd..558a7f3405 100644
  
          let (window_bounds, display) = if let Some(bounds) = window_bounds_env_override() {
              (Some(WindowBounds::Windowed(bounds)), None)
-@@ -13438,6 +14480,600 @@ mod tests {
+@@ -13448,6 +14490,602 @@ mod tests {
      use util::path;
      use util::rel_path::rel_path;
  
@@ -7707,7 +7713,9 @@ index 5f287040cd..558a7f3405 100644
 +        let file = root.join("explicit.txt");
 +        fs.insert_tree(root, json!({ "explicit.txt": "" })).await;
 +        let project = Project::test(fs.clone(), [root], cx).await;
-+        let other_project = Project::test(fs, [], cx).await;
++        let other_root = Path::new(path!("/other-project"));
++        fs.insert_tree(other_root, json!({})).await;
++        let other_project = Project::test(fs, [other_root], cx).await;
 +        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
 +        let workspace_id = cx.update(|cx| WorkspaceDb::global(cx)).next_id().await.unwrap();
 +        let serialized = SerializedWorkspace {
@@ -8268,7 +8276,7 @@ index 5f287040cd..558a7f3405 100644
      #[test]
      fn test_render_window_title_format_omits_empty_segments() {
          let context = WindowTitleContext {
-@@ -19802,7 +21438,7 @@ mod tests {
+@@ -19812,7 +21450,7 @@ mod tests {
                  }
                  pane.set_pinned_count(pinned_count);
              });
@@ -8277,7 +8285,7 @@ index 5f287040cd..558a7f3405 100644
          })
      }
  
-@@ -19823,6 +21459,8 @@ mod tests {
+@@ -19833,6 +21471,8 @@ mod tests {
                          &weak_pane,
                          WorkspaceId::from_i64(1),
                          workspace,

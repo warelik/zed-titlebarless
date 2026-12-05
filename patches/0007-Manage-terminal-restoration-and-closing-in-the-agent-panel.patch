@@ -19,7 +19,7 @@ index 2da8b67677..3526a8d36e 100644
   "theme_settings",
   "ui",
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 403b20fb7f..7ede80a65c 100644
+index 403b20fb7f..cf66fb593c 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -41,7 +41,8 @@ use crate::agent_connection_store::AgentConnectionStore;
@@ -3405,7 +3405,7 @@ index 403b20fb7f..7ede80a65c 100644
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -15259,4 +17292,3449 @@ mod tests {
+@@ -15259,4 +17292,3452 @@ mod tests {
              );
          });
      }
@@ -5416,6 +5416,7 @@ index 403b20fb7f..7ede80a65c 100644
 +    #[gpui::test]
 +    async fn test_late_terminal_restore_preserves_workspace_focus(app: &mut TestAppContext) {
 +        let (workspace, panel, mut cx) = setup_workspace_panel(app).await;
++        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
 +        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
 +        let fs = project.read_with(&cx, |project, _| project.fs().clone());
 +        let other_project = Project::test(fs, [], app).await;
@@ -5508,6 +5509,8 @@ index 403b20fb7f..7ede80a65c 100644
 +            multi_workspace.update_in(&mut cx, |multi_workspace, window, cx| {
 +                multi_workspace.retain_active_workspace(cx);
 +                let selected = multi_workspace.test_add_workspace(other_project, window, cx);
++                let selected_pane = selected.read(cx).active_pane().clone();
++                selected_pane.update(cx, |pane, _| pane.set_should_display_welcome_page(false));
 +                let selected_focus = selected.read(cx).focus_handle(cx);
 +                (selected, selected_focus)
 +            });
@@ -7201,7 +7204,7 @@ index cfb946e081..ba038c33d3 100644
      /// previously focused element that can still receive focus, making it a suitable target
      /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.
 diff --git a/crates/recent_projects/src/disconnected_overlay.rs b/crates/recent_projects/src/disconnected_overlay.rs
-index 7755fc476f..adf6445a5e 100644
+index 7755fc476f..a23b4a39aa 100644
 --- a/crates/recent_projects/src/disconnected_overlay.rs
 +++ b/crates/recent_projects/src/disconnected_overlay.rs
 @@ -1,17 +1,15 @@
@@ -7410,7 +7413,19 @@ index 7755fc476f..adf6445a5e 100644
      }
  
      fn message_for_host(host: &Host, cx: &App) -> String {
-@@ -606,6 +693,7 @@ mod tests {
+@@ -250,6 +337,11 @@ impl DisconnectedOverlay {
+         self.finished = true;
+         cx.emit(DismissEvent)
+     }
++
++    #[cfg(test)]
++    pub(crate) fn dismiss_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.cancel(&menu::Cancel, window, cx);
++    }
+ }
+ 
+ impl Render for DisconnectedOverlay {
+@@ -606,6 +698,7 @@ mod tests {
                  workspace
              })
              .expect("switched workspace should activate");
@@ -7418,7 +7433,7 @@ index 7755fc476f..adf6445a5e 100644
          let mut async_cx = visual_cx.update(|window, cx| window.to_async(cx));
  
          assert!(
-@@ -635,5 +723,26 @@ mod tests {
+@@ -635,5 +728,26 @@ mod tests {
          assert!(switched_workspace.read_with(visual_cx, |workspace, cx| {
              workspace.active_modal::<DisconnectedOverlay>(cx).is_none()
          }));
@@ -7545,7 +7560,7 @@ index e606f6fd15..09645728a7 100644
      async fn test_remote_project_group_confirm_does_not_create_local_workspace(
          cx: &mut TestAppContext,
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 22adf7fcf9..524db498f6 100644
+index 22adf7fcf9..82f4d6cfbc 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -212,6 +212,47 @@ pub async fn open_remote_project(
@@ -7855,22 +7870,41 @@ index 22adf7fcf9..524db498f6 100644
      use http_client::BlockedHttpClient;
      use node_runtime::NodeRuntime;
      use project::Project;
-@@ -1719,6 +1829,372 @@ mod tests {
+@@ -1719,6 +1829,400 @@ mod tests {
              .unwrap();
      }
  
++    fn dismiss_disconnect_overlay(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
++        use crate::disconnected_overlay::DisconnectedOverlay;
++
++        cx.run_until_parked();
++        window
++            .update(cx, |multi_workspace, window, cx| {
++                let overlay = multi_workspace
++                    .active_modal::<DisconnectedOverlay>(cx)
++                    .expect("forced disconnect should display its overlay");
++                overlay.update(cx, |overlay, cx| overlay.dismiss_for_test(window, cx));
++            })
++            .unwrap();
++        cx.run_until_parked();
++        window
++            .read_with(cx, |multi_workspace, cx| {
++                assert!(multi_workspace.active_modal::<DisconnectedOverlay>(cx).is_none());
++            })
++            .unwrap();
++    }
++
 +    #[gpui::test]
 +    async fn test_reconnect_unnamed_custom_ssh_route_preserves_workspace_state(
 +        cx: &mut TestAppContext,
 +        server_cx: &mut TestAppContext,
 +    ) {
 +        let app_state = init_test(cx);
-+        cx.update(|cx| {
-+            release_channel::init(semver::Version::new(0, 0, 0), cx);
-+            project::DisableAiSettings::override_global(
-+                project::DisableAiSettings { disable_ai: true },
-+                cx,
-+            );
++        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
++        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
++            store.update_user_settings(cx, |settings| {
++                settings.project.disable_ai = Some(true.into());
++            });
 +        });
 +        server_cx.update(|cx| {
 +            release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -7931,11 +7965,10 @@ index 22adf7fcf9..524db498f6 100644
 +        cx.executor().advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
 +        cx.run_until_parked();
 +        // Keep only the remote workspace, but pin it for the reconnect itself.
-+        cx.update(|cx| {
-+            project::DisableAiSettings::override_global(
-+                project::DisableAiSettings { disable_ai: false },
-+                cx,
-+            );
++        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
++            store.update_user_settings(cx, |settings| {
++                settings.project.disable_ai = None;
++            });
 +        });
 +        let (origin, origin_db_id, open_tasks) = window
 +            .update(cx, |multi_workspace, window, cx| {
@@ -7991,7 +8024,7 @@ index 22adf7fcf9..524db498f6 100644
 +        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
 +        let partial_fs = FakeFs::new(server_cx.executor());
 +        partial_fs
-+            .insert_tree(&root, json!({ "src": { "main.rs": "fn main() {}" } }))
++            .insert_tree(&root, json!({ "src": { "main.rs": "fn main() {}" }, "README.md": {} }))
 +            .await;
 +        let (session, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
 +        cx.update(|cx| {
@@ -8018,7 +8051,7 @@ index 22adf7fcf9..524db498f6 100644
 +                )
 +            })
 +            .await;
-+        let error = result.err().expect("missing saved README must abort the reconnect");
++        let error = result.err().expect("unreadable saved README must abort the reconnect");
 +        assert!(format!("{error:#}").contains("Could not deserialize pane"));
 +        window
 +            .read_with(cx, |multi_workspace, cx| {
@@ -8048,6 +8081,7 @@ index 22adf7fcf9..524db498f6 100644
 +        });
 +        let _replacement_server = start_server(session, replacement_fs, server_cx);
 +        drop(guard);
++        dismiss_disconnect_overlay(window, cx);
 +        let reconnected = reconnect_remote_project(
 +            opts,
 +            vec![root.clone()],
@@ -8143,6 +8177,7 @@ index 22adf7fcf9..524db498f6 100644
 +            })
 +            .unwrap();
 +        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
++        dismiss_disconnect_overlay(window, cx);
 +        let (_pending_server, guard) = RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
 +        let origin_id = origin.entity_id();
 +        let mut reconnect = cx.update(|cx| {
@@ -8152,16 +8187,23 @@ index 22adf7fcf9..524db498f6 100644
 +            })
 +        });
 +        cx.run_until_parked();
-+        let (prompt, selected_focus) = window
++        let prompt = window
 +            .update(cx, |multi_workspace, window, cx| {
 +                let modal = origin.read(cx).active_modal::<RemoteConnectionModal>(cx).unwrap();
 +                let prompt = modal.read(cx).prompt.clone();
 +                multi_workspace.activate(selected.clone(), None, window, cx);
-+                (prompt, window.focused(cx))
++                prompt
++            })
++            .unwrap();
++        cx.run_until_parked();
++        let selected_focus = window
++            .update(cx, |multi_workspace, window, cx| {
++                assert_eq!(multi_workspace.workspace(), &selected);
++                assert!(selected.read(cx).active_pane().read(cx).focus_handle(cx).contains_focused(window, cx));
++                window.focused(cx)
 +            })
 +            .unwrap();
 +        assert!(selected_focus.is_some());
-+        cx.run_until_parked();
 +        let error = (&mut reconnect)
 +            .now_or_never()
 +            .expect("switch should cancel while the replacement server is still blocked")
@@ -8203,6 +8245,7 @@ index 22adf7fcf9..524db498f6 100644
 +                multi_workspace.activate(selected, None, window, cx);
 +            })
 +            .unwrap();
++        cx.run_until_parked();
 +        let ordinary = RemoteClientDelegate::new(window.into(), prompt.downgrade(), None);
 +        let (tx, mut rx) = oneshot::channel();
 +        let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -10002,7 +10045,7 @@ index dac7e27a3f..2a54c82b80 100644
                          if no_open_projects {
                              this.child(self.render_empty_state(cx))
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 144891b38b..1545ef5c20 100644
+index 144891b38b..e6b208ee81 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -28,15 +28,62 @@ use settings::{
@@ -10411,7 +10454,7 @@ index 144891b38b..1545ef5c20 100644
  
      assert_eq!(
          multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace
-@@ -3778,73 +4127,325 @@ async fn test_terminal_close_event_on_archived_linked_worktree_removes_workspace
+@@ -3778,73 +4127,327 @@ async fn test_terminal_close_event_on_archived_linked_worktree_removes_workspace
          "expected linked worktree terminal before closing, got: {entries_before:?}"
      );
  
@@ -10657,7 +10700,9 @@ index 144891b38b..1545ef5c20 100644
 +            .unwrap()
 +            .clone()
 +    });
-+    let main_panel = add_agent_panel(&main_workspace, cx);
++    let main_panel = main_workspace
++        .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
++        .unwrap_or_else(|| add_agent_panel(&main_workspace, cx));
 +    let main_terminal_ids = main_panel.update_in(cx, |panel, window, cx| {
 +        ["Main Build", "Main Shell"]
 +            .map(|title| panel.insert_test_terminal(title, true, window, cx).unwrap())
@@ -10789,7 +10834,7 @@ index 144891b38b..1545ef5c20 100644
              "src": {},
          }),
      )
-@@ -3866,6 +4467,7 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
+@@ -3866,6 +4469,7 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
      cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
      let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
@@ -10797,7 +10842,7 @@ index 144891b38b..1545ef5c20 100644
      let worktree_project =
          project::Project::test(fs.clone(), ["/external-worktree".as_ref()], cx).await;
  
-@@ -3878,7 +4480,14 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
+@@ -3878,7 +4482,14 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
  
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
@@ -10813,7 +10858,7 @@ index 144891b38b..1545ef5c20 100644
      let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
          multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
      });
-@@ -3908,14 +4517,45 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
+@@ -3908,14 +4519,45 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
              panel.insert_test_terminal("Dev Server", true, window, cx)
          })
          .expect("test terminal should be inserted");
@@ -10861,7 +10906,7 @@ index 144891b38b..1545ef5c20 100644
  
      let empty_draft_metadata_deleted = cx.update(|_, cx| {
          ThreadMetadataStore::global(cx)
-@@ -3941,9 +4581,23 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
+@@ -3941,9 +4583,23 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
      );
  }
  
@@ -10885,7 +10930,7 @@ index 144891b38b..1545ef5c20 100644
  ) {
      init_test(cx);
  
-@@ -4002,7 +4656,7 @@ async fn test_terminal_close_event_keeps_linked_worktree_workspace_with_live_edi
+@@ -4002,7 +4658,7 @@ async fn test_terminal_close_event_keeps_linked_worktree_workspace_with_live_edi
  
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
@@ -10894,7 +10939,7 @@ index 144891b38b..1545ef5c20 100644
      let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
          multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
      });
-@@ -4086,9 +4740,7 @@ async fn test_terminal_close_event_keeps_linked_worktree_workspace_with_live_edi
+@@ -4086,9 +4742,7 @@ async fn test_terminal_close_event_keeps_linked_worktree_workspace_with_live_edi
          "should start with main and linked worktree workspaces"
      );
  
@@ -10905,7 +10950,7 @@ index 144891b38b..1545ef5c20 100644
      for _ in 0..4 {
          cx.run_until_parked();
      }
-@@ -4533,9 +5185,7 @@ async fn test_terminal_close_event_closes_sidebar_terminal(cx: &mut TestAppConte
+@@ -4533,9 +5187,7 @@ async fn test_terminal_close_event_closes_sidebar_terminal(cx: &mut TestAppConte
          vec!["v [my-project]", "  Dev Server"]
      );
  
@@ -10916,7 +10961,7 @@ index 144891b38b..1545ef5c20 100644
      cx.run_until_parked();
  
      panel.read_with(cx, |panel, _cx| {
-@@ -4565,7 +5215,7 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
+@@ -4565,7 +5217,7 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
      let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
      let build_terminal_id = panel
          .update_in(cx, |panel, window, cx| {
@@ -10925,7 +10970,7 @@ index 144891b38b..1545ef5c20 100644
          })
          .expect("build test terminal should be inserted");
      let server_terminal_id = panel
-@@ -4574,10 +5224,17 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
+@@ -4574,10 +5226,17 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
          })
          .expect("server test terminal should be inserted");
      cx.run_until_parked();
@@ -10946,7 +10991,7 @@ index 144891b38b..1545ef5c20 100644
      cx.run_until_parked();
  
      panel.read_with(cx, |panel, _cx| {
-@@ -4595,25 +5252,130 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
+@@ -4595,27 +5254,132 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
          visible_entries_as_strings(&sidebar, cx),
          vec!["v [my-project]", "  Build"]
      );
@@ -10983,7 +11028,8 @@ index 144891b38b..1545ef5c20 100644
 +    let session_name = closing_id.session_name();
 +    fake.add_session(&session_name);
 +    fake.state.lock().kill_delay = Some(Duration::from_secs(1));
-+    cx.run_until_parked();
+     cx.run_until_parked();
+-
 +    let selected_id = sidebar.read_with(cx, |sidebar, _| {
 +        assert!(
 +            sidebar
@@ -11092,10 +11138,12 @@ index 144891b38b..1545ef5c20 100644
 +            panel.insert_test_terminal("Server", true, window, cx)
 +        })
 +        .expect("server test terminal should be inserted");
-     cx.run_until_parked();
- 
++    cx.run_until_parked();
++
      panel.read_with(cx, |panel, _cx| {
-@@ -4761,6 +5523,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
+         assert_eq!(panel.active_terminal_id(), Some(server_terminal_id));
+     });
+@@ -4761,6 +5525,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
  
      let created_at = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap();
      let metadata = TerminalThreadMetadata {
@@ -11103,7 +11151,7 @@ index 144891b38b..1545ef5c20 100644
          terminal_id,
          title: "Feature Terminal".into(),
          custom_title: None,
-@@ -4772,7 +5535,6 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
+@@ -4772,7 +5537,6 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -11111,7 +11159,7 @@ index 144891b38b..1545ef5c20 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -4869,6 +5631,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
+@@ -4869,6 +5633,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
      let worktree_folder_paths =
          PathList::new(&[PathBuf::from("/worktrees/project/feature-a/project")]);
      let metadata = TerminalThreadMetadata {
@@ -11119,7 +11167,7 @@ index 144891b38b..1545ef5c20 100644
          terminal_id,
          title: "Feature Terminal".into(),
          custom_title: None,
-@@ -4880,7 +5643,6 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
+@@ -4880,7 +5645,6 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -11127,7 +11175,7 @@ index 144891b38b..1545ef5c20 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -5146,6 +5908,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5146,6 +5910,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
      let worktree_folder_paths =
          PathList::new(&[PathBuf::from("/worktrees/project/feature-a/project")]);
      let metadata = TerminalThreadMetadata {
@@ -11135,7 +11183,7 @@ index 144891b38b..1545ef5c20 100644
          terminal_id,
          title: "Feature Terminal".into(),
          custom_title: None,
-@@ -5157,7 +5920,6 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5157,7 +5922,6 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -11143,7 +11191,7 @@ index 144891b38b..1545ef5c20 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -5747,708 +6509,1512 @@ async fn test_closing_active_agent_panel_terminal_activates_neighbor(cx: &mut Te
+@@ -5747,708 +6511,1512 @@ async fn test_closing_active_agent_panel_terminal_activates_neighbor(cx: &mut Te
  }
  
  #[gpui::test]
@@ -11916,12 +11964,12 @@ index 144891b38b..1545ef5c20 100644
 +        let mut state = first_fake.state.lock();
 +        state.program = "/client-a/shpool".into();
 +        state.probe_delay = Some(Duration::from_secs(1));
-     }
++    }
 +    {
 +        let mut state = second_fake.state.lock();
 +        state.program = "/client-b/shpool".into();
 +        state.probe_delay = Some(Duration::from_secs(2));
-+    }
+     }
 +    let first_window = cx.add_window(|window, cx| {
 +        MultiWorkspace::test_new(first_project.clone(), window, cx)
 +    });
@@ -12959,8 +13007,7 @@ index 144891b38b..1545ef5c20 100644
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
 -    let sidebar = setup_sidebar(&multi_workspace, cx);
-+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
- 
+-
 -    save_thread_metadata(
 -        acp::SessionId::new(Arc::from("thread-1")),
 -        Some("Important thread".into()),
@@ -12971,18 +13018,20 @@ index 144891b38b..1545ef5c20 100644
 -        cx,
 -    );
 -    cx.run_until_parked();
-+    let connection = StubAgentConnection::new().with_supports_load_session(true);
-+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
-+        acp_v1::ContentChunk::new("Done".into()),
-+    )]);
-+    open_thread_with_connection(&panel, connection, cx);
-+    send_message(&panel, cx);
++    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
  
 -    // User focuses the sidebar and collapses the group using keyboard:
 -    // manually select the header, then press SelectParent to collapse.
 -    focus_sidebar(&sidebar, cx);
 -    sidebar.update_in(cx, |sidebar, _window, _cx| {
 -        sidebar.selection = Some(0);
++    let connection = StubAgentConnection::new().with_supports_load_session(true);
++    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
++        acp_v1::ContentChunk::new("Done".into()),
++    )]);
++    open_thread_with_connection(&panel, connection, cx);
++    send_message(&panel, cx);
++
 +    let parent_session_id = active_session_id(&panel, cx);
 +    save_test_thread_metadata(&parent_session_id, &project, cx).await;
 +
@@ -13209,7 +13258,7 @@ index 144891b38b..1545ef5c20 100644
      ] {
          save_thread_metadata(
              acp::SessionId::new(Arc::from(id)),
-@@ -6458,1017 +8024,1440 @@ async fn test_search_then_keyboard_navigate_and_confirm(cx: &mut TestAppContext)
+@@ -6458,1014 +8026,1437 @@ async fn test_search_then_keyboard_navigate_and_confirm(cx: &mut TestAppContext)
              None,
              &project,
              cx,
@@ -13281,69 +13330,45 @@ index 144891b38b..1545ef5c20 100644
 -    multi_workspace.update_in(cx, |mw, window, cx| {
 -        mw.create_test_workspace(window, cx).detach();
 -    });
--    cx.run_until_parked();
--
++    save_thread_metadata(
++        acp::SessionId::new(Arc::from("thread-1")),
++        Some("Fix Crash In Project Panel".into()),
++        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
++        None,
++        None,
++        &project,
++        cx,
++    );
+     cx.run_until_parked();
+ 
 -    let (workspace_0, workspace_1) = multi_workspace.read_with(cx, |mw, _| {
 -        (
 -            mw.workspaces().next().unwrap().clone(),
 -            mw.workspaces().nth(1).unwrap().clone(),
 -        )
 -    });
--
-     save_thread_metadata(
++    // Lowercase query matches mixed-case title.
++    type_in_search(&sidebar, "fix crash", cx);
++    assert_eq!(
++        visible_entries_as_strings(&sidebar, cx),
++        vec![
++            //
++            "v [my-project]",
++            "  Fix Crash In Project Panel  <== selected",
++        ]
++    );
+ 
+-    save_thread_metadata(
 -        acp::SessionId::new(Arc::from("hist-1")),
 -        Some("Historical Thread".into()),
 -        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 6, 1, 0, 0, 0).unwrap(),
-+        acp::SessionId::new(Arc::from("thread-1")),
-+        Some("Fix Crash In Project Panel".into()),
-+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
-         None,
-         None,
-         &project,
-         cx,
-     );
-     cx.run_until_parked();
--    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
--    cx.run_until_parked();
- 
-+    // Lowercase query matches mixed-case title.
-+    type_in_search(&sidebar, "fix crash", cx);
-     assert_eq!(
-         visible_entries_as_strings(&sidebar, cx),
-         vec![
-             //
-             "v [my-project]",
--            "  Historical Thread",
-+            "  Fix Crash In Project Panel  <== selected",
-         ]
-     );
- 
--    // Switch to workspace 1 so we can verify the confirm switches back.
--    multi_workspace.update_in(cx, |mw, window, cx| {
--        let workspace = mw.workspaces().nth(1).unwrap().clone();
--        mw.activate(workspace, None, window, cx);
--    });
--    cx.run_until_parked();
--    assert_eq!(
--        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
--        workspace_1
--    );
--
--    // Confirm on the historical (non-live) thread at index 1.
--    // Before a previous fix, the workspace field was Option<usize> and
--    // historical threads had None, so activate_thread early-returned
--    // without switching the workspace.
--    sidebar.update_in(cx, |sidebar, window, cx| {
--        sidebar.selection = Some(1);
--        sidebar.confirm(&Confirm, window, cx);
--    });
--    cx.run_until_parked();
--
+-        None,
+-        None,
+-        &project,
+-        cx,
 +    // Uppercase query also matches the same title.
 +    type_in_search(&sidebar, "FIX CRASH", cx);
-     assert_eq!(
--        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
--        workspace_0
++    assert_eq!(
 +        visible_entries_as_strings(&sidebar, cx),
 +        vec![
 +            //
@@ -13351,48 +13376,19 @@ index 144891b38b..1545ef5c20 100644
 +            "  Fix Crash In Project Panel  <== selected",
 +        ]
      );
- }
- 
- #[gpui::test]
--async fn test_confirm_on_historical_thread_preserves_historical_timestamp_and_order(
--    cx: &mut TestAppContext,
--) {
--    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+-    cx.run_until_parked();
+-    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
++}
++
++#[gpui::test]
 +async fn test_escape_from_search_focuses_first_thread(cx: &mut TestAppContext) {
 +    // Scenario: A user searches, finds what they need, then presses Escape
 +    // in the search field to hand keyboard control back to the thread list.
 +    let project = init_test_project("/my-project", cx).await;
-     let (multi_workspace, cx) =
-         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
--    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
--
--    let newer_session_id = acp::SessionId::new(Arc::from("newer-historical-thread"));
--    let newer_timestamp = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 6, 2, 0, 0, 0).unwrap();
--    save_thread_metadata(
--        newer_session_id,
--        Some("Newer Historical Thread".into()),
--        newer_timestamp,
--        Some(newer_timestamp),
--        None,
--        &project,
--        cx,
--    );
--
--    let older_session_id = acp::SessionId::new(Arc::from("older-historical-thread"));
--    let older_timestamp = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 6, 1, 0, 0, 0).unwrap();
--    save_thread_metadata(
--        older_session_id.clone(),
--        Some("Older Historical Thread".into()),
--        older_timestamp,
--        Some(older_timestamp),
--        None,
--        &project,
--        cx,
--    );
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
 +    let sidebar = setup_sidebar(&multi_workspace, cx);
- 
--    cx.run_until_parked();
--    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
++
 +    for (id, title, hour) in [("t-1", "Alpha thread", 2), ("t-2", "Beta thread", 1)] {
 +        save_thread_metadata(
 +            acp::SessionId::new(Arc::from(id)),
@@ -13406,11 +13402,159 @@ index 144891b38b..1545ef5c20 100644
 +    }
      cx.run_until_parked();
  
++    // Confirm the full list is showing.
+     assert_eq!(
+         visible_entries_as_strings(&sidebar, cx),
+         vec![
+             //
+             "v [my-project]",
+-            "  Historical Thread",
++            "  Alpha thread",
++            "  Beta thread",
+         ]
+     );
+ 
+-    // Switch to workspace 1 so we can verify the confirm switches back.
+-    multi_workspace.update_in(cx, |mw, window, cx| {
+-        let workspace = mw.workspaces().nth(1).unwrap().clone();
+-        mw.activate(workspace, None, window, cx);
+-    });
+-    cx.run_until_parked();
++    // User types a search query to filter down.
++    focus_sidebar(&sidebar, cx);
++    type_in_search(&sidebar, "alpha", cx);
+     assert_eq!(
+-        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+-        workspace_1
++        visible_entries_as_strings(&sidebar, cx),
++        vec![
++            //
++            "v [my-project]",
++            "  Alpha thread  <== selected",
++        ]
+     );
+ 
+-    // Confirm on the historical (non-live) thread at index 1.
+-    // Before a previous fix, the workspace field was Option<usize> and
+-    // historical threads had None, so activate_thread early-returned
+-    // without switching the workspace.
+-    sidebar.update_in(cx, |sidebar, window, cx| {
+-        sidebar.selection = Some(1);
+-        sidebar.confirm(&Confirm, window, cx);
+-    });
++    // First Escape clears the search text, restoring the full list.
++    // Focus stays on the filter editor.
++    cx.dispatch_action(Cancel);
+     cx.run_until_parked();
+-
+     assert_eq!(
+-        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+-        workspace_0
++        visible_entries_as_strings(&sidebar, cx),
++        vec![
++            //
++            "v [my-project]",
++            "  Alpha thread",
++            "  Beta thread",
++        ]
+     );
++    sidebar.update_in(cx, |sidebar, window, cx| {
++        assert!(sidebar.filter_editor.read(cx).is_focused(window));
++        assert!(!sidebar.focus_handle.is_focused(window));
++    });
++
++    // Second Escape moves focus from the empty search field to the thread list.
++    cx.dispatch_action(Cancel);
++    cx.run_until_parked();
++    sidebar.update_in(cx, |sidebar, window, cx| {
++        assert_eq!(sidebar.selection, Some(1));
++        assert!(sidebar.focus_handle.is_focused(window));
++        assert!(!sidebar.filter_editor.read(cx).is_focused(window));
++    });
+ }
+ 
+ #[gpui::test]
+-async fn test_confirm_on_historical_thread_preserves_historical_timestamp_and_order(
+-    cx: &mut TestAppContext,
+-) {
+-    let project = init_test_project_with_agent_panel("/my-project", cx).await;
++async fn test_search_only_shows_workspace_headers_with_matches(cx: &mut TestAppContext) {
++    let project_a = init_test_project("/project-a", cx).await;
+     let (multi_workspace, cx) =
+-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+-    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+-
+-    let newer_session_id = acp::SessionId::new(Arc::from("newer-historical-thread"));
+-    let newer_timestamp = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 6, 2, 0, 0, 0).unwrap();
+-    save_thread_metadata(
+-        newer_session_id,
+-        Some("Newer Historical Thread".into()),
+-        newer_timestamp,
+-        Some(newer_timestamp),
+-        None,
+-        &project,
+-        cx,
+-    );
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
++    let sidebar = setup_sidebar(&multi_workspace, cx);
+ 
+-    let older_session_id = acp::SessionId::new(Arc::from("older-historical-thread"));
+-    let older_timestamp = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 6, 1, 0, 0, 0).unwrap();
+-    save_thread_metadata(
+-        older_session_id.clone(),
+-        Some("Older Historical Thread".into()),
+-        older_timestamp,
+-        Some(older_timestamp),
+-        None,
+-        &project,
+-        cx,
+-    );
++    for (id, title, hour) in [
++        ("a1", "Fix bug in sidebar", 2),
++        ("a2", "Add tests for editor", 1),
++    ] {
++        save_thread_metadata(
++            acp::SessionId::new(Arc::from(id)),
++            Some(title.into()),
++            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, hour, 0, 0).unwrap(),
++            None,
++            None,
++            &project_a,
++            cx,
++        )
++    }
+ 
++    // Add a second workspace.
++    multi_workspace.update_in(cx, |mw, window, cx| {
++        mw.create_test_workspace(window, cx).detach();
++    });
+     cx.run_until_parked();
+-    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
++
++    let project_b = multi_workspace.read_with(cx, |mw, cx| {
++        mw.workspaces().nth(1).unwrap().read(cx).project().clone()
++    });
++
++    for (id, title, hour) in [
++        ("b1", "Refactor sidebar layout", 3),
++        ("b2", "Fix typo in README", 1),
++    ] {
++        save_thread_metadata(
++            acp::SessionId::new(Arc::from(id)),
++            Some(title.into()),
++            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, hour, 0, 0).unwrap(),
++            None,
++            None,
++            &project_b,
++            cx,
++        )
++    }
+     cx.run_until_parked();
+ 
 -    let historical_entries_before: Vec<_> = visible_entries_as_strings(&sidebar, cx)
 -        .into_iter()
 -        .filter(|entry| entry.contains("Historical Thread"))
 -        .collect();
-+    // Confirm the full list is showing.
      assert_eq!(
 -        historical_entries_before,
 +        visible_entries_as_strings(&sidebar, cx),
@@ -13420,9 +13564,9 @@ index 144891b38b..1545ef5c20 100644
 -        ],
 -        "expected the sidebar to sort historical threads by their saved timestamp before activation"
 +            //
-+            "v [my-project]",
-+            "  Alpha thread",
-+            "  Beta thread",
++            "v [project-a]",
++            "  Fix bug in sidebar",
++            "  Add tests for editor",
 +        ]
      );
  
@@ -13443,7 +13587,17 @@ index 144891b38b..1545ef5c20 100644
 -        sidebar.confirm(&Confirm, window, cx);
 -    });
 -    cx.run_until_parked();
--
++    // "sidebar" matches a thread in each workspace — both headers stay visible.
++    type_in_search(&sidebar, "sidebar", cx);
++    assert_eq!(
++        visible_entries_as_strings(&sidebar, cx),
++        vec![
++            //
++            "v [project-a]",
++            "  Fix bug in sidebar  <== selected",
++        ]
++    );
+ 
 -    let older_metadata = cx.update(|_, cx| {
 -        ThreadMetadataStore::global(cx)
 -            .read(cx)
@@ -13451,29 +13605,23 @@ index 144891b38b..1545ef5c20 100644
 -            .cloned()
 -            .expect("expected metadata for Older Historical Thread after activation")
 -    });
-+    // User types a search query to filter down.
-+    focus_sidebar(&sidebar, cx);
-+    type_in_search(&sidebar, "alpha", cx);
++    // "typo" only matches in the second workspace — the first header disappears.
++    type_in_search(&sidebar, "typo", cx);
      assert_eq!(
 -        older_metadata.created_at,
 -        Some(older_timestamp),
 -        "activating a historical thread should not rewrite its saved created_at timestamp"
 +        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "v [my-project]",
-+            "  Alpha thread  <== selected",
-+        ]
++        Vec::<String>::new()
      );
  
 -    let historical_entries_after: Vec<_> = visible_entries_as_strings(&sidebar, cx)
 -        .into_iter()
 -        .filter(|entry| entry.contains("Historical Thread"))
 -        .collect();
-+    // First Escape clears the search text, restoring the full list.
-+    // Focus stays on the filter editor.
-+    cx.dispatch_action(Cancel);
-+    cx.run_until_parked();
++    // "project-a" matches the first workspace name — the header appears
++    // with all child threads included.
++    type_in_search(&sidebar, "project-a", cx);
      assert_eq!(
 -        historical_entries_after,
 +        visible_entries_as_strings(&sidebar, cx),
@@ -13483,14 +13631,14 @@ index 144891b38b..1545ef5c20 100644
 -        ],
 -        "activating an older historical thread should not reorder it ahead of a newer historical thread"
 +            //
-+            "v [my-project]",
-+            "  Alpha thread",
-+            "  Beta thread",
++            "v [project-a]",
++            "  Fix bug in sidebar  <== selected",
++            "  Add tests for editor",
 +        ]
      );
--}
--
--#[gpui::test]
+ }
+ 
+ #[gpui::test]
 -async fn test_confirm_on_historical_thread_in_new_project_group_opens_real_thread(
 -    cx: &mut TestAppContext,
 -) {
@@ -13503,11 +13651,8 @@ index 144891b38b..1545ef5c20 100644
 -        ThreadMetadataStore::init_global(cx);
 -        language_model::LanguageModelRegistry::test(cx);
 -        prompt_store::init(cx);
-+    sidebar.update_in(cx, |sidebar, window, cx| {
-+        assert!(sidebar.filter_editor.read(cx).is_focused(window));
-+        assert!(!sidebar.focus_handle.is_focused(window));
-     });
- 
+-    });
+-
 -    let fs = FakeFs::new(cx.executor());
 -    fs.insert_tree("/project-a", serde_json::json!({ "src": {} }))
 -        .await;
@@ -13517,19 +13662,9 @@ index 144891b38b..1545ef5c20 100644
 -
 -    let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
 -    let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
-+    // Second Escape moves focus from the empty search field to the thread list.
-+    cx.dispatch_action(Cancel);
-+    cx.run_until_parked();
-+    sidebar.update_in(cx, |sidebar, window, cx| {
-+        assert_eq!(sidebar.selection, Some(1));
-+        assert!(sidebar.focus_handle.is_focused(window));
-+        assert!(!sidebar.filter_editor.read(cx).is_focused(window));
-+    });
-+}
- 
-+#[gpui::test]
-+async fn test_search_only_shows_workspace_headers_with_matches(cx: &mut TestAppContext) {
-+    let project_a = init_test_project("/project-a", cx).await;
+-
++async fn test_search_matches_workspace_name(cx: &mut TestAppContext) {
++    let project_a = init_test_project("/alpha-project", cx).await;
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
      let sidebar = setup_sidebar(&multi_workspace, cx);
@@ -13595,22 +13730,27 @@ index 144891b38b..1545ef5c20 100644
      cx.run_until_parked();
  
 -    let entries_before = visible_entries_as_strings(&sidebar, cx);
++    // "alpha" matches the workspace name "alpha-project" but no thread titles.
++    // The workspace header should appear with all child threads included.
++    type_in_search(&sidebar, "alpha", cx);
      assert_eq!(
 -        entries_before,
 +        visible_entries_as_strings(&sidebar, cx),
          vec![
-+            //
-             "v [project-a]",
+-            "v [project-a]",
 -            "v [project-b]",
 -            "  Historical Thread in New Group",
 -        ],
 -        "expected the closed project group to show the historical thread before first open"
-+            "  Fix bug in sidebar",
++            //
++            "v [alpha-project]",
++            "  Fix bug in sidebar  <== selected",
 +            "  Add tests for editor",
 +        ]
      );
  
-+    // "sidebar" matches a thread in each workspace — both headers stay visible.
++    // "sidebar" matches thread titles in both workspaces but not workspace names.
++    // Both headers appear with their matching threads.
 +    type_in_search(&sidebar, "sidebar", cx);
      assert_eq!(
 -        multi_workspace.read_with(cx, |mw, _| mw.workspaces().count()),
@@ -13619,7 +13759,7 @@ index 144891b38b..1545ef5c20 100644
 +        visible_entries_as_strings(&sidebar, cx),
 +        vec![
 +            //
-+            "v [project-a]",
++            "v [alpha-project]",
 +            "  Fix bug in sidebar  <== selected",
 +        ]
      );
@@ -13631,14 +13771,21 @@ index 144891b38b..1545ef5c20 100644
 -
 -    cx.run_until_parked();
 -
-+    // "typo" only matches in the second workspace — the first header disappears.
-+    type_in_search(&sidebar, "typo", cx);
++    // "alpha sidebar" matches the workspace name "alpha-project" (fuzzy: a-l-p-h-a-s-i-d-e-b-a-r
++    // doesn't match) — but does not match either workspace name or any thread.
++    // Actually let's test something simpler: a query that matches both a workspace
++    // name AND some threads in that workspace. Matching threads should still appear.
++    type_in_search(&sidebar, "fix", cx);
      assert_eq!(
 -        multi_workspace.read_with(cx, |mw, _| mw.workspaces().count()),
 -        2,
 -        "confirming the historical thread should open a workspace for the new project group"
 +        visible_entries_as_strings(&sidebar, cx),
-+        Vec::<String>::new()
++        vec![
++            //
++            "v [alpha-project]",
++            "  Fix bug in sidebar  <== selected",
++        ]
      );
  
 -    let workspace_b = multi_workspace.read_with(cx, |mw, cx| {
@@ -13650,140 +13797,6 @@ index 144891b38b..1545ef5c20 100644
 -            .cloned()
 -            .expect("expected workspace for project-b after opening the historical thread")
 -    });
--
-+    // "project-a" matches the first workspace name — the header appears
-+    // with all child threads included.
-+    type_in_search(&sidebar, "project-a", cx);
-     assert_eq!(
--        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
--        workspace_b,
--        "opening the historical thread should activate the new project's workspace"
-+        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "v [project-a]",
-+            "  Fix bug in sidebar  <== selected",
-+            "  Add tests for editor",
-+        ]
-     );
-+}
- 
--    let panel = workspace_b.read_with(cx, |workspace, cx| {
--        workspace
--            .panel::<AgentPanel>(cx)
--            .expect("expected first-open activation to bootstrap the agent panel")
-+#[gpui::test]
-+async fn test_search_matches_workspace_name(cx: &mut TestAppContext) {
-+    let project_a = init_test_project("/alpha-project", cx).await;
-+    let (multi_workspace, cx) =
-+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
-+    let sidebar = setup_sidebar(&multi_workspace, cx);
-+
-+    for (id, title, hour) in [
-+        ("a1", "Fix bug in sidebar", 2),
-+        ("a2", "Add tests for editor", 1),
-+    ] {
-+        save_thread_metadata(
-+            acp::SessionId::new(Arc::from(id)),
-+            Some(title.into()),
-+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, hour, 0, 0).unwrap(),
-+            None,
-+            None,
-+            &project_a,
-+            cx,
-+        )
-+    }
-+
-+    // Add a second workspace.
-+    multi_workspace.update_in(cx, |mw, window, cx| {
-+        mw.create_test_workspace(window, cx).detach();
-     });
-+    cx.run_until_parked();
- 
--    let expected_thread_id = cx.update(|_, cx| {
--        ThreadMetadataStore::global(cx)
--            .read(cx)
--            .entries()
--            .find(|e| e.session_id.as_ref() == Some(&session_id))
--            .map(|e| e.thread_id)
--            .expect("metadata should still map session id to thread id")
-+    let project_b = multi_workspace.read_with(cx, |mw, cx| {
-+        mw.workspaces().nth(1).unwrap().read(cx).project().clone()
-     });
- 
-+    for (id, title, hour) in [
-+        ("b1", "Refactor sidebar layout", 3),
-+        ("b2", "Fix typo in README", 1),
-+    ] {
-+        save_thread_metadata(
-+            acp::SessionId::new(Arc::from(id)),
-+            Some(title.into()),
-+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, hour, 0, 0).unwrap(),
-+            None,
-+            None,
-+            &project_b,
-+            cx,
-+        )
-+    }
-+    cx.run_until_parked();
-+
-+    // "alpha" matches the workspace name "alpha-project" but no thread titles.
-+    // The workspace header should appear with all child threads included.
-+    type_in_search(&sidebar, "alpha", cx);
-     assert_eq!(
--        panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
--        Some(expected_thread_id),
--        "expected the agent panel to activate the real historical thread rather than a draft"
-+        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "v [alpha-project]",
-+            "  Fix bug in sidebar  <== selected",
-+            "  Add tests for editor",
-+        ]
-     );
- 
--    let entries_after = visible_entries_as_strings(&sidebar, cx);
--    let matching_rows: Vec<_> = entries_after
--        .iter()
--        .filter(|entry| entry.contains("Historical Thread in New Group") || entry.contains("Draft"))
--        .cloned()
--        .collect();
-+    // "sidebar" matches thread titles in both workspaces but not workspace names.
-+    // Both headers appear with their matching threads.
-+    type_in_search(&sidebar, "sidebar", cx);
-     assert_eq!(
--        matching_rows.len(),
--        1,
--        "expected only one matching row after first open into a new project group, got entries: {entries_after:?}"
-+        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "v [alpha-project]",
-+            "  Fix bug in sidebar  <== selected",
-+        ]
-     );
--    assert!(
--        matching_rows[0].contains("Historical Thread in New Group"),
--        "expected the surviving row to be the real historical thread, got entries: {entries_after:?}"
-+
-+    // "alpha sidebar" matches the workspace name "alpha-project" (fuzzy: a-l-p-h-a-s-i-d-e-b-a-r
-+    // doesn't match) — but does not match either workspace name or any thread.
-+    // Actually let's test something simpler: a query that matches both a workspace
-+    // name AND some threads in that workspace. Matching threads should still appear.
-+    type_in_search(&sidebar, "fix", cx);
-+    assert_eq!(
-+        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "v [alpha-project]",
-+            "  Fix bug in sidebar  <== selected",
-+        ]
-     );
--    assert!(
--        !matching_rows[0].contains("Draft"),
--        "expected no draft row after first open into a new project group, got entries: {entries_after:?}"
-+
 +    // A query that matches a workspace name AND a thread in that same workspace.
 +    // Both the header (highlighted) and all child threads should appear.
 +    type_in_search(&sidebar, "alpha", cx);
@@ -13795,17 +13808,16 @@ index 144891b38b..1545ef5c20 100644
 +            "  Fix bug in sidebar  <== selected",
 +            "  Add tests for editor",
 +        ]
-     );
--}
++    );
  
--struct SidebarClickFixture {
--    sidebar: Entity<Sidebar>,
--    panel: Entity<AgentPanel>,
 +    // Now search for something that matches only a workspace name when there
 +    // are also threads with matching titles — the non-matching workspace's
 +    // threads should still appear if their titles match.
 +    type_in_search(&sidebar, "alp", cx);
-+    assert_eq!(
+     assert_eq!(
+-        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+-        workspace_b,
+-        "opening the historical thread should activate the new project's workspace"
 +        visible_entries_as_strings(&sidebar, cx),
 +        vec![
 +            //
@@ -13813,16 +13825,100 @@ index 144891b38b..1545ef5c20 100644
 +            "  Fix bug in sidebar  <== selected",
 +            "  Add tests for editor",
 +        ]
+     );
++}
+ 
+-    let panel = workspace_b.read_with(cx, |workspace, cx| {
+-        workspace
+-            .panel::<AgentPanel>(cx)
+-            .expect("expected first-open activation to bootstrap the agent panel")
+-    });
++#[gpui::test]
++async fn test_search_finds_threads_inside_collapsed_groups(cx: &mut TestAppContext) {
++    let project = init_test_project("/my-project", cx).await;
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    let sidebar = setup_sidebar(&multi_workspace, cx);
+ 
+-    let expected_thread_id = cx.update(|_, cx| {
+-        ThreadMetadataStore::global(cx)
+-            .read(cx)
+-            .entries()
+-            .find(|e| e.session_id.as_ref() == Some(&session_id))
+-            .map(|e| e.thread_id)
+-            .expect("metadata should still map session id to thread id")
++    save_thread_metadata(
++        acp::SessionId::new(Arc::from("thread-1")),
++        Some("Important thread".into()),
++        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
++        None,
++        None,
++        &project,
++        cx,
 +    );
++    cx.run_until_parked();
++
++    // User focuses the sidebar and collapses the group using keyboard:
++    // manually select the header, then press SelectParent to collapse.
++    focus_sidebar(&sidebar, cx);
++    sidebar.update_in(cx, |sidebar, _window, _cx| {
++        sidebar.selection = Some(0);
+     });
++    cx.dispatch_action(SelectParent);
++    cx.run_until_parked();
+ 
+     assert_eq!(
+-        panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+-        Some(expected_thread_id),
+-        "expected the agent panel to activate the real historical thread rather than a draft"
++        visible_entries_as_strings(&sidebar, cx),
++        vec![
++            //
++            "> [my-project]  <== selected",
++        ]
+     );
+ 
+-    let entries_after = visible_entries_as_strings(&sidebar, cx);
+-    let matching_rows: Vec<_> = entries_after
+-        .iter()
+-        .filter(|entry| entry.contains("Historical Thread in New Group") || entry.contains("Draft"))
+-        .cloned()
+-        .collect();
++    // User types a search — the thread appears even though its group is collapsed.
++    type_in_search(&sidebar, "important", cx);
+     assert_eq!(
+-        matching_rows.len(),
+-        1,
+-        "expected only one matching row after first open into a new project group, got entries: {entries_after:?}"
+-    );
+-    assert!(
+-        matching_rows[0].contains("Historical Thread in New Group"),
+-        "expected the surviving row to be the real historical thread, got entries: {entries_after:?}"
+-    );
+-    assert!(
+-        !matching_rows[0].contains("Draft"),
+-        "expected no draft row after first open into a new project group, got entries: {entries_after:?}"
++        visible_entries_as_strings(&sidebar, cx),
++        vec![
++            //
++            "> [my-project]",
++            "  Important thread  <== selected",
++        ]
+     );
  }
  
+-struct SidebarClickFixture {
+-    sidebar: Entity<Sidebar>,
+-    panel: Entity<AgentPanel>,
+-}
+-
 -impl SidebarClickFixture {
 -    fn new(multi_workspace: &Entity<MultiWorkspace>, cx: &mut gpui::VisualTestContext) -> Self {
 -        let (sidebar, panel) = setup_sidebar_with_agent_panel(multi_workspace, cx);
 -        Self { sidebar, panel }
 -    }
 +#[gpui::test]
-+async fn test_search_finds_threads_inside_collapsed_groups(cx: &mut TestAppContext) {
++async fn test_search_then_keyboard_navigate_and_confirm(cx: &mut TestAppContext) {
 +    let project = init_test_project("/my-project", cx).await;
 +    let (multi_workspace, cx) =
 +        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -13837,16 +13933,21 @@ index 144891b38b..1545ef5c20 100644
 -            .expect("test terminal should be inserted");
 -        cx.run_until_parked();
 -        terminal_id
--    }
-+    save_thread_metadata(
-+        acp::SessionId::new(Arc::from("thread-1")),
-+        Some("Important thread".into()),
-+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
-+        None,
-+        None,
-+        &project,
-+        cx,
-+    );
++    for (id, title, hour) in [
++        ("t-1", "Fix crash in panel", 3),
++        ("t-2", "Fix lint warnings", 2),
++        ("t-3", "Add new feature", 1),
++    ] {
++        save_thread_metadata(
++            acp::SessionId::new(Arc::from(id)),
++            Some(title.into()),
++            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, hour, 0, 0).unwrap(),
++            None,
++            None,
++            &project,
++            cx,
++        )
+     }
 +    cx.run_until_parked();
  
 -    fn terminal_index(&self, terminal_id: TerminalId, cx: &mut gpui::VisualTestContext) -> usize {
@@ -13865,14 +13966,7 @@ index 144891b38b..1545ef5c20 100644
 -                .expect("terminal should be visible in sidebar")
 -        })
 -    }
-+    // User focuses the sidebar and collapses the group using keyboard:
-+    // manually select the header, then press SelectParent to collapse.
 +    focus_sidebar(&sidebar, cx);
-+    sidebar.update_in(cx, |sidebar, _window, _cx| {
-+        sidebar.selection = Some(0);
-+    });
-+    cx.dispatch_action(SelectParent);
-+    cx.run_until_parked();
  
 -    fn thread_index(&self, session_id: &acp::SessionId, cx: &mut gpui::VisualTestContext) -> usize {
 -        self.sidebar.read_with(cx, |sidebar, _cx| {
@@ -13890,7 +13984,18 @@ index 144891b38b..1545ef5c20 100644
 -                .expect("thread should be visible in sidebar")
 -        })
 -    }
--
++    // User types "fix" — two threads match.
++    type_in_search(&sidebar, "fix", cx);
++    assert_eq!(
++        visible_entries_as_strings(&sidebar, cx),
++        vec![
++            //
++            "v [my-project]",
++            "  Fix crash in panel  <== selected",
++            "  Fix lint warnings",
++        ]
++    );
+ 
 -    fn select_and_focus(&self, entry_index: usize, cx: &mut gpui::VisualTestContext) {
 -        self.sidebar.update_in(cx, |sidebar, window, cx| {
 -            sidebar.selection = Some(entry_index);
@@ -13899,11 +14004,16 @@ index 144891b38b..1545ef5c20 100644
 -        });
 -        cx.run_until_parked();
 -    }
++    // Selection starts on the first matching thread. User presses
++    // SelectNext to move to the second match.
++    cx.dispatch_action(SelectNext);
 +    assert_eq!(
 +        visible_entries_as_strings(&sidebar, cx),
 +        vec![
 +            //
-+            "> [my-project]  <== selected",
++            "v [my-project]",
++            "  Fix crash in panel",
++            "  Fix lint warnings  <== selected",
 +        ]
 +    );
  
@@ -13922,105 +14032,6 @@ index 144891b38b..1545ef5c20 100644
 -        cx.simulate_click(entry_bounds.center(), gpui::Modifiers::none());
 -        cx.run_until_parked();
 -    }
-+    // User types a search — the thread appears even though its group is collapsed.
-+    type_in_search(&sidebar, "important", cx);
-+    assert_eq!(
-+        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "> [my-project]",
-+            "  Important thread  <== selected",
-+        ]
-+    );
- }
- 
- #[gpui::test]
--async fn test_keyboard_confirm_on_terminal_preserves_selection(cx: &mut TestAppContext) {
--    let project = init_test_project_with_agent_panel("/my-project", cx).await;
-+async fn test_search_then_keyboard_navigate_and_confirm(cx: &mut TestAppContext) {
-+    let project = init_test_project("/my-project", cx).await;
-     let (multi_workspace, cx) =
--        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
--    let fixture = SidebarClickFixture::new(&multi_workspace, cx);
--    let terminal_id = fixture.insert_terminal("Terminal A", cx);
--    let other_terminal_id = fixture.insert_terminal("Terminal B", cx);
--    let terminal_index = fixture.terminal_index(terminal_id, cx);
--    fixture.select_and_focus(terminal_index, cx);
--
--    fixture.sidebar.update_in(cx, |sidebar, window, _cx| {
--        assert!(sidebar.focus_handle.is_focused(window));
--        assert_eq!(sidebar.selection, Some(terminal_index));
--        assert!(
--            matches!(
--                &sidebar.active_entry,
--                Some(ActiveEntry::Terminal { terminal_id: active_terminal_id, .. })
--                    if *active_terminal_id == other_terminal_id
--            ),
--            "Terminal B should be active before confirming Terminal A, got {:?}",
--            sidebar.active_entry,
--        );
--    });
-+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-+    let sidebar = setup_sidebar(&multi_workspace, cx);
- 
--    // Confirm switches from Terminal B to Terminal A without clearing selection.
--    cx.dispatch_action(Confirm);
-+    for (id, title, hour) in [
-+        ("t-1", "Fix crash in panel", 3),
-+        ("t-2", "Fix lint warnings", 2),
-+        ("t-3", "Add new feature", 1),
-+    ] {
-+        save_thread_metadata(
-+            acp::SessionId::new(Arc::from(id)),
-+            Some(title.into()),
-+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, hour, 0, 0).unwrap(),
-+            None,
-+            None,
-+            &project,
-+            cx,
-+        )
-+    }
-     cx.run_until_parked();
--    fixture.sidebar.read_with(cx, |sidebar, _cx| {
--        assert_eq!(sidebar.selection, Some(terminal_index));
--        assert!(
--            matches!(
--                &sidebar.active_entry,
--                Some(ActiveEntry::Terminal { terminal_id: active_terminal_id, .. })
--                    if *active_terminal_id == terminal_id
--            ),
--            "confirmed terminal should be active, got {:?}",
--            sidebar.active_entry,
--        );
--    });
-+
-+    focus_sidebar(&sidebar, cx);
-+
-+    // User types "fix" — two threads match.
-+    type_in_search(&sidebar, "fix", cx);
-+    assert_eq!(
-+        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "v [my-project]",
-+            "  Fix crash in panel  <== selected",
-+            "  Fix lint warnings",
-+        ]
-+    );
-+
-+    // Selection starts on the first matching thread. User presses
-+    // SelectNext to move to the second match.
-+    cx.dispatch_action(SelectNext);
-+    assert_eq!(
-+        visible_entries_as_strings(&sidebar, cx),
-+        vec![
-+            //
-+            "v [my-project]",
-+            "  Fix crash in panel",
-+            "  Fix lint warnings  <== selected",
-+        ]
-+    );
-+
 +    // User can also jump back with SelectPrevious.
 +    cx.dispatch_action(SelectPrevious);
 +    assert_eq!(
@@ -14035,28 +14046,66 @@ index 144891b38b..1545ef5c20 100644
  }
  
  #[gpui::test]
--async fn test_keyboard_confirm_on_thread_preserves_selection(cx: &mut TestAppContext) {
+-async fn test_keyboard_confirm_on_terminal_preserves_selection(cx: &mut TestAppContext) {
 -    let project = init_test_project_with_agent_panel("/my-project", cx).await;
 +async fn test_confirm_on_historical_thread_activates_workspace(cx: &mut TestAppContext) {
 +    let project = init_test_project("/my-project", cx).await;
      let (multi_workspace, cx) =
-         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
 -    let fixture = SidebarClickFixture::new(&multi_workspace, cx);
--    let session_id = acp::SessionId::new(Arc::from("thread-a"));
+-    let terminal_id = fixture.insert_terminal("Terminal A", cx);
+-    let other_terminal_id = fixture.insert_terminal("Terminal B", cx);
+-    let terminal_index = fixture.terminal_index(terminal_id, cx);
+-    fixture.select_and_focus(terminal_index, cx);
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
 +    let sidebar = setup_sidebar(&multi_workspace, cx);
-+
+ 
+-    fixture.sidebar.update_in(cx, |sidebar, window, _cx| {
+-        assert!(sidebar.focus_handle.is_focused(window));
+-        assert_eq!(sidebar.selection, Some(terminal_index));
+-        assert!(
+-            matches!(
+-                &sidebar.active_entry,
+-                Some(ActiveEntry::Terminal { terminal_id: active_terminal_id, .. })
+-                    if *active_terminal_id == other_terminal_id
+-            ),
+-            "Terminal B should be active before confirming Terminal A, got {:?}",
+-            sidebar.active_entry,
+-        );
 +    multi_workspace.update_in(cx, |mw, window, cx| {
 +        mw.create_test_workspace(window, cx).detach();
-+    });
-+    cx.run_until_parked();
+     });
+-
+-    // Confirm switches from Terminal B to Terminal A without clearing selection.
+-    cx.dispatch_action(Confirm);
+     cx.run_until_parked();
+-    fixture.sidebar.read_with(cx, |sidebar, _cx| {
+-        assert_eq!(sidebar.selection, Some(terminal_index));
+-        assert!(
+-            matches!(
+-                &sidebar.active_entry,
+-                Some(ActiveEntry::Terminal { terminal_id: active_terminal_id, .. })
+-                    if *active_terminal_id == terminal_id
+-            ),
+-            "confirmed terminal should be active, got {:?}",
+-            sidebar.active_entry,
+-        );
 +
 +    let (workspace_0, workspace_1) = multi_workspace.read_with(cx, |mw, _| {
 +        (
 +            mw.workspaces().next().unwrap().clone(),
 +            mw.workspaces().nth(1).unwrap().clone(),
 +        )
-+    });
-+
+     });
+-}
+ 
+-#[gpui::test]
+-async fn test_keyboard_confirm_on_thread_preserves_selection(cx: &mut TestAppContext) {
+-    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+-    let (multi_workspace, cx) =
+-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+-    let fixture = SidebarClickFixture::new(&multi_workspace, cx);
+-    let session_id = acp::SessionId::new(Arc::from("thread-a"));
      save_thread_metadata(
 -        session_id.clone(),
 -        Some("Thread A".into()),
@@ -14161,19 +14210,14 @@ index 144891b38b..1545ef5c20 100644
  
  #[gpui::test]
 -async fn test_clicking_active_terminal_clears_sidebar_selection(cx: &mut TestAppContext) {
-+async fn test_confirm_on_historical_thread_preserves_historical_timestamp_and_order(
-+    cx: &mut TestAppContext,
-+) {
-     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-     let (multi_workspace, cx) =
+-    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+-    let (multi_workspace, cx) =
 -        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
 -    let fixture = SidebarClickFixture::new(&multi_workspace, cx);
 -    let terminal_id = fixture.insert_terminal("Terminal A", cx);
 -    let terminal_index = fixture.terminal_index(terminal_id, cx);
 -    fixture.select_and_focus(terminal_index, cx);
-+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
- 
+-
 -    fixture.sidebar.update_in(cx, |sidebar, window, _cx| {
 -        assert!(sidebar.focus_handle.is_focused(window));
 -        assert_eq!(sidebar.selection, Some(terminal_index));
@@ -14207,12 +14251,17 @@ index 144891b38b..1545ef5c20 100644
 -
 -#[gpui::test]
 -async fn test_clicking_different_thread_clears_sidebar_selection(cx: &mut TestAppContext) {
--    let project = init_test_project_with_agent_panel("/my-project", cx).await;
--    let (multi_workspace, cx) =
--        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++async fn test_confirm_on_historical_thread_preserves_historical_timestamp_and_order(
++    cx: &mut TestAppContext,
++) {
+     let project = init_test_project_with_agent_panel("/my-project", cx).await;
+     let (multi_workspace, cx) =
+         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
 -    let fixture = SidebarClickFixture::new(&multi_workspace, cx);
 -    let thread_a_session_id = acp::SessionId::new(Arc::from("thread-a"));
 -    let thread_b_session_id = acp::SessionId::new(Arc::from("thread-b"));
++    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
++
 +    let newer_session_id = acp::SessionId::new(Arc::from("newer-historical-thread"));
 +    let newer_timestamp = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 6, 2, 0, 0, 0).unwrap();
      save_thread_metadata(
@@ -14710,10 +14759,10 @@ index 144891b38b..1545ef5c20 100644
 -    });
 -    let panel_b = add_agent_panel(&workspace_b, cx);
 -    cx.run_until_parked();
- 
+-
 -    let workspace_a =
 -        multi_workspace.read_with(cx, |mw, _cx| mw.workspaces().next().unwrap().clone());
--
+ 
 -    // ── 1. Initial state: focused thread derived from active panel ─────
 -    sidebar.read_with(cx, |sidebar, _cx| {
 -        assert_active_thread(
@@ -14737,9 +14786,13 @@ index 144891b38b..1545ef5c20 100644
 -    });
 -    sidebar.update_in(cx, |sidebar, window, cx| {
 -        sidebar.activate_thread(thread_metadata_a, &workspace_a, false, window, cx);
--    });
++            .entries()
++            .find(|e| e.session_id.as_ref() == Some(&session_id))
++            .map(|e| e.thread_id)
++            .expect("metadata should still map session id to thread id")
+     });
 -    cx.run_until_parked();
--
+ 
 -    sidebar.read_with(cx, |sidebar, _cx| {
 -        assert_active_thread(
 -            sidebar,
@@ -14750,13 +14803,6 @@ index 144891b38b..1545ef5c20 100644
 -            has_thread_entry(sidebar, &session_id_a),
 -            "The clicked thread should be present in the entries"
 -        );
-+            .entries()
-+            .find(|e| e.session_id.as_ref() == Some(&session_id))
-+            .map(|e| e.thread_id)
-+            .expect("metadata should still map session id to thread id")
-     });
- 
--    workspace_a.read_with(cx, |workspace, cx| {
 +    assert_eq!(
 +        panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
 +        Some(expected_thread_id),
@@ -15444,13 +15490,10 @@ index 144891b38b..1545ef5c20 100644
 +            has_thread_entry(sidebar, &session_id_a),
 +            "The clicked thread should be present in the entries"
 +        );
-+    });
-+
-+    workspace_a.read_with(cx, |workspace, cx| {
-         assert!(
-             workspace.panel::<AgentPanel>(cx).is_some(),
-             "Agent panel should exist"
-@@ -10003,14 +11992,26 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
+     });
+ 
+     workspace_a.read_with(cx, |workspace, cx| {
+@@ -10003,14 +11994,26 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
      cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
      let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
@@ -15481,7 +15524,7 @@ index 144891b38b..1545ef5c20 100644
      let multi_workspace_b_entity = multi_workspace_b.root(cx).unwrap();
  
      let cx_b = &mut gpui::VisualTestContext::from_window(multi_workspace_b.into(), cx);
-@@ -10083,14 +12084,26 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window_with_t
+@@ -10083,14 +12086,26 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window_with_t
      cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
      let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
@@ -15512,7 +15555,7 @@ index 144891b38b..1545ef5c20 100644
      let multi_workspace_b_entity = multi_workspace_b.root(cx).unwrap();
  
      let cx_a = &mut gpui::VisualTestContext::from_window(multi_workspace_a.into(), cx);
-@@ -16013,54 +18026,221 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
+@@ -16013,54 +18028,221 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
  ) {
      init_test(cx);
  
@@ -15772,7 +15815,7 @@ index 144891b38b..1545ef5c20 100644
                  fs: server_fs.clone(),
                  http_client: Arc::new(http_client::BlockedHttpClient),
                  node_runtime: node_runtime::NodeRuntime::unavailable(),
-@@ -16072,404 +18252,832 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
+@@ -16072,404 +18254,832 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
              cx,
          )
      });
@@ -16915,7 +16958,7 @@ index 144891b38b..1545ef5c20 100644
  }
  
  #[gpui::test]
-@@ -17094,6 +19702,7 @@ fn test_worktree_info_missing_branch_returns_none() {
+@@ -17094,6 +19704,7 @@ fn test_worktree_info_missing_branch_returns_none() {
  async fn test_remote_archive_thread_with_active_connection(
      cx: &mut TestAppContext,
      server_cx: &mut TestAppContext,
@@ -16923,7 +16966,7 @@ index 144891b38b..1545ef5c20 100644
  ) {
      // End-to-end test of archiving a remote thread tied to a linked git
      // worktree. Archival should:
-@@ -17125,8 +19734,12 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -17125,8 +19736,12 @@ async fn test_remote_archive_thread_with_active_connection(
      server_cx.update(|cx| {
          release_channel::init(semver::Version::new(0, 0, 0), cx);
      });
@@ -16936,7 +16979,7 @@ index 144891b38b..1545ef5c20 100644
      let server_fs = FakeFs::new(server_cx.executor());
      server_fs
          .insert_tree(
-@@ -17176,14 +19789,13 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -17176,14 +19791,13 @@ async fn test_remote_archive_thread_with_active_connection(
      // Open a single remote project with both the main repo and the linked
      // worktree as visible worktrees. The mock transport doesn't multiplex
      // multiple `RemoteClient`s over one pooled connection cleanly (each
@@ -16955,7 +16998,7 @@ index 144891b38b..1545ef5c20 100644
          &server_fs,
          Path::new("/project"),
          &app_state,
-@@ -17205,11 +19817,34 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -17205,11 +19819,34 @@ async fn test_remote_archive_thread_with_active_connection(
      project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
      cx.run_until_parked();
  
@@ -16990,7 +17033,7 @@ index 144891b38b..1545ef5c20 100644
  
      // The worktree thread's (main_worktree_path, folder_path) pair points
      // the folder at the linked worktree checkout and the main at the
-@@ -17228,6 +19863,54 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -17228,6 +19865,54 @@ async fn test_remote_archive_thread_with_active_connection(
      )
      .await;
  
@@ -17045,7 +17088,7 @@ index 144891b38b..1545ef5c20 100644
      let wt_thread_id = acp::SessionId::new(Arc::from("worktree-thread"));
      cx.update(|_window, cx| {
          let metadata = ThreadMetadata {
-@@ -17273,6 +19956,21 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -17273,6 +19958,21 @@ async fn test_remote_archive_thread_with_active_connection(
              .unwrap_or(false)
      });
      assert!(is_archived, "worktree thread should be archived");
@@ -17067,7 +17110,7 @@ index 144891b38b..1545ef5c20 100644
  
      assert!(
          !server_fs
-@@ -18244,3 +20942,135 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext)
+@@ -18244,3 +20944,135 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext)
      cx.run_until_parked();
      visible_entries_as_strings(sidebar, cx)
  }

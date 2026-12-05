@@ -529,7 +529,7 @@ index 62c6d2c7b3..37f2304e6f 100644
      }
  }
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 5a77bb9baa..293680d47d 100644
+index 3ddd394d60..84b3c0cbdb 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -436,6 +436,9 @@ pub struct Pane {
@@ -1151,7 +1151,7 @@ index 5a77bb9baa..293680d47d 100644
              .h(Tab::container_height(cx))
              .flex_grow_1()
              .border_l_1()
-@@ -9680,6 +10091,567 @@ mod tests {
+@@ -9680,6 +10091,575 @@ mod tests {
          );
      }
  
@@ -1495,8 +1495,9 @@ index 5a77bb9baa..293680d47d 100644
 +            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
 +        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 +
++        let tab_min_width = 80.;
 +        cx.simulate_resize(size(px(300.), px(300.)));
-+        set_tab_bar_wrapping_settings(cx, Some(3), Some(80.), Some(160.));
++        set_tab_bar_wrapping_settings(cx, Some(3), Some(tab_min_width), Some(160.));
 +
 +        for label in ["P0", "P1", "U0", "U1", "U2", "U3", "U4", "U5", "U6"] {
 +            add_labeled_item(&pane, label, false, cx);
@@ -1547,12 +1548,19 @@ index 5a77bb9baa..293680d47d 100644
 +        assert_eq!(cx.debug_bounds("TAB-8").unwrap().origin.y, row3_y);
 +
 +        let full_w = pane.read_with(cx, |pane, _| pane.tab_rows.full_row_width.unwrap());
-+        let width_at_capacity_boundary = px(300.) + px(264.) - full_w;
-+        // At 263px only two 80px tabs fit beside the 24px filler in unpinned row 1.
-+        cx.simulate_resize(size(width_at_capacity_boundary - px(1.), px(300.)));
++        let (viewport, filler_width) = cx.update(|window, _| {
++            (
++                window.viewport_size(),
++                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
++            )
++        });
++        let target_row_width = px(tab_min_width * 3.) + filler_width;
++        let width_at_capacity_boundary = viewport.width + (target_row_width - full_w);
++        // One pixel below the boundary, only two tabs fit beside the filler in unpinned row 1.
++        cx.simulate_resize(size(width_at_capacity_boundary - px(1.), viewport.height));
 +        cx.run_until_parked();
 +        assert_eq!(cx.debug_bounds("TAB-4").unwrap().origin.y, row2_y);
-+        cx.simulate_resize(size(width_at_capacity_boundary, px(300.)));
++        cx.simulate_resize(size(width_at_capacity_boundary, viewport.height));
 +        cx.run_until_parked();
 +        assert_eq!(cx.debug_bounds("TAB-4").unwrap().origin.y, row1_y);
 +
@@ -1720,10 +1728,10 @@ index 5a77bb9baa..293680d47d 100644
          use super::*;
          use proptest::prelude::*;
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index e6d73fe2f3..4d3ce4aad1 100644
+index 132047c925..65774daa28 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -14210,6 +14210,45 @@ mod tests {
+@@ -14220,6 +14220,45 @@ mod tests {
          );
      }
  

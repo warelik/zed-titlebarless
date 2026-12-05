@@ -1320,7 +1320,7 @@ index 5618f33c3d..f1f84dad8a 100644
  }
  
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 4d3ce4aad1..58d54b6993 100644
+index 65774daa28..a699b3d992 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -335,6 +335,12 @@ pub fn title_bar_in_status_bar(cx: &App) -> bool {

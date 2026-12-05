@@ -474,7 +474,7 @@ index f6b96adad5..49a5acfba3 100644
                              Axis::Vertical => this.h_full().w_full(),
                          })
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 2f73cffb95..5a77bb9baa 100644
+index 2f73cffb95..3ddd394d60 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -9,9 +9,11 @@ use crate::{
@@ -500,7 +500,7 @@ index 2f73cffb95..5a77bb9baa 100644
 +        traffic_lights_overlay_workspace(window, cx)
 +            && self.workspace.upgrade().is_some_and(|workspace| {
 +                let workspace = workspace.read(cx);
-+                if workspace.centered_traffic_light_row(cx) {
++                if workspace.centered_traffic_light_row(Some((self, cx.entity_id())), cx) {
 +                    return false;
 +                }
 +                let this = cx.entity();
@@ -701,7 +701,7 @@ index 3d95d1efe4..e849fa779e 100644
          &mut self,
          multi_workspace: WeakEntity<MultiWorkspace>,
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index d59891d3b3..e6d73fe2f3 100644
+index d59891d3b3..132047c925 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -324,6 +324,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
@@ -918,33 +918,43 @@ index d59891d3b3..e6d73fe2f3 100644
              if self.titlebar_focus_handle.contains_focused(window, cx) {
                  window.focus(&self.fallback_focus_handle(window, cx), cx);
              }
-@@ -9042,6 +9201,25 @@ impl Workspace {
+@@ -9042,6 +9201,35 @@ impl Workspace {
              )
      }
  
-+    fn pad_center_pane(&self, cx: &App) -> bool {
-+        self.centered_layout && self.center.panes().len() == 1 && self.active_item(cx).is_some()
++    fn pad_center_pane(&self, rendering_pane: Option<(&Pane, EntityId)>, cx: &App) -> bool {
++        self.centered_layout
++            && self.center.panes().len() == 1
++            && match rendering_pane {
++                // The pane being rendered cannot be read again through its entity.
++                Some((pane, id)) if id == self.active_pane.entity_id() => pane.active_item().is_some(),
++                _ => self.active_item(cx).is_some(),
++            }
 +    }
 +
 +    fn pad_zoomed_pane(&self) -> bool {
 +        self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none()
 +    }
 +
-+    fn centered_traffic_light_row(&self, cx: &App) -> bool {
++    fn centered_traffic_light_row(
++        &self,
++        rendering_pane: Option<(&Pane, EntityId)>,
++        cx: &App,
++    ) -> bool {
 +        let left_padding = WorkspaceSettings::get_global(cx)
 +            .centered_layout
 +            .left_padding;
 +        Self::adjust_padding(left_padding.map(|padding| padding.0)) > 0.
 +            && (self.pad_zoomed_pane()
 +                || (self.zoomed.is_none()
-+                    && self.pad_center_pane(cx)
++                    && self.pad_center_pane(rendering_pane, cx)
 +                    && self.left_dock.read(cx).visible_panel().is_none()))
 +    }
 +
      fn render_dock(
          &self,
          position: DockPosition,
-@@ -9160,7 +9338,7 @@ impl Workspace {
+@@ -9160,7 +9348,7 @@ impl Workspace {
          };
  
          let mut parts = Vec::new();
@@ -953,7 +963,7 @@ index d59891d3b3..e6d73fe2f3 100644
              // The title bar is an ARIA toolbar, so region navigation lands on
              // its first control rather than the toolbar container.
              parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
-@@ -10101,11 +10279,19 @@ impl Render for Workspace {
+@@ -10101,11 +10289,19 @@ impl Render for Workspace {
              log::info!("Rendered first frame");
          }
  
@@ -962,7 +972,7 @@ index d59891d3b3..e6d73fe2f3 100644
 -            && self.active_item(cx).is_some();
 -        let pad_zoomed_pane =
 -            self.centered_layout && self.zoomed.is_some() && self.zoomed_position.is_none();
-+        let pad_center_pane = self.pad_center_pane(cx);
++        let pad_center_pane = self.pad_center_pane(None, cx);
 +        let pad_zoomed_pane = self.pad_zoomed_pane();
 +        let titlebar_item = self
 +            .titlebar_item
@@ -974,11 +984,11 @@ index d59891d3b3..e6d73fe2f3 100644
 +            && system_window_tabs_visible(window, cx);
 +        let centered_traffic_lights = relocated_traffic_lights
 +            && !window_tabs_hold_traffic_lights
-+            && self.centered_traffic_light_row(cx);
++            && self.centered_traffic_light_row(None, cx);
          let render_padding = |size| {
              (size > 0.0).then(|| {
                  div()
-@@ -10132,6 +10318,18 @@ impl Render for Workspace {
+@@ -10132,6 +10328,18 @@ impl Render for Workspace {
          };
          let centered_paddings = render_centered_paddings(pad_center_pane);
          let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
@@ -997,7 +1007,7 @@ index d59891d3b3..e6d73fe2f3 100644
          let ui_font = theme_settings::setup_ui_font(window, cx);
  
          let theme = cx.theme().clone();
-@@ -10169,7 +10367,7 @@ impl Render for Workspace {
+@@ -10169,7 +10377,7 @@ impl Render for Workspace {
              // a tab group: region navigation lands on the first control (per
              // the ARIA toolbar pattern), Tab steps through them, and arrow keys
              // move between them once focus is inside.
@@ -1006,7 +1016,7 @@ index d59891d3b3..e6d73fe2f3 100644
                  this.child(
                      div()
                          .id("titlebar-region")
-@@ -10199,7 +10397,37 @@ impl Render for Workspace {
+@@ -10199,7 +10407,37 @@ impl Render for Workspace {
                          .child(item),
                  )
              })
@@ -1045,7 +1055,7 @@ index d59891d3b3..e6d73fe2f3 100644
              .on_modifiers_changed(move |_, _, cx| {
                  for &id in &notification_entities {
                      cx.notify(id);
-@@ -10222,7 +10450,7 @@ impl Render for Workspace {
+@@ -10222,7 +10460,7 @@ impl Render for Workspace {
                              .flex()
                              .flex_col()
                              .overflow_hidden()
@@ -1054,7 +1064,7 @@ index d59891d3b3..e6d73fe2f3 100644
                              .border_b_1()
                              .border_color(colors.border)
                              .child({
-@@ -10573,6 +10801,17 @@ impl Render for Workspace {
+@@ -10573,6 +10811,17 @@ impl Render for Workspace {
                                          })
                                          .into_any_element(),
                                  };
@@ -1072,7 +1082,7 @@ index d59891d3b3..e6d73fe2f3 100644
                                  let overlay = div()
                                      .occlude()
                                      .absolute()
-@@ -10587,13 +10826,20 @@ impl Render for Workspace {
+@@ -10587,13 +10836,20 @@ impl Render for Workspace {
                                      return Some(overlay);
                                  }
  
@@ -1094,7 +1104,7 @@ index d59891d3b3..e6d73fe2f3 100644
                                  })
                              }))
                              .children(self.render_notifications(window, cx)),
-@@ -13768,6 +14014,202 @@ mod tests {
+@@ -13768,6 +14024,202 @@ mod tests {
          );
      }
  

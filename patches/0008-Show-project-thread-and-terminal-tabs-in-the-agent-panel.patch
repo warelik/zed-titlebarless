@@ -108,7 +108,7 @@ index d70e9b1fc0..9ce1e60b11 100644
      fn test_threads_sidebar_compact_defaults_to_false_when_none(cx: &mut gpui::App) {
          let store = SettingsStore::test(cx);
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 7ede80a65c..10c4d6b5b4 100644
+index cf66fb593c..aa41b08fca 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -97,7 +97,7 @@ use text::OffsetRangeExt;
@@ -5826,7 +5826,7 @@ index 2a54c82b80..32b36a7ff1 100644
          let serialized = SerializedSidebar {
              width: self.width_set_by_user.then(|| f32::from(self.width)),
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 1545ef5c20..5f325fef89 100644
+index e6b208ee81..378a36041e 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -1955,6 +1955,31 @@ async fn test_restored_width_preserves_legacy_resizes(cx: &mut TestAppContext) {
@@ -5996,7 +5996,7 @@ index 1545ef5c20..5f325fef89 100644
  #[gpui::test]
  async fn test_closing_last_agent_panel_terminal_restores_empty_header(cx: &mut TestAppContext) {
      let project = init_test_project_with_agent_panel("/my-project", cx).await;
-@@ -4332,7 +4460,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4334,7 +4462,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
          .unwrap();
      fake.add_session(terminal_id.session_name());
      cx.run_until_parked();
@@ -6005,7 +6005,7 @@ index 1545ef5c20..5f325fef89 100644
          let position = sidebar
              .contents
              .entries
-@@ -4342,7 +4470,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4344,7 +4472,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
              })
              .unwrap();
          let Some(ActivatableEntry::Terminal { metadata, .. }) =
@@ -6014,7 +6014,7 @@ index 1545ef5c20..5f325fef89 100644
          else {
              panic!("expected a main terminal as the closing terminal's neighbor");
          };
-@@ -4526,12 +4654,12 @@ async fn assert_closing_terminal_deletes_empty_draft(
+@@ -4528,12 +4656,12 @@ async fn assert_closing_terminal_deletes_empty_draft(
      });
      cx.run_until_parked();
  
@@ -6029,7 +6029,7 @@ index 1545ef5c20..5f325fef89 100644
              Some(ActivatableEntry::Terminal { metadata, .. }) if metadata.terminal_id == main_terminal_id
          ));
      });
-@@ -5166,6 +5294,51 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
+@@ -5168,6 +5296,51 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
      );
  }
  
@@ -6081,7 +6081,7 @@ index 1545ef5c20..5f325fef89 100644
  #[gpui::test]
  async fn test_terminal_close_event_closes_sidebar_terminal(cx: &mut TestAppContext) {
      let project = init_test_project_with_agent_panel("/my-project", cx).await;
-@@ -5268,7 +5441,7 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
+@@ -5270,7 +5443,7 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
      fake.add_session(&session_name);
      fake.state.lock().kill_delay = Some(Duration::from_secs(1));
      cx.run_until_parked();
@@ -6090,7 +6090,7 @@ index 1545ef5c20..5f325fef89 100644
          assert!(
              sidebar
                  .active_entry
-@@ -5284,7 +5457,7 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
+@@ -5286,7 +5459,7 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
              })
              .unwrap();
          let Some(ActivatableEntry::Terminal { metadata, .. }) =
@@ -6099,7 +6099,7 @@ index 1545ef5c20..5f325fef89 100644
          else {
              panic!("the closing terminal must have a fallback terminal");
          };
-@@ -5841,6 +6014,20 @@ async fn test_thread_switcher_opens_closed_linked_worktree_thread_in_its_worktre
+@@ -5843,6 +6016,20 @@ async fn test_thread_switcher_opens_closed_linked_worktree_thread_in_its_worktre
  
  #[gpui::test]
  async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut TestAppContext) {
@@ -6120,7 +6120,7 @@ index 1545ef5c20..5f325fef89 100644
      init_test(cx);
  
      let fs = FakeFs::new(cx.executor());
-@@ -5921,11 +6108,46 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5923,11 +6110,46 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
          remote_connection: None,
          working_directory: None,
      };
@@ -6167,7 +6167,7 @@ index 1545ef5c20..5f325fef89 100644
      let empty_draft_id = save_draft_metadata_with_main_paths(
          None,
          worktree_folder_paths.clone(),
-@@ -5969,6 +6191,50 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5971,6 +6193,50 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
          sidebar.selection = Some(terminal_index);
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -6218,7 +6218,7 @@ index 1545ef5c20..5f325fef89 100644
      for _ in 0..8 {
          cx.run_until_parked();
      }
-@@ -6015,6 +6281,299 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -6017,6 +6283,299 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
      );
  }
  
@@ -6518,7 +6518,7 @@ index 1545ef5c20..5f325fef89 100644
  #[gpui::test]
  async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -12682,11 +13241,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -12684,11 +13243,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -6531,7 +6531,7 @@ index 1545ef5c20..5f325fef89 100644
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -12698,6 +13254,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -12700,6 +13256,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          .unwrap();
  
      // Move the branch to a different SHA.
@@ -6539,7 +6539,7 @@ index 1545ef5c20..5f325fef89 100644
      fs.with_git_state(Path::new("/project/.git"), false, |state| {
          state
              .refs
-@@ -12711,6 +13268,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -12713,6 +13270,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
                  &agent_ui::thread_metadata_store::ArchivedGitWorktree {
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-a"),
@@ -6547,7 +6547,7 @@ index 1545ef5c20..5f325fef89 100644
                      main_repo_path: PathBuf::from("/project"),
                      branch_name: Some("feature-a".to_string()),
                      staged_commit_hash: staged_hash,
-@@ -12796,11 +13354,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -12798,11 +13356,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -6560,7 +6560,7 @@ index 1545ef5c20..5f325fef89 100644
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -12813,6 +13368,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -12815,6 +13370,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
  
      // refs/heads/feature-b already points at "original-sha" (set by
      // add_linked_worktree_for_repo), matching original_commit_hash.
@@ -6568,7 +6568,7 @@ index 1545ef5c20..5f325fef89 100644
  
      let result = cx
          .spawn(|mut cx| async move {
-@@ -12820,6 +13376,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -12822,6 +13378,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
                  &agent_ui::thread_metadata_store::ArchivedGitWorktree {
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-b"),
@@ -6576,7 +6576,7 @@ index 1545ef5c20..5f325fef89 100644
                      main_repo_path: PathBuf::from("/project"),
                      branch_name: Some("feature-b".to_string()),
                      staged_commit_hash: staged_hash,
-@@ -12894,11 +13451,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12896,11 +13453,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -6589,7 +6589,7 @@ index 1545ef5c20..5f325fef89 100644
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -12910,6 +13464,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12912,6 +13466,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
          .unwrap();
  
      // Remove the branch ref so change_branch will fail.
@@ -6597,7 +6597,7 @@ index 1545ef5c20..5f325fef89 100644
      fs.with_git_state(Path::new("/project/.git"), false, |state| {
          state.refs.remove("refs/heads/feature-d");
      })
-@@ -12921,6 +13476,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12923,6 +13478,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
                  &agent_ui::thread_metadata_store::ArchivedGitWorktree {
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-d"),
@@ -6605,7 +6605,7 @@ index 1545ef5c20..5f325fef89 100644
                      main_repo_path: PathBuf::from("/project"),
                      branch_name: Some("feature-d".to_string()),
                      staged_commit_hash: staged_hash,
-@@ -12941,6 +13497,20 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12943,6 +13499,20 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
      );
  }
  
@@ -6626,7 +6626,7 @@ index 1545ef5c20..5f325fef89 100644
  #[gpui::test]
  async fn test_restore_worktree_thread_uses_main_repo_project_group_key(cx: &mut TestAppContext) {
      // Activating an archived linked worktree thread whose directory has
-@@ -19001,6 +19571,37 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -19003,6 +19573,37 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
              .any(|worktree| worktree.read(cx).id() == replacement_worktree_id)
      }));
  
@@ -6664,7 +6664,7 @@ index 1545ef5c20..5f325fef89 100644
      let terminal_id = panel
          .update_in(cx, |panel, window, cx| {
              panel.insert_test_terminal("Feature Terminal", true, window, cx)
-@@ -19706,11 +20307,11 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19708,11 +20309,11 @@ async fn test_remote_archive_thread_with_active_connection(
  ) {
      // End-to-end test of archiving a remote thread tied to a linked git
      // worktree. Archival should:
@@ -6681,7 +6681,7 @@ index 1545ef5c20..5f325fef89 100644
      //
      // The mock remote transport only supports one live `RemoteClient` per
      // connection at a time (each client's `start_proxy` replaces the
-@@ -19846,10 +20447,8 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19848,10 +20449,8 @@ async fn test_remote_archive_thread_with_active_connection(
          other
      });
  
@@ -6694,7 +6694,7 @@ index 1545ef5c20..5f325fef89 100644
      let remote_connection = project.read_with(cx, |p, cx| p.remote_connection_options(cx).cloned());
  
      // Record the worktree as Zed-created on the client, keyed by the remote
-@@ -19912,9 +20511,10 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19914,9 +20513,10 @@ async fn test_remote_archive_thread_with_active_connection(
          .expect("should open the same-path item on the other remote");
  
      let wt_thread_id = acp::SessionId::new(Arc::from("worktree-thread"));
@@ -6706,7 +6706,7 @@ index 1545ef5c20..5f325fef89 100644
              session_id: Some(wt_thread_id.clone()),
              agent_id: agent::ZED_AGENT_ID.clone(),
              title: Some("Worktree Thread".into()),
-@@ -19924,8 +20524,8 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19926,8 +20526,8 @@ async fn test_remote_archive_thread_with_active_connection(
              created_at: None,
              interacted_at: None,
              worktree_paths: WorktreePaths::from_path_lists(
@@ -6717,7 +6717,7 @@ index 1545ef5c20..5f325fef89 100644
              )
              .unwrap(),
              archived: false,
-@@ -19973,13 +20573,14 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19975,13 +20575,14 @@ async fn test_remote_archive_thread_with_active_connection(
      );
  
      assert!(
@@ -6737,7 +6737,7 @@ index 1545ef5c20..5f325fef89 100644
      );
  
      let entries = visible_entries_as_strings(&sidebar, cx);
-@@ -19987,6 +20588,165 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19989,6 +20590,165 @@ async fn test_remote_archive_thread_with_active_connection(
          !entries.iter().any(|e| e.contains("Worktree Thread")),
          "archived worktree thread should be hidden from sidebar: {entries:?}"
      );
@@ -6903,7 +6903,7 @@ index 1545ef5c20..5f325fef89 100644
  }
  
  #[gpui::test]
-@@ -20152,15 +20912,8 @@ async fn test_remote_archive_thread_with_disconnected_remote(
+@@ -20154,15 +20914,8 @@ async fn test_remote_archive_thread_with_disconnected_remote(
      cx: &mut TestAppContext,
      server_cx: &mut TestAppContext,
  ) {
@@ -6921,7 +6921,7 @@ index 1545ef5c20..5f325fef89 100644
      init_test(cx);
  
      cx.update(|cx| {
-@@ -20607,6 +21360,84 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
+@@ -20609,6 +21362,84 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
      );
  }
  
@@ -7006,7 +7006,7 @@ index 1545ef5c20..5f325fef89 100644
  fn set_sidebar_test_panel_alpha(alpha: f32, cx: &mut VisualTestContext) {
      cx.update(|window, cx| {
          let mut theme = cx.theme().as_ref().clone();
-@@ -20898,6 +21729,7 @@ fn save_terminal_metadata_with_main_paths(
+@@ -20900,6 +21731,7 @@ fn save_terminal_metadata_with_main_paths(
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
              store.save(
                  TerminalThreadMetadata {
@@ -7014,7 +7014,7 @@ index 1545ef5c20..5f325fef89 100644
                      terminal_id: agent_ui::TerminalId::test_new(),
                      title: title.into(),
                      custom_title: None,
-@@ -20943,6 +21775,123 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext)
+@@ -20945,6 +21777,123 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext)
      visible_entries_as_strings(sidebar, cx)
  }
  
@@ -7138,7 +7138,7 @@ index 1545ef5c20..5f325fef89 100644
  #[gpui::test]
  async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -20976,31 +21925,315 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
+@@ -20978,31 +21927,315 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
      });
  }
  
@@ -7477,7 +7477,7 @@ index 1545ef5c20..5f325fef89 100644
      let without = connection(&[]);
      let mut restored = without.clone();
      if let RemoteConnectionOptions::Ssh(options) = &mut restored { options.args = None; }
-@@ -21009,6 +22242,75 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
+@@ -21011,6 +22244,75 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
  }
  
  
@@ -7553,7 +7553,7 @@ index 1545ef5c20..5f325fef89 100644
  #[gpui::test]
  async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppContext) {
      let project = init_test_project_with_agent_panel("/project", cx).await;
-@@ -21047,9 +22349,10 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
+@@ -21049,9 +22351,10 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
  }
  
  #[gpui::test]
@@ -7567,7 +7567,7 @@ index 1545ef5c20..5f325fef89 100644
          let current = recent_projects::RemoteSettings::get_global(cx);
          let configured = recent_projects::RemoteSettings {
              ssh_connections: settings::ExtendingVec(vec![settings::SshConnection {
-@@ -21070,7 +22373,506 @@ fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_matching
+@@ -21072,7 +22375,506 @@ fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_matching
              ..Default::default()
          });
          assert!(!same_terminal_remote_connection(Some(&restored), Some(&metadata)));
@@ -9459,7 +9459,7 @@ index e849fa779e..5abd11f59a 100644
              })
              .unwrap_or_default()
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 558a7f3405..e8dfe6f7a6 100644
+index f24f154c3a..70cb28d366 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -31,11 +31,12 @@ mod workspace_settings;
@@ -9591,7 +9591,7 @@ index 558a7f3405..e8dfe6f7a6 100644
      }
  
      #[cfg(any(test, feature = "test-support"))]
-@@ -11387,7 +11406,17 @@ impl Render for Workspace {
+@@ -11397,7 +11416,17 @@ impl Render for Workspace {
                                          })
                                          .into_any_element(),
                                  };

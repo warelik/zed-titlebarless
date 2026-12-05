@@ -3103,7 +3103,7 @@ index a0f8373b06..cfa034a1e2 100644
          self.active_modal.is_some()
      }
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 58d54b6993..5f287040cd 100644
+index a699b3d992..d5251df49f 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -9098,6 +9098,10 @@ impl Workspace {
