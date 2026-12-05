@@ -3112,7 +3112,7 @@ index 8b9afecd3c..e7cdf4ae42 100644
                  Some(self.workspace().clone())
              } else {
 diff --git a/crates/workspace/src/multi_workspace_tests.rs b/crates/workspace/src/multi_workspace_tests.rs
-index 48a31d39f6..609d16fed7 100644
+index 48a31d39f6..61e644cd0f 100644
 --- a/crates/workspace/src/multi_workspace_tests.rs
 +++ b/crates/workspace/src/multi_workspace_tests.rs
 @@ -1,7 +1,7 @@
@@ -3717,7 +3717,7 @@ index 48a31d39f6..609d16fed7 100644
 +        let key = workspace.read(cx).project_group_key(cx);
 +        (workspace, key)
 +    });
-+    let untitled_project_item = TestProjectItem::new_untitled(cx);
++    let untitled_project_item = cx.update(|_, cx| TestProjectItem::new_untitled(cx));
 +    let item = cx.new(|cx| {
 +        TestItem::new(cx)
 +            .with_dirty(true)

@@ -5,7 +5,7 @@ Subject: [PATCH] Protect worktree archive and restore checkpoints
 
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 25a94450b5..7d732d3919 100644
+index 25a94450b5..bd98880b04 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -528,6 +528,7 @@ dependencies = [
@@ -16,7 +16,15 @@ index 25a94450b5..7d732d3919 100644
   "release_channel",
   "remote",
   "remote_connection",
-@@ -16913,6 +16914,7 @@ dependencies = [
+@@ -15093,6 +15094,7 @@ dependencies = [
+  "language",
+  "log",
+  "menu",
++ "multi_buffer",
+  "node_runtime",
+  "open_path_prompt",
+  "ordered-float 5.5.0",
+@@ -16913,6 +16915,7 @@ dependencies = [
   "serde_json",
   "settings",
   "telemetry",
@@ -8027,8 +8035,20 @@ index cef5577b8e..23c0e75e0f 100644
      #[gpui::test]
      async fn test_auto_fetch_without_manual_git_operation(cx: &mut TestAppContext) {
          use git::repository::{Upstream, UpstreamTracking};
+diff --git a/crates/recent_projects/Cargo.toml b/crates/recent_projects/Cargo.toml
+index 0d8a3fe6cd..e8946edfa7 100644
+--- a/crates/recent_projects/Cargo.toml
++++ b/crates/recent_projects/Cargo.toml
+@@ -61,6 +61,7 @@ fs.workspace = true
+ gpui = { workspace = true, features = ["test-support"] }
+ http_client.workspace = true
+ language = { workspace = true, features = ["test-support"] }
++multi_buffer.workspace = true
+ open_path_prompt = { workspace = true, features = ["test-support"] }
+ picker = { workspace = true, features = ["test-support"] }
+ project = { workspace = true, features = ["test-support"] }
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 524db498f6..8fb0cf1b46 100644
+index 524db498f6..81b70d1483 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -149,9 +149,47 @@ pub fn restore_project_group_connection_options(
@@ -8082,7 +8102,7 @@ index 524db498f6..8fb0cf1b46 100644
          }
      }
      Ok(options)
-@@ -743,16 +781,148 @@ mod tests {
+@@ -743,16 +781,149 @@ mod tests {
      use super::*;
      use extension::ExtensionHostProxy;
      use fs::FakeFs;
@@ -8091,6 +8111,7 @@ index 524db498f6..8fb0cf1b46 100644
 +        App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
 +        Render, SharedString, Task, TestAppContext, WeakEntity, Window,
 +    };
++    use gpui::UpdateGlobal as _;
      use http_client::BlockedHttpClient;
      use node_runtime::NodeRuntime;
      use project::Project;
@@ -8234,7 +8255,7 @@ index 524db498f6..8fb0cf1b46 100644
  
      #[test]
      fn test_restore_ssh_connection_timeout_from_matching_settings() {
-@@ -877,6 +1047,157 @@ mod tests {
+@@ -877,6 +1048,157 @@ mod tests {
          assert_eq!(explicit.args, saved_args);
      }
  
@@ -8392,7 +8413,7 @@ index 524db498f6..8fb0cf1b46 100644
      #[test]
      fn test_fresh_ssh_open_marks_direct_route_after_settings_resolution() {
          let settings = RemoteSettings {
-@@ -2315,6 +2636,1602 @@ mod tests {
+@@ -2315,6 +2637,1599 @@ mod tests {
          );
      }
  
@@ -8931,7 +8952,7 @@ index 524db498f6..8fb0cf1b46 100644
 +        cx: &mut TestAppContext,
 +        server_cx: &mut TestAppContext,
 +    ) {
-+        use editor::{MultiBufferOffset, MultiBufferRow};
++        use multi_buffer::{MultiBufferOffset, MultiBufferRow};
 +
 +        let (opts, paths, app_state, window, _server) =
 +            open_connected_remote_project(cx, server_cx).await;
@@ -9246,13 +9267,10 @@ index 524db498f6..8fb0cf1b46 100644
 +            .unwrap()
 +            .downcast::<Editor>()
 +            .unwrap();
-+        let buffer = editor
-+            .read(cx)
-+            .buffer()
-+            .read(cx)
-+            .as_singleton()
-+            .unwrap();
-+        let original_file = buffer.read(cx).file().cloned().unwrap();
++        let buffer = editor.read_with(cx, |editor, cx| {
++            editor.buffer().read(cx).as_singleton().unwrap()
++        });
++        let original_file = buffer.read_with(cx, |buffer, _| buffer.file().cloned().unwrap());
 +        let original_file = (original_file.as_ref() as &dyn std::any::Any)
 +            .downcast_ref::<project::File>()
 +            .expect("remote project files use project::File");
@@ -9269,7 +9287,7 @@ index 524db498f6..8fb0cf1b46 100644
 +        let origin = window
 +            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().entity_id())
 +            .unwrap();
-+        assert!(!buffer.read(cx).is_dirty());
++        assert!(!buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
 +
 +        window_remote_client(window, cx).update(cx, |client, cx| client.force_server_not_running(cx));
 +        cx.run_until_parked();
@@ -9995,7 +10013,7 @@ index 524db498f6..8fb0cf1b46 100644
      fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
          cx.update(|cx| {
              let state = AppState::test(cx);
-@@ -2343,7 +4260,14 @@ mod tests {
+@@ -2343,7 +4258,14 @@ mod tests {
          remote_fs
              .insert_tree(
                  path!("/project"),
