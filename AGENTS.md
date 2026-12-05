@@ -38,12 +38,29 @@ release maintenance.
 
 ## Maintenance cycle
 
-### Review first; one final validation and build
+### Local Linux compile gate; review; one final validation and build
 
+- Before any push, review or final marker, dispatch, rerun, comment or other action
+  that sends a candidate to the GitHub release workflow, compile the exact
+  assembled application commit locally on Linux. Use the selected upstream
+  snapshot's Rust toolchain and `Cargo.lock` with `--locked`, selecting every
+  package named by the candidate regression manifest plus the `zed` binary.
+  Run both `cargo check --locked --tests` and `cargo test --locked --no-run` for
+  that selection. Match upstream CI's Cargo configuration and precedence by
+  copying the exact snapshot's `.cargo/ci-config.toml` to the isolated checkout's
+  parent `.cargo/config.toml` before compilation. Do not replace it with
+  `RUSTFLAGS` or invent profile, target, LTO, codegen-unit, debug-info,
+  debug-assertion or incremental overrides. Inspect the complete compiler logs;
+  compiler warnings or errors fail this gate. If either command or log check
+  fails, repair the source or patches, replay the full filename-sorted series,
+  freeze the new exact commit and repeat the gate before sending it to GitHub.
+  Compilation of another commit, tree or package selection is not evidence.
+  Repeat the gate if a later repair changes the application source.
 - Finish source selection, patch application, all review findings and ordinary
-  repairs before starting any tests, compilation, packaging or other expensive
-  validation. During preparation use source inspection and bounded mechanical
-  checks only; do not run speculative or intermediate test/build jobs.
+  repairs before starting other tests, compilation, packaging or expensive
+  validation. During preparation use source inspection, bounded mechanical checks
+  and the mandatory local Linux compile-only gate; do not run other speculative
+  or intermediate test/build jobs.
 - For each candidate request two independent native Codex reviews: (1) the new
   or modified downstream patches relative to the last shipped patch set and
   (2) the complete assembled project, including the entire downstream diff and
