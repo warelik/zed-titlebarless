@@ -8416,7 +8416,7 @@ index a2c7c3f840..26e2669e84 100644
 +    }
  }
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index 96bb8773d7..b415c697e7 100644
+index 96bb8773d7..1ff0cfea91 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
 @@ -89,6 +89,13 @@ pub struct SendText(String);
@@ -8459,3 +8459,13 @@ index 96bb8773d7..b415c697e7 100644
          let cwd = terminal.working_directory();
          let custom_title = self.custom_title.clone();
          self.needs_serialize = false;
+@@ -3552,6 +3560,9 @@ mod tests {
+             .next_id()
+             .await
+             .unwrap();
++        workspace.update(cx, |workspace, _| {
++            workspace.database_id_handle().set(Some(workspace_id));
++        });
+         let terminal = project
+             .update(cx, |project, cx| project.create_terminal_shell(None, cx))
+             .await

@@ -497,6 +497,10 @@
     ],
     [
       "agent_ui",
+      "test_rejected_sidebar_restore_does_not_block_startup_selection"
+    ],
+    [
+      "agent_ui",
       "test_remote_archive_head_requires_one_full_nonzero_object_id"
     ],
     [

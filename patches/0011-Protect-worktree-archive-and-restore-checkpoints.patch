@@ -54,7 +54,7 @@ index e6be8b373d..467c147514 100644
  http_client = { workspace = true, features = ["test-support"] }
  indoc.workspace = true
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 10c4d6b5b4..4b8643226b 100644
+index 10c4d6b5b4..9dce719a59 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -1264,7 +1264,7 @@ impl BaseView {
@@ -93,7 +93,16 @@ index 10c4d6b5b4..4b8643226b 100644
          let project = self.project.downgrade();
  
          let recovery_metadata = TerminalThreadMetadata {
-@@ -2643,7 +2643,7 @@ impl AgentPanel {
+@@ -2518,6 +2518,8 @@ impl AgentPanel {
+             })
+         }) {
+             self.pending_terminal_spawns.remove(&terminal_id);
++            self.sidebar_terminal_selection
++                .take_if(|selection| selection.terminal_id == terminal_id);
+             return;
+         }
+         let terminal_task = self.create_terminal_shell(
+@@ -2643,7 +2645,7 @@ impl AgentPanel {
                                      let mut view = TerminalView::new(
                                          terminal,
                                          workspace.clone(),
@@ -102,7 +111,7 @@ index 10c4d6b5b4..4b8643226b 100644
                                          project.clone(),
                                          window,
                                          cx,
-@@ -2705,8 +2705,14 @@ impl AgentPanel {
+@@ -2705,8 +2707,14 @@ impl AgentPanel {
                  cx.notify();
                  let terminal_for_init_command = terminal.clone();
                  let terminal_view = cx.new(|cx| {
@@ -119,7 +128,7 @@ index 10c4d6b5b4..4b8643226b 100644
                      view.set_show_workspace_actions(false, cx);
                      view
                  });
-@@ -5509,7 +5515,7 @@ impl AgentPanel {
+@@ -5509,7 +5517,7 @@ impl AgentPanel {
      }
  
      pub fn workspace_id(&self) -> Option<WorkspaceId> {
@@ -128,7 +137,7 @@ index 10c4d6b5b4..4b8643226b 100644
      }
  
      pub fn retained_threads(&self) -> &HashMap<ThreadId, Entity<ConversationView>> {
-@@ -5989,6 +5995,14 @@ impl AgentPanel {
+@@ -5989,6 +5997,14 @@ impl AgentPanel {
          cx: &mut Context<Self>,
      ) {
          if let Some(store) = ThreadMetadataStore::try_global(cx) {
@@ -143,7 +152,7 @@ index 10c4d6b5b4..4b8643226b 100644
              store.update(cx, |store, cx| {
                  store.unarchive(thread_id, cx);
              });
-@@ -8311,7 +8325,11 @@ impl Render for AgentPanel {
+@@ -8311,7 +8327,11 @@ impl Render for AgentPanel {
                          .id("terminal-metadata-load-error")
                          .p_2()
                          .flex_shrink_0()
@@ -156,7 +165,7 @@ index 10c4d6b5b4..4b8643226b 100644
                  )
              })
              .children(self.render_new_user_onboarding(window, cx))
-@@ -8655,7 +8673,7 @@ impl AgentPanel {
+@@ -8655,7 +8675,7 @@ impl AgentPanel {
              let mut view = TerminalView::new(
                  terminal,
                  self.workspace.clone(),
@@ -165,7 +174,7 @@ index 10c4d6b5b4..4b8643226b 100644
                  self.project.downgrade(),
                  window,
                  cx,
-@@ -11730,15 +11748,22 @@ mod tests {
+@@ -11730,15 +11750,22 @@ mod tests {
  
          cx.update(|window, cx| {
              assert!(workspace::threads_sidebar_in_agent_panel(cx));
@@ -193,6 +202,97 @@ index 10c4d6b5b4..4b8643226b 100644
          });
          let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
              cx.new(|cx| AgentPanel::new(workspace, window, cx))
+@@ -19607,6 +19634,90 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    async fn test_rejected_sidebar_restore_does_not_block_startup_selection(
++        cx: &mut TestAppContext,
++    ) {
++        let (panel_a, mut cx) = setup_panel(cx).await;
++        let (project, workspace) = panel_a.read_with(&cx, |panel, _| {
++            (panel.project.clone(), panel.workspace.upgrade().unwrap())
++        });
++        let fake = project.update(&mut cx, |project, _| project.enable_fake_shpool(&[]));
++        let leased_id = TerminalId::new();
++        let startup_id = TerminalId::new();
++        let leased_metadata = TerminalThreadMetadata {
++            shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
++            terminal_id: leased_id,
++            title: "Leased terminal".into(),
++            custom_title: None,
++            created_at: Utc::now(),
++            worktree_paths: WorktreePaths::default(),
++            remote_connection: None,
++            working_directory: None,
++        };
++        let startup_metadata = TerminalThreadMetadata {
++            terminal_id: startup_id,
++            title: "Startup terminal".into(),
++            ..leased_metadata.clone()
++        };
++        fake.add_session(leased_id.session_name());
++        fake.add_session(startup_id.session_name());
++        cx.update(|_, cx| {
++            TerminalThreadMetadataStore::init_global(cx);
++            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
++                store.save(leased_metadata.clone(), cx);
++                store.save(startup_metadata.clone(), cx);
++            });
++        });
++        let panel_b = workspace.update_in(&mut cx, |workspace, window, cx| {
++            cx.new(|cx| AgentPanel::new(workspace, window, cx))
++        });
++
++        let (release, gate) = futures::channel::oneshot::channel();
++        panel_a.update_in(&mut cx, |panel, window, cx| {
++            panel.test_terminal_spawn_gate = Some(gate);
++            panel.restore_terminal_for_panel_load(
++                leased_metadata.clone(),
++                false,
++                AgentThreadSource::AgentPanel,
++                None,
++                window,
++                cx,
++            );
++        });
++        assert!(panel_a.read_with(&cx, |panel, _| panel.is_terminal_spawn_pending(leased_id)));
++
++        panel_b.update_in(&mut cx, |panel, window, cx| {
++            panel.restore_terminal(
++                leased_metadata,
++                false,
++                AgentThreadSource::Sidebar,
++                None,
++                window,
++                cx,
++            );
++            assert!(!panel.is_terminal_spawn_pending(leased_id));
++            panel.restore_terminal_for_panel_load(
++                startup_metadata,
++                false,
++                AgentThreadSource::AgentPanel,
++                None,
++                window,
++                cx,
++            );
++        });
++        cx.run_until_parked();
++
++        assert!(fake.attach_history().contains(&startup_id.session_name()));
++        assert_eq!(
++            panel_b.read_with(&cx, |panel, _| panel.active_terminal_id()),
++            Some(startup_id),
++            "a rejected sidebar restore must not suppress startup selection"
++        );
++        release.send(()).unwrap();
++        cx.run_until_parked();
++    }
++
+     #[gpui::test]
+     async fn test_late_terminal_restore_preserves_workspace_focus(app: &mut TestAppContext) {
+         let (workspace, panel, mut cx) = setup_workspace_panel(app).await;
 diff --git a/crates/agent_ui/src/test_support.rs b/crates/agent_ui/src/test_support.rs
 index ca8305f08c..f70a655d4e 100644
 --- a/crates/agent_ui/src/test_support.rs
@@ -387,7 +487,7 @@ index cc1192727d..95ea8403f2 100644
              // Verify archived state is preserved.
              let thread_a2 = store
 diff --git a/crates/agent_ui/src/thread_metadata_store.rs b/crates/agent_ui/src/thread_metadata_store.rs
-index 37587d73d6..8d4bd56368 100644
+index 37587d73d6..634857d0a4 100644
 --- a/crates/agent_ui/src/thread_metadata_store.rs
 +++ b/crates/agent_ui/src/thread_metadata_store.rs
 @@ -1,6 +1,9 @@
@@ -482,7 +582,7 @@ index 37587d73d6..8d4bd56368 100644
 +        let columns = sidebar_thread_columns(connection, "main")?;
 +        let filter = importable_threads_filter(&columns);
 +        Ok(connection
-+            .select_row::<bool>(&format!("SELECT 1 FROM sidebar_threads {filter} LIMIT 1"))?()
++            .select_row::<bool>(&format!("SELECT 1 FROM sidebar_threads {filter} LIMIT 1"))?()?
 +            .unwrap_or(false))
 +    })
 +}
@@ -2971,7 +3071,7 @@ index 37587d73d6..8d4bd56368 100644
              )
              .unwrap();
 diff --git a/crates/agent_ui/src/thread_worktree_archive.rs b/crates/agent_ui/src/thread_worktree_archive.rs
-index f5c6f30d31..e0c8abd6c7 100644
+index f5c6f30d31..6af8b87e26 100644
 --- a/crates/agent_ui/src/thread_worktree_archive.rs
 +++ b/crates/agent_ui/src/thread_worktree_archive.rs
 @@ -1,27 +1,46 @@
@@ -4627,7 +4727,7 @@ index f5c6f30d31..e0c8abd6c7 100644
 +fn remote_worktree_path_matches(left: &Path, right: &Path, path_style: PathStyle) -> bool {
 +    path_style
 +        .strip_prefix(left, right)
-+        .is_some_and(|suffix| suffix.as_os_str().is_empty())
++        .is_ok_and(|suffix| suffix.as_os_str().is_empty())
 +}
 +
 +async fn read_remote_restore_head(

@@ -29,7 +29,7 @@ index 47b4f7a038..cf92e47b52 100644
  tempfile.workspace = true
  util.workspace = true
 diff --git a/crates/auto_update/src/auto_update.rs b/crates/auto_update/src/auto_update.rs
-index 38324d5348..966319d2ee 100644
+index 38324d5348..da9f49a651 100644
 --- a/crates/auto_update/src/auto_update.rs
 +++ b/crates/auto_update/src/auto_update.rs
 @@ -10,8 +10,9 @@ use http_client::{HttpClient, HttpClientWithUrl};
@@ -612,7 +612,7 @@ index 38324d5348..966319d2ee 100644
          },
      };
      use tempfile::tempdir;
-@@ -1380,9 +1715,817 @@ mod tests {
+@@ -1380,9 +1715,818 @@ mod tests {
  
      use super::*;
  
@@ -831,6 +831,7 @@ index 38324d5348..966319d2ee 100644
 +        assert_eq!(install_calls.load(atomic::Ordering::SeqCst), 1);
 +        assert_eq!(asset_requests.load(atomic::Ordering::SeqCst), 1);
 +        assert_eq!(manifest_requests.load(atomic::Ordering::SeqCst), 2);
++        cx.run_until_parked();
 +        let notification = updater.read_with(cx, |updater, cx| {
 +            updater.should_show_update_notification(cx)
 +        });
@@ -1430,7 +1431,7 @@ index 38324d5348..966319d2ee 100644
      #[gpui::test]
      fn test_auto_update_defaults_to_true(cx: &mut TestAppContext) {
          cx.update(|cx| {
-@@ -1510,6 +2653,31 @@ mod tests {
+@@ -1510,6 +2654,31 @@ mod tests {
          assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
      }
  
@@ -1462,7 +1463,7 @@ index 38324d5348..966319d2ee 100644
      #[gpui::test]
      async fn test_download_release_reports_progress(cx: &mut TestAppContext) {
          cx.background_executor.allow_parking();
-@@ -1539,7 +2707,7 @@ mod tests {
+@@ -1539,7 +2708,7 @@ mod tests {
          };
  
          let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
@@ -1471,7 +1472,7 @@ index 38324d5348..966319d2ee 100644
              let reported = reported.clone();
              move |fraction| {
                  if let Some(fraction) = fraction {
-@@ -1599,7 +2767,7 @@ mod tests {
+@@ -1599,7 +2768,7 @@ mod tests {
          };
  
          let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));
