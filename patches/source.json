@@ -409,6 +409,10 @@
     ],
     [
       "agent_ui",
+      "test_delete_archived_acp_v1_thread_without_session_list"
+    ],
+    [
+      "agent_ui",
       "test_empty_workspace_keeps_agent_toolbar_with_threads_in_panel"
     ],
     [
@@ -465,6 +469,10 @@
     ],
     [
       "agent_ui",
+      "test_migration_skips_native_sessions_pending_deletion_in_another_channel"
+    ],
+    [
+      "agent_ui",
       "test_new_terminal_prevents_initial_terminal_creation"
     ],
     [
@@ -474,6 +482,10 @@
     [
       "agent_ui",
       "test_partial_archive_cleanup_reloads_and_retries_delete"
+    ],
+    [
+      "agent_ui",
+      "test_pending_native_sessions_fail_closed_for_an_unreadable_foreign_database"
     ],
     [
       "agent_ui",
@@ -1066,6 +1078,10 @@
     [
       "sidebar",
       "test_open_local_archive_does_not_reuse_collab_workspace"
+    ],
+    [
+      "sidebar",
+      "test_open_thread_in_reused_workspace_preserves_unrelated_modal"
     ],
     [
       "sidebar",

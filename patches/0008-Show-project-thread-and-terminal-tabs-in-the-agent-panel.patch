@@ -2177,7 +2177,7 @@ index 006c7f33c9..f5c6f30d31 100644
      }
  }
 diff --git a/crates/agent_ui/src/threads_archive_view.rs b/crates/agent_ui/src/threads_archive_view.rs
-index 76b86e3ece..61b79548eb 100644
+index 76b86e3ece..f73a4e309b 100644
 --- a/crates/agent_ui/src/threads_archive_view.rs
 +++ b/crates/agent_ui/src/threads_archive_view.rs
 @@ -5,22 +5,23 @@ use std::sync::Arc;
@@ -2325,7 +2325,7 @@ index 76b86e3ece..61b79548eb 100644
                                      cx.stop_propagation();
                                  })
                              }),
-@@ -800,59 +824,170 @@ impl ThreadsArchiveView {
+@@ -800,59 +824,169 @@ impl ThreadsArchiveView {
              return;
          };
  
@@ -2506,14 +2506,13 @@ index 76b86e3ece..61b79548eb 100644
 +                connection_store.upgrade().is_some(),
 +                "The workspace that owns the agent connection is unavailable"
 +            );
-+            // Some connections hide the list independently of their deletion capability.
-+            let list = connection
-+                .connection
-+                .session_list(cx)
-+                .context("Could not determine whether the agent supports deleting this session")?;
++            // Without a session list, the connection exposes no session deletion API.
 +            Ok::<_, anyhow::Error>(
-+                list.supports_delete()
-+                    .then(|| list.delete_session(&session_id, cx)),
++                connection
++                    .connection
++                    .session_list(cx)
++                    .filter(|list| list.supports_delete())
++                    .map(|list| list.delete_session(&session_id, cx)),
 +            )
 +        })?;
 +        if let Some(deletion) = deletion {
@@ -2539,7 +2538,7 @@ index 76b86e3ece..61b79548eb 100644
      }
  
      fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-@@ -1246,14 +1381,20 @@ impl ProjectPickerDelegate {
+@@ -1246,14 +1380,20 @@ impl ProjectPickerDelegate {
          window: &mut Window,
          cx: &mut Context<Picker<Self>>,
      ) {
@@ -2566,14 +2565,103 @@ index 76b86e3ece..61b79548eb 100644
                  view.selection = None;
                  view.reset_filter_editor_text(window, cx);
                  cx.emit(ThreadsArchiveViewEvent::Activate {
-@@ -1787,6 +1928,7 @@ async fn load_project_picker_workspaces(
+@@ -1787,8 +1927,12 @@ async fn load_project_picker_workspaces(
  #[cfg(test)]
  mod tests {
      use super::*;
+-    use db::sqlez::statement::Statement;
+-    use std::path::Path;
++    use crate::thread_metadata_store::TestMetadataDbName;
 +    use agent_client_protocol::v2::schema as acp;
-     use db::sqlez::statement::Statement;
-     use std::path::Path;
++    use agent_servers::{AgentServer as _, FakeAcpAgentServer};
++    use db::sqlez::{connection::Connection, statement::Statement};
++    use project::Project;
++    use std::{path::Path, rc::Rc};
      use util::path;
+ 
+     #[test]
+@@ -2039,6 +2183,81 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    async fn test_delete_archived_acp_v1_thread_without_session_list(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        crate::test_support::init_test(cx);
++        let fs = fs::FakeFs::new(cx.executor());
++        let project = Project::test(fs.clone(), [], cx).await;
++        let (store, db_name) = cx.update(|cx| {
++            <dyn Fs>::set_global(fs, cx);
++            ThreadStore::init_global(cx);
++            ThreadMetadataStore::init_global(cx);
++            (
++                ThreadMetadataStore::global(cx),
++                TestMetadataDbName::global(cx),
++            )
++        });
++        store.read_with(cx, |store, _| store.reload_task()).await;
++
++        let connections = cx.new(|cx| AgentConnectionStore::new(project, cx));
++        let server = Rc::new(FakeAcpAgentServer::new());
++        let agent = Agent::from(server.agent_id());
++        let entry = connections.update(cx, |store, cx| {
++            store.request_connection(agent.clone(), server, cx)
++        });
++        let connected = entry
++            .read_with(cx, |entry, _| entry.wait_for_connection())
++            .await
++            .expect("ACP v1 agent should connect");
++        assert!(cx.update(|cx| connected.connection.session_list(cx).is_none()));
++
++        let thread_id = ThreadId::new();
++        store.update(cx, |store, cx| {
++            store.save(
++                ThreadMetadata {
++                    thread_id,
++                    session_id: Some(acp::SessionId::new("archived-session")),
++                    agent_id: agent.id(),
++                    title: Some("Archived ACP v1 thread".into()),
++                    title_override: None,
++                    updated_at: Utc::now(),
++                    created_at: None,
++                    interacted_at: None,
++                    worktree_paths: Default::default(),
++                    remote_connection: None,
++                    archived: true,
++                },
++                cx,
++            );
++        });
++        let view = cx.add_window(|window, cx| {
++            ThreadsArchiveView::new(
++                WeakEntity::new_invalid(),
++                connections.downgrade(),
++                WeakEntity::new_invalid(),
++                window,
++                cx,
++            )
++        });
++        view.update(cx, |view, _, cx| view.delete_thread(thread_id, cx))
++            .unwrap()
++            .expect("archived thread should be deletable")
++            .await
++            .expect("an ACP v1 agent without a session list should allow metadata-only deletion");
++        assert!(store.read_with(cx, |store, _| store.entry(thread_id).is_none()));
++        let db = Connection::open_memory(Some(&db_name));
++        assert_eq!(
++            db.select_row_bound::<ThreadId, ThreadId>(
++                "SELECT thread_id FROM sidebar_threads WHERE thread_id = ?1",
++            )
++            .unwrap()(thread_id)
++            .unwrap(),
++            None,
++        );
++    }
++
+     #[gpui::test]
+     async fn test_filter_matches_displayed_title(cx: &mut gpui::TestAppContext) {
+         crate::test_support::init_test(cx);
 diff --git a/crates/fs/src/fake_git_repo.rs b/crates/fs/src/fake_git_repo.rs
 index 249d83874a..69b198c5f3 100644
 --- a/crates/fs/src/fake_git_repo.rs
