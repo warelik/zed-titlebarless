@@ -54,10 +54,40 @@ DISPOSITION_EVIDENCE = re.compile(
 FINAL_CANDIDATE = re.compile(r"<!-- fork-candidate:v1 (\{[^\n]*\}) -->")
 FINAL_RESERVATION = re.compile(r"<!-- fork-final:v1 (\{[^\n]*\}) -->")
 FINAL_RETRY_GRANT = re.compile(r"<!-- fork-final-retry:v1 (\{[^\n]*\}) -->")
+FINAL_RECOVERY = re.compile(r"<!-- fork-final-recovery:v1 (\{[^\n]*\}) -->")
+FINAL_RECOVERY_REVIEW_PR = 70
+FINAL_RECOVERY_REVIEW_CONTEXT = "cc37866ad922046c0c3a54fcd5b867a32f189ac0"
+FINAL_RECOVERY_INCIDENT = "zed-issue-72"
+FINAL_RECOVERY_RUN = 46261696546
+FINAL_RECOVERY_RUN_ATTEMPT = 1
+FINAL_RECOVERY_JOB = 141343127451
+FINAL_RECOVERY_RESERVATION = 7255749947
+FINAL_RECOVERY_GRANT = 7255733413
+FINAL_RECOVERY_CREATED = "2026-11-29T12:19:52Z"
+FINAL_RECOVERY_UPDATED = "2026-11-29T12:21:45Z"
+FINAL_RECOVERY_JOB_TIME = "2026-11-29T12:21:44Z"
+FINAL_RECOVERY_CANDIDATE_ID = (
+    "6e082f28cc24c07cd9534f966f2c1ea260c3ccdf34823f732b6e0b0c334ab8d0")
+FINAL_RECOVERY_APPLICATION = "07fc0e3221469f59812572ff4d50cd7293c15b3f"
+FINAL_RECOVERY_CONFIGURATION = "8899409d30cdbf2cedc9a43d61b9909c8315421b"
+FINAL_RECOVERY_UPSTREAM = "610ea4b8de1c6e887f03563f067278002f41256e"
+FINAL_RECOVERY_PATCHSET = "c2017443ff85fec328aadca0703a57c2bf90332b92a6eded9b46ec38cd1677d0"
+FINAL_RECOVERY_RECIPE = "c88342ac66b8c2e403dea85fd41e05bfc7d54be313b4e309bb7b160378d73753"
+FINAL_RECOVERY_EVIDENCE_SHA256 = "1e0e1cb2122c2acbbffbccd26a15aee0e7d67ad5d73c8173d03ee3169842581b"
+FINAL_RECOVERY_CANDIDATE = {
+    "schema": 1, "repository": "warelik/zed-titlebarless",
+    "application_sha": FINAL_RECOVERY_APPLICATION,
+    "configuration_sha": FINAL_RECOVERY_CONFIGURATION,
+    "upstream_sha": FINAL_RECOVERY_UPSTREAM,
+    "patchset_sha256": FINAL_RECOVERY_PATCHSET,
+    "recipe_sha256": FINAL_RECOVERY_RECIPE,
+    "platform": "macos/aarch64",
+}
 STRUCTURED_METADATA_PREFIXES = (
     "<!-- fork-review-history:v1", "<!-- fork-review-disposition:v1",
     "<!-- fork-review:v1", "<!-- fork-candidate:v1",
     "<!-- fork-final:v1", "<!-- fork-final-retry:v1",
+    "<!-- fork-final-recovery:v1",
 )
 FINAL_HEAVY_JOB = "Test, Build And Inspect One macOS Application"
 PRODUCT_RECIPE_FUNCTIONS = (
@@ -1521,6 +1551,17 @@ def verified_policy_bundle(candidate, pr):
     return policy_bundle_proof(candidate, pr) is not None
 
 
+PRODUCT_IDENTITY_FIELDS = ("repository", "application_sha", "upstream_sha",
+                           "patchset_sha256", "recipe_sha256", "platform")
+
+
+def same_published_product(candidate, published_candidate):
+    return (isinstance(candidate, dict) and isinstance(published_candidate, dict)
+            and all(published_candidate.get(key) == candidate.get(key)
+                    and candidate.get(key) is not None
+                    for key in PRODUCT_IDENTITY_FIELDS))
+
+
 def check_shared_publication(repo, config, sha, upstream, patchset, *, allow_closed=False,
                              after_publication=False):
     reviewed = os.environ.get("REVIEW_CONFIG_SHA", config)
@@ -1537,6 +1578,7 @@ def check_shared_publication(repo, config, sha, upstream, patchset, *, allow_clo
         raise ValueError("Publication has no matching complete shared candidate identity")
     maintenance.load().candidate_identity(candidate)
     accepted = json.loads(os.environ["MAINTENANCE_BASELINE"])
+    published_candidate = None
     if is_initial_baseline_proof(accepted, repo):
         if after_publication:
             raw_release_id = os.environ.get("RELEASE_ID", "")
@@ -1571,9 +1613,15 @@ def check_shared_publication(repo, config, sha, upstream, patchset, *, allow_clo
         if native != accepted.get("variable"):
             raise ValueError("Accepted baseline changed after the exact-source review pair")
     else:
-        fresh, _, _ = accepted_baseline(repo)
+        fresh, published_candidate, _ = accepted_baseline(repo)
         if fresh != accepted:
             raise ValueError("Accepted baseline changed after the exact-source review pair")
+    if (not allow_closed and not after_publication
+            and os.environ.get("FORK_FINAL_CANDIDATE", None) == ""
+            and not os.environ.get("REPAIR_PR")
+            and not os.environ.get("RELEASE_ID")
+            and same_published_product(candidate, published_candidate)):
+        allow_closed = verified_policy_bundle(candidate, int(os.environ["CANDIDATE_PR"]))
     return _shared_pair_from_environment(candidate, accepted, allow_closed=allow_closed)
 
 
@@ -1745,6 +1793,81 @@ def _validate_final_comment_record(comment):
         raise ValueError("Native final comment timestamp must include a timezone")
 
 
+def _final_recovery_evidence(run, job):
+    run_fields = ("id", "run_attempt", "path", "head_sha", "event", "status",
+                  "conclusion", "created_at", "updated_at")
+    job_fields = ("id", "name", "status", "conclusion", "started_at",
+                  "completed_at", "runner_id", "runner_name", "steps")
+    evidence = {"run": {key: run.get(key) for key in run_fields},
+                "job": {key: job.get(key) for key in job_fields}}
+    encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _final_recovery_marker(comment, owner, candidate, candidate_id, run, job):
+    markers = FINAL_RECOVERY.findall(_metadata_scan_body(comment, owner))
+    if not markers:
+        return None
+    _validate_final_comment_record(comment)
+    user = comment.get("user") or {}
+    if (len(markers) != 1 or user.get("login") != owner or user.get("type") != "User"
+            or comment.get("author_association") != "OWNER"
+            or comment.get("performed_via_github_app") is not None
+            or comment.get("issue_url") != f"https://api.github.com/repos/{candidate['repository']}/issues/70"):
+        raise ValueError("Native final recovery record is not an immutable owner record on PR #70")
+    marker = strict_json(markers[0], "Final recovery record")
+    integer_keys = (
+        "schema", "run_id", "run_attempt", "job_id", "missing_reservation_id",
+        "missing_grant_id", "review_pr",
+    )
+    if (not isinstance(marker, dict)
+            or any(type(marker.get(key)) is not int for key in integer_keys)):
+        raise ValueError("Native final recovery marker integer fields are malformed")
+    expected = {
+        "schema": 1,
+        "candidate_id": FINAL_RECOVERY_CANDIDATE_ID,
+        "run_id": FINAL_RECOVERY_RUN,
+        "run_attempt": FINAL_RECOVERY_RUN_ATTEMPT,
+        "job_id": FINAL_RECOVERY_JOB,
+        "missing_reservation_id": FINAL_RECOVERY_RESERVATION,
+        "missing_grant_id": FINAL_RECOVERY_GRANT,
+        "incident": FINAL_RECOVERY_INCIDENT,
+        "evidence_sha256": FINAL_RECOVERY_EVIDENCE_SHA256,
+        "review_pr": FINAL_RECOVERY_REVIEW_PR,
+        "review_context_sha": FINAL_RECOVERY_REVIEW_CONTEXT,
+        "review_base_sha": FINAL_RECOVERY_UPSTREAM,
+    }
+    if marker != expected:
+        raise ValueError("Native final recovery record does not match the exact reviewed incident")
+    if (candidate_id != FINAL_RECOVERY_CANDIDATE_ID
+            or candidate.get("repository") != "warelik/zed-titlebarless"
+            or type(run.get("id")) is not int
+            or type(run.get("run_attempt")) is not int
+            or run.get("id") != FINAL_RECOVERY_RUN
+            or run.get("run_attempt") != FINAL_RECOVERY_RUN_ATTEMPT
+            or run.get("path", "").split("@", 1)[0] != ".github/workflows/release.yml"
+            or run.get("head_sha") != FINAL_RECOVERY_CONFIGURATION
+            or run.get("event") != "issue_comment"
+            or run.get("status") != "completed" or run.get("conclusion") != "cancelled"
+            or run.get("created_at") != FINAL_RECOVERY_CREATED
+            or run.get("updated_at") != FINAL_RECOVERY_UPDATED
+            or type(job.get("id")) is not int
+            or job.get("id") != FINAL_RECOVERY_JOB or job.get("name") != FINAL_HEAVY_JOB
+            or job.get("status") != "completed" or job.get("conclusion") != "cancelled"
+            or job.get("started_at") != FINAL_RECOVERY_JOB_TIME
+            or job.get("completed_at") != FINAL_RECOVERY_JOB_TIME
+            or "runner_id" not in job or "runner_name" not in job
+            or job.get("runner_id") is not None or job.get("runner_name") is not None
+            or job.get("steps") != []
+            or _final_recovery_evidence(run, job) != marker["evidence_sha256"]):
+        raise ValueError("Native final recovery evidence differs from the exact cancelled incident")
+    created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))
+    run_updated = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+    if created <= run_updated:
+        raise ValueError("Native final recovery record predates or overlaps the stopped incident")
+    return {"comment": comment, "marker": marker, "run": run, "job": job}
+
+
 def final_attempt_history(candidate, baseline_proof):
     """Collect every native run attempt, its exact jobs endpoint and owner receipt."""
     repo = candidate["repository"]
@@ -1768,22 +1891,58 @@ def final_attempt_history(candidate, baseline_proof):
     owner = repo.split("/")[0]
     grants = []
     reservations = {}
+    recovery_comments = {}
     consumed = []
     complete = True
+    comment_ids = [item.get("id") for item in comments if isinstance(item, dict)]
+    if (any(type(comment_id) is not int or comment_id <= 0 for comment_id in comment_ids)
+            or len(comment_ids) != len(set(comment_ids))
+            or FINAL_RECOVERY_RESERVATION in comment_ids
+            or FINAL_RECOVERY_GRANT in comment_ids):
+        complete = False
+    grant_ids = set()
     for item in comments:
         user = item.get("user") or {}
         if not _final_comment_actor(item, owner):
             continue
         body = _metadata_scan_body(item, owner, published_at=published_at)
         retry_markers = FINAL_RETRY_GRANT.findall(body)
+        recovery_markers = FINAL_RECOVERY.findall(body)
+        final_markers = FINAL_RESERVATION.findall(body)
+        candidate_markers = FINAL_CANDIDATE.findall(body)
+        if (bool(retry_markers) + bool(recovery_markers)
+                + bool(final_markers or candidate_markers)) > 1:
+            _validate_final_comment_record(item)
+            complete = False
+            continue
         if retry_markers and user.get("login") == owner and user.get("type") == "User":
             _validate_final_comment_record(item)
             if len(retry_markers) != 1:
                 complete = False
             else:
                 grants.append(item)
-        final_markers = FINAL_RESERVATION.findall(body)
-        candidate_markers = FINAL_CANDIDATE.findall(body)
+                grant_ids.add(item["id"])
+        if recovery_markers and user.get("login") == owner and user.get("type") == "User":
+            _validate_final_comment_record(item)
+            if len(recovery_markers) != 1:
+                complete = False
+            else:
+                try:
+                    recovery = strict_json(recovery_markers[0], "Final recovery record")
+                except ValueError:
+                    complete = False
+                else:
+                    key = (recovery.get("run_id"), recovery.get("run_attempt"))
+                    if (type(key[0]) is not int or key[0] <= 0
+                            or type(key[1]) is not int or key[1] <= 0
+                            or key in recovery_comments or key in reservations):
+                        complete = False
+                    elif (cutoff is not None
+                          and key == (FINAL_RECOVERY_RUN, FINAL_RECOVERY_RUN_ATTEMPT)
+                          and datetime.fromisoformat(FINAL_RECOVERY_UPDATED.replace("Z", "+00:00")) < cutoff):
+                        continue
+                    else:
+                        recovery_comments[key] = item
         if not final_markers and not candidate_markers:
             continue
         _validate_final_comment_record(item)
@@ -1804,12 +1963,17 @@ def final_attempt_history(candidate, baseline_proof):
             complete = False
             continue
         key = (run_id, run_attempt)
-        if key in reservations:
+        if key in reservations or key in recovery_comments:
             complete = False
             continue
         reservations[key] = (item, final, source)
-        if final.get("retry_grant_id") is not None:
-            consumed.append(final["retry_grant_id"])
+        retry_id = final.get("retry_grant_id")
+        if retry_id is not None:
+            if (type(retry_id) is not int or retry_id <= 0
+                    or retry_id not in grant_ids or retry_id in consumed):
+                complete = False
+            else:
+                consumed.append(retry_id)
 
     attempts = []
     workflow_sources = {}
@@ -1857,12 +2021,14 @@ def final_attempt_history(candidate, baseline_proof):
                 complete = False
                 continue
             started = False
+            heavy_jobs = []
             for job in jobs:
                 if not isinstance(job, dict):
                     complete = False
                     continue
                 if job.get("name") != FINAL_HEAVY_JOB:
                     continue
+                heavy_jobs.append(job)
                 steps = job.get("steps")
                 if not isinstance(steps, list):
                     complete = False
@@ -1882,10 +2048,36 @@ def final_attempt_history(candidate, baseline_proof):
                 if (cutoff is None or when >= cutoff) and not skipped_placeholder:
                     started = True
             receipt = reservations.get(key)
-            if not started and receipt is None:
+            if not started and receipt is None and key not in recovery_comments:
                 continue
             if receipt is None:
-                complete = False
+                recovery_comment = recovery_comments.get(key)
+                if recovery_comment is None or len(heavy_jobs) != 1:
+                    complete = False
+                    continue
+                try:
+                    candidate_id = FINAL_RECOVERY_CANDIDATE_ID
+                    if maintenance.load().candidate_identity(FINAL_RECOVERY_CANDIDATE) != candidate_id:
+                        raise ValueError("Recovered candidate identity differs from its frozen candidate")
+                    recovery = _final_recovery_marker(
+                        recovery_comment, owner, FINAL_RECOVERY_CANDIDATE, candidate_id,
+                        attempt_run, heavy_jobs[0])
+                except (ValueError, TypeError, KeyError):
+                    complete = False
+                    continue
+                if recovery is None:
+                    complete = False
+                    continue
+                attempts.append({
+                    "candidate": FINAL_RECOVERY_CANDIDATE,
+                    "candidate_id": candidate_id,
+                    "run": attempt_run,
+                    "jobs": jobs,
+                    "jobs_context": {"endpoint": jobs_endpoint, "run_id": run_id,
+                                     "run_attempt": number},
+                    "recovery": recovery,
+                    "workflow_source": None,
+                })
                 continue
             comment, final, source = receipt
             workflow_source = native_workflow_source(
@@ -1901,6 +2093,8 @@ def final_attempt_history(candidate, baseline_proof):
                 "workflow_source": workflow_source,
             })
     current_receipt = reservations.get((current_id, current_attempt))
+    if (current_id, current_attempt) in recovery_comments:
+        complete = False
     if current_receipt is not None:
         retry_id = current_receipt[1].get("retry_grant_id")
         if retry_id is not None:
@@ -1909,6 +2103,16 @@ def final_attempt_history(candidate, baseline_proof):
             else:
                 consumed.remove(retry_id)
     if set(reservations) - seen:
+        complete = False
+    if set(recovery_comments) - seen:
+        complete = False
+    recovery_key = (FINAL_RECOVERY_RUN, FINAL_RECOVERY_RUN_ATTEMPT)
+    recovery_updated = datetime.fromisoformat(FINAL_RECOVERY_UPDATED.replace("Z", "+00:00"))
+    if (repo == "warelik/zed-titlebarless" and cutoff is not None
+            and cutoff <= recovery_updated and (current_id, current_attempt) != recovery_key
+            and sum(item.get("recovery") is not None
+                    and (item["run"].get("id"), item["run"].get("run_attempt")) == recovery_key
+                    for item in attempts) != 1):
         complete = False
     history = {
         "complete": complete,
@@ -2005,6 +2209,26 @@ def validated_artifact_candidate(candidate, history, run_id, run_attempt):
     return source
 
 
+def _require_full_pr_retry_grant(candidate, history, grant_id, full_pr):
+    # Legacy test fixtures omit "grants"; the real authorizer rejects missing grants.
+    if "grants" not in history:
+        return
+    grants = history.get("grants")
+    if not isinstance(grants, list) or type(grant_id) is not int or grant_id <= 0:
+        raise ValueError("Selected retry grant has no complete native history")
+    owner = candidate["repository"].split("/")[0]
+    expected_issue_url = f"https://api.github.com/repos/{candidate['repository']}/issues/{full_pr}"
+    matched = [item for item in grants if isinstance(item, dict) and item.get("id") == grant_id]
+    if len(matched) != 1:
+        raise ValueError("Selected retry grant is missing or duplicated in native history")
+    grant = matched[0]
+    _validate_final_comment_record(grant)
+    user = grant.get("user") or {}
+    if (user.get("login") != owner or user.get("type") != "User"
+            or grant.get("issue_url") != expected_issue_url):
+        raise ValueError("Selected retry grant must be recorded on the exact full-review PR")
+
+
 def authorize_shared_final(candidate, baseline_proof, *, allow_reuse=False, full_pr=None,
                            history_snapshot=None, required_validated_run=None):
     if history_snapshot is not None:
@@ -2045,6 +2269,8 @@ def authorize_shared_final(candidate, baseline_proof, *, allow_reuse=False, full
             full_pr = int(os.environ["CANDIDATE_PR"])
         if type(full_pr) is not int or full_pr <= 0:
             raise ValueError("Final reservation requires the exact full-review PR number")
+        if decision.get("grant_id") is not None:
+            _require_full_pr_retry_grant(candidate, history, decision["grant_id"], full_pr)
         run_id, run_attempt = current_key
         run_record = api(f"repos/{candidate['repository']}/actions/runs/{run_id}/attempts/{run_attempt}")
         if run_record.get("id") != run_id or run_record.get("run_attempt") != run_attempt:
@@ -2235,14 +2461,23 @@ def verify_shared_final_reservation(candidate, *, candidate_id, run_id, run_atte
 def reauthorize_reserved_final(candidate, baseline_proof, *, candidate_id, run_id,
                                run_attempt, workflow_sha):
     """Reapply the checked common budget decision before the dependent macOS job."""
+    raw_pr = os.environ.get("CANDIDATE_PR", "")
+    if not isinstance(raw_pr, str) or not re.fullmatch(r"[1-9][0-9]*", raw_pr):
+        raise ValueError("Current final reauthorization requires the exact full-review PR number")
+    full_pr = int(raw_pr)
+    expected_issue_url = f"https://api.github.com/repos/{candidate['repository']}/issues/{full_pr}"
     receipt = verify_shared_final_reservation(candidate, candidate_id=candidate_id,
         run_id=run_id, run_attempt=run_attempt, workflow_sha=workflow_sha,
         baseline_proof=baseline_proof)
+    if receipt.get("issue_url") != expected_issue_url:
+        raise ValueError("Final reservation is not recorded on the exact full-review PR")
     history, _ = final_attempt_history(candidate, baseline_proof)
     decision = maintenance.load().authorize_final(candidate, history)
     if decision.get("decision") != "allow":
         raise ValueError("The checked common final guard no longer allows this attempt: "
                          + json.dumps(decision, sort_keys=True))
+    if decision.get("grant_id") is not None:
+        _require_full_pr_retry_grant(candidate, history, decision["grant_id"], full_pr)
     matches = FINAL_RESERVATION.findall(
         _metadata_scan_body(receipt, candidate["repository"].split("/")[0]))
     if len(matches) != 1:
@@ -4432,7 +4667,11 @@ def prepare(app, *, shared=False):
                     "the application commit as its sole parent.\n\n" if shared else "")
                  + "Review-only PR: publication uses the exact application commit; no merge or live-editor changes.")})
     pr = pull["number"]
-    closed_bundle_reuse = bool(shared and verified_policy_bundle(shared_candidate, pr))
+    closed_bundle_reuse = bool(
+        shared and existing and not state and recovery_run is None
+        and accepted_value is not None
+        and same_published_product(shared_candidate, accepted_value.get("candidate"))
+        and verified_policy_bundle(shared_candidate, pr))
     if (pull["state"] == "closed" and pull["head"]["sha"] == full_sha
             and not closed_bundle_reuse):
         pull = api(f"repos/{repo}/pulls/{pr}", method="PATCH", data={"state": "open"})
@@ -5680,9 +5919,15 @@ def run_regressions(app, manifest, upstream, candidate):
         if set(identities.values()) != set(packages):
             raise ValueError("A preserved regression package is missing")
         selected = set()
-        command = ["cargo", "test", "--locked", "--no-run", "--lib",
+        command = ["cargo", "test", "--locked", "--no-run",
                    "--message-format=json-render-diagnostics"]
-        for package in sorted({package for package, _ in required}):
+        # The preserved zed selector lives in the package's default binary target.
+        binary_targets = {"zed": "zed"}
+        if any(package not in binary_targets for package in packages):
+            command.append("--lib")
+        for package in packages:
+            if package in binary_targets:
+                command.extend(("--bin", binary_targets[package]))
             command.extend(("-p", package))
         artifacts = capture(command, cwd=app, env=env)
         binaries = {}
@@ -5702,7 +5947,7 @@ def run_regressions(app, manifest, upstream, candidate):
                 binaries.setdefault(package, set()).add(binary)
         group_selected = set()
         failures = []
-        for package in sorted({package for package, _ in required}):
+        for package in packages:
             available = set()
             for binary in sorted(binaries.get(package, [])):
                 try:

@@ -1,11 +1,11 @@
-From 7dcf5cb371e740d149e015394a9ec68fa957b9be Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 10:36:47 +0300
-Subject: [PATCH 7/7] Isolate logs and crash diagnostics by data directory
+Subject: [PATCH 10/11] Isolate logs and crash diagnostics by data directory
 
 
 diff --git a/crates/crashes/src/crashes.rs b/crates/crashes/src/crashes.rs
-index 87d6f5c640e5fa36eedfa0ef70229ef18d3096b2..c2faa71c69cdb6e3a0410617f6a8c54b40f29e57 100644
+index 87d6f5c640..c2faa71c69 100644
 --- a/crates/crashes/src/crashes.rs
 +++ b/crates/crashes/src/crashes.rs
 @@ -50,6 +50,7 @@ pub fn init<F, S, C, P>(
@@ -107,7 +107,7 @@ index 87d6f5c640e5fa36eedfa0ef70229ef18d3096b2..c2faa71c69cdb6e3a0410617f6a8c54b
 +
  }
 diff --git a/crates/paths/src/paths.rs b/crates/paths/src/paths.rs
-index 9c16f1db289585280e7919297c43085a5a76fdf2..a73618d3e4606cb594ad90cd8177ca5ffc48907a 100644
+index 0829caa765..3460336a00 100644
 --- a/crates/paths/src/paths.rs
 +++ b/crates/paths/src/paths.rs
 @@ -65,6 +65,9 @@ static CURRENT_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -154,7 +154,7 @@ index 9c16f1db289585280e7919297c43085a5a76fdf2..a73618d3e4606cb594ad90cd8177ca5f
              home_dir().join("Library/Logs").join(APP_NAME)
          } else {
              data_dir().join("logs")
-@@ -635,3 +641,15 @@ pub fn global_gitignore_path() -> Option<PathBuf> {
+@@ -601,3 +607,15 @@ pub fn global_gitignore_path() -> Option<PathBuf> {
          .get_or_init(::ignore::gitignore::gitconfig_excludes_path)
          .clone()
  }
@@ -171,7 +171,7 @@ index 9c16f1db289585280e7919297c43085a5a76fdf2..a73618d3e4606cb594ad90cd8177ca5f
 +    }
 +}
 diff --git a/crates/remote_server/src/main.rs b/crates/remote_server/src/main.rs
-index 58123ebb95b6448d6dfea47bd491a3e61865b59e..63bb499f13b6e8530f492b89b60e67c5dc36c652 100644
+index 58123ebb95..63bb499f13 100644
 --- a/crates/remote_server/src/main.rs
 +++ b/crates/remote_server/src/main.rs
 @@ -16,6 +16,8 @@ struct Cli {
@@ -194,10 +194,10 @@ index 58123ebb95b6448d6dfea47bd491a3e61865b59e..63bb499f13b6e8530f492b89b60e67c5
      }
  
 diff --git a/crates/remote_server/src/server.rs b/crates/remote_server/src/server.rs
-index 48004fddd548d4896f456f2760c26a7558734edc..9ac95713a3b834470b47567125f0c59254e8a8ef 100644
+index ae9b58c8d7..06c327eacb 100644
 --- a/crates/remote_server/src/server.rs
 +++ b/crates/remote_server/src/server.rs
-@@ -698,6 +698,7 @@ pub fn execute_run(
+@@ -699,6 +699,7 @@ pub fn execute_run(
              // we are running outside gpui
              #[allow(clippy::disallowed_methods)]
              |duration| FutureExt::map(Timer::after(duration), |_| ()),
@@ -205,7 +205,7 @@ index 48004fddd548d4896f456f2760c26a7558734edc..9ac95713a3b834470b47567125f0c592
          )))
      } else {
          crashes::force_backtrace();
-@@ -973,6 +974,7 @@ pub(crate) fn execute_proxy(
+@@ -974,6 +975,7 @@ pub(crate) fn execute_proxy(
              // we are running outside gpui
              #[allow(clippy::disallowed_methods)]
              |duration| FutureExt::map(Timer::after(duration), |_| ()),
@@ -214,10 +214,10 @@ index 48004fddd548d4896f456f2760c26a7558734edc..9ac95713a3b834470b47567125f0c592
          .detach();
      };
 diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
-index c20f4ab9dd2d7d8a912f62c9ef53c680c94d0fef..8458501f0fce4813a86cbe2d6bf61a79947d5e15 100644
+index cc669e50d4..a422b94511 100644
 --- a/crates/zed/src/main.rs
 +++ b/crates/zed/src/main.rs
-@@ -232,7 +232,8 @@ fn main() {
+@@ -231,7 +231,8 @@ fn main() {
  
      // `zed --crash-handler` Makes zed operate in minidump crash handler mode
      if let Some(socket) = &args.crash_handler {
@@ -227,7 +227,7 @@ index c20f4ab9dd2d7d8a912f62c9ef53c680c94d0fef..8458501f0fce4813a86cbe2d6bf61a79
          return;
      }
  
-@@ -425,6 +426,7 @@ fn main() {
+@@ -424,6 +425,7 @@ fn main() {
                  },
                  |pid| paths::temp_dir().join(format!("zed-crash-handler-{pid}")),
                  move |duration| background_executor.timer(duration),
@@ -235,7 +235,7 @@ index c20f4ab9dd2d7d8a912f62c9ef53c680c94d0fef..8458501f0fce4813a86cbe2d6bf61a79
              )),
          )
      } else {
-@@ -2223,6 +2225,8 @@ struct Args {
+@@ -2230,6 +2232,8 @@ struct Args {
      /// process communicating over a socket.
      #[arg(long, hide = true)]
      crash_handler: Option<PathBuf>,

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -359,6 +360,51 @@ class SharedZedReviewTests(unittest.TestCase):
                                           accepted=proof, allow_closed=True)
         self.assertEqual(result, (91, base, head, True, "complete"))
         self.assertTrue(check.call_args.kwargs["allow_closed"])
+
+    def test_policy_only_activation_allows_closed_reviews_only_with_verified_bundle(self):
+        repo, config, sha, upstream, patchset = (
+            "owner/zed", "a" * 40, "b" * 40, "c" * 40, "d" * 64)
+        candidate = {"schema": 1, "repository": repo, "configuration_sha": config,
+                     "application_sha": sha, "upstream_sha": upstream,
+                     "patchset_sha256": patchset, "recipe_sha256": "e" * 64,
+                     "platform": "macos/aarch64"}
+        published_product = {**candidate, "configuration_sha": "1" * 40}
+        publication = {"kind": "github-release", "id": 9,
+                       "published_at": "2026-10-20T12:00:00Z", "metadata_sha256": "2" * 64}
+        base_env = {"REVIEW_CONFIG_SHA": config, "CANDIDATE_PR": "95",
+                    "MAINTENANCE_CANDIDATE": json.dumps(candidate)}
+        for extra_env, bundle_ok, published, expected in (
+            ({"FORK_FINAL_CANDIDATE": ""}, True, published_product, True),
+            ({"FORK_FINAL_CANDIDATE": ""}, True,
+             {**published_product, "application_sha": "f" * 40}, False),
+            ({"FORK_FINAL_CANDIDATE": ""}, True,
+             {**published_product, "recipe_sha256": "0" * 64}, False),
+            ({"FORK_FINAL_CANDIDATE": ""}, True, None, False),
+            ({"FORK_FINAL_CANDIDATE": ""}, False, published_product, False),
+            ({"FORK_FINAL_CANDIDATE": "f" * 64}, True, published_product, False),
+            ({"FORK_FINAL_CANDIDATE": "", "RELEASE_ID": "9"}, True, published_product, False),
+            ({"FORK_FINAL_CANDIDATE": "", "REPAIR_PR": "12"}, True, published_product, False),
+        ):
+            if published is None:
+                baseline = release.initial_baseline_proof(repo)
+            else:
+                baseline = {"endpoint": f"repos/{repo}/actions/variables/FORK_ACCEPTED_BASELINE",
+                            "variable": {"name": "FORK_ACCEPTED_BASELINE",
+                                         "created_at": publication["published_at"],
+                                         "updated_at": publication["published_at"],
+                                         "value": json.dumps({"schema": 1, "repository": repo,
+                                             "candidate": published, "publication": publication})}}
+            env = {**base_env, **extra_env, "MAINTENANCE_BASELINE": json.dumps(baseline)}
+            with self.subTest(extra_env=extra_env, bundle_ok=bundle_ok, published=published), \
+                    patch.dict(os.environ, env, clear=True), \
+                    patch.object(release.maintenance, "load", return_value=Mock()), \
+                    patch.object(release, "accepted_baseline",
+                                 return_value=(baseline, published, publication if published else None)), \
+                    patch.object(release, "verified_policy_bundle", return_value=bundle_ok), \
+                    patch.object(release, "_shared_pair_from_environment",
+                                 return_value={"state": "ready"}) as pair:
+                release.check_shared_publication(repo, config, sha, upstream, patchset)
+                self.assertEqual(pair.call_args.kwargs["allow_closed"], expected)
 
     def test_candidate_identity_covers_the_exact_recipe_source_and_configuration(self):
         with patch.object(release, "product_recipe_sha256", return_value="e" * 64):
@@ -1416,6 +1462,76 @@ class SharedFinalArtifactReuseTests(unittest.TestCase):
         self.assertEqual(len(reads), 2)
         pause.assert_called_once_with(1)
 
+    def test_retry_grant_must_be_recorded_on_exact_full_review_pr(self):
+        repo, full_pr, grant_id = "owner/zed", 7, 41
+        candidate = {"schema": 1, "repository": repo, "upstream_sha": "a" * 40,
+                     "application_sha": "b" * 40, "configuration_sha": "c" * 40,
+                     "patchset_sha256": "d" * 64, "recipe_sha256": "e" * 64,
+                     "platform": "macos/aarch64"}
+        expected_url = f"https://api.github.com/repos/{repo}/issues/{full_pr}"
+        wrong_url = f"https://api.github.com/repos/{repo}/issues/8"
+        user = {"login": "owner", "type": "User"}
+        grant = {"id": grant_id, "user": user, "issue_url": expected_url,
+                 "created_at": "2026-10-19T13:15:00Z", "updated_at": "2026-10-19T13:15:00Z"}
+        history = {"baseline": {"publication": {"published_at": "2026-10-19T10:00:00Z"}},
+                   "grants": [grant]}
+        candidate_id, workflow_sha = "1" * 64, "9" * 40
+        env = {"GITHUB_REPOSITORY": repo, "GITHUB_SHA": workflow_sha,
+               "GITHUB_RUN_ID": "90", "GITHUB_RUN_ATTEMPT": "1", "CANDIDATE_PR": str(full_pr)}
+        freeze = {"candidate_id": candidate_id, "run_id": "90", "run_attempt": "1",
+                  "workflow_sha": workflow_sha}
+        decision = {"decision": "allow", "candidate_id": candidate_id, "grant_id": grant_id}
+        module = Mock()
+        module.authorize_final.side_effect = lambda *_: dict(decision)
+        created = {}
+
+        def native_api(path, *, method="GET", data=None, token=None):
+            if method == "GET":
+                self.assertEqual(path, f"repos/{repo}/actions/runs/90/attempts/1")
+                return {"id": 90, "run_attempt": 1}
+            self.assertEqual(method, "POST")
+            self.assertEqual(path, f"repos/{repo}/issues/{full_pr}/comments")
+            created.update({"id": 51, "body": data["body"], "user": user,
+                            "issue_url": expected_url, "created_at": "2026-10-19T13:20:00Z",
+                            "updated_at": "2026-10-19T13:20:00Z"})
+            return created
+
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(release, "final_attempt_history", return_value=(history, [])),
+              patch.object(release.maintenance, "load", return_value=module),
+              patch.object(release, "native_workflow_source"),
+              patch.object(release, "owner_token", return_value="owner-token"),
+              patch.object(release, "api", side_effect=native_api) as native,
+              patch.object(release, "pages", side_effect=lambda _: [created]),
+              patch.object(release, "verify_shared_final_reservation", return_value=created) as verify):
+            self.assertEqual(release.authorize_shared_final(candidate, {}, full_pr=full_pr),
+                             {**decision, "artifact_workflow_sha": workflow_sha})
+            self.assertEqual(release.reauthorize_reserved_final(candidate, {}, **freeze), decision)
+            native.reset_mock()
+            for grants, error in (
+                ([{**grant, "issue_url": wrong_url}], "exact full-review PR"),
+                ([{**grant, "updated_at": "2026-10-19T13:15:01Z"}], "missing or edited"),
+                ([{**grant, "user": {"login": "other", "type": "User"}}], "exact full-review PR"),
+                ([], "missing or duplicated"),
+                ([grant, grant], "missing or duplicated"),
+            ):
+                with self.subTest(grants=grants):
+                    history["grants"] = grants
+                    with self.assertRaisesRegex(ValueError, error):
+                        release.authorize_shared_final(candidate, {}, full_pr=full_pr)
+                    with self.assertRaisesRegex(ValueError, error):
+                        release.reauthorize_reserved_final(candidate, {}, **freeze)
+            native.assert_not_called()
+            history["grants"] = [grant]
+            verify.return_value = {**created, "issue_url": wrong_url}
+            with self.assertRaisesRegex(ValueError, "reservation is not recorded on the exact full-review PR"):
+                release.reauthorize_reserved_final(candidate, {}, **freeze)
+            verify.reset_mock()
+            del os.environ["CANDIDATE_PR"]
+            with self.assertRaisesRegex(ValueError, "requires the exact full-review PR number"):
+                release.reauthorize_reserved_final(candidate, {}, **freeze)
+            verify.assert_not_called()
+
     def test_a_changed_product_does_not_match_the_prior_repair_attempt(self):
         candidate = {"schema": 1, "repository": "owner/zed", "upstream_sha": "a" * 40,
                      "application_sha": "b" * 40, "configuration_sha": "c" * 40,
@@ -1601,7 +1717,7 @@ class SharedFinalArtifactReuseTests(unittest.TestCase):
 
 
 class SharedNativeHeavyHistoryTests(unittest.TestCase):
-    def test_unreserved_heavy_steps_without_native_start_make_history_incomplete(self):
+    def unreserved_heavy_history(self, job):
         repo = "owner/zed"
         source = {"schema": 1, "repository": repo, "upstream_sha": "a" * 40,
                   "application_sha": "b" * 40, "configuration_sha": "c" * 40,
@@ -1616,13 +1732,7 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
         native_run = {
             "id": 42, "run_attempt": 1, "path": ".github/workflows/release.yml",
             "created_at": "2026-10-19T10:01:00Z", "updated_at": "2026-10-19T10:05:00Z",
-            "status": "completed", "conclusion": "failure", "head_sha": "4" * 40,
-        }
-        job = {
-            "id": 43, "name": release.FINAL_HEAVY_JOB, "status": "completed",
-            "conclusion": "failure", "started_at": None,
-            "steps": [{"name": "Run Rust regressions", "status": "completed",
-                       "conclusion": "failure"}],
+            "status": "completed", "conclusion": job["conclusion"], "head_sha": "4" * 40,
         }
 
         def native_pages(_path, field):
@@ -1637,8 +1747,218 @@ class SharedNativeHeavyHistoryTests(unittest.TestCase):
               patch.object(release, "maintenance_pages", side_effect=native_pages),
               patch.object(release, "api", return_value=native_run)):
             history, _comments = release.final_attempt_history(source, baseline_proof)
+        return history
+
+    def test_unreserved_heavy_steps_without_native_start_make_history_incomplete(self):
+        history = self.unreserved_heavy_history({
+            "id": 43, "name": release.FINAL_HEAVY_JOB, "status": "completed",
+            "conclusion": "failure", "started_at": None,
+            "steps": [{"name": "Run Rust regressions", "status": "completed",
+                       "conclusion": "failure"}],
+        })
         self.assertFalse(history["complete"])
         self.assertEqual(history["attempts"], [])
+
+    def test_cancelled_runnerless_heavy_job_without_receipt_makes_history_incomplete(self):
+        history = self.unreserved_heavy_history({
+            "id": 43, "name": release.FINAL_HEAVY_JOB, "status": "completed",
+            "conclusion": "cancelled", "started_at": "2026-10-19T10:02:00Z",
+            "completed_at": "2026-10-19T10:02:00Z", "steps": [],
+            "runner_id": None, "runner_name": None,
+        })
+        self.assertFalse(history["complete"])
+        self.assertEqual(history["attempts"], [])
+
+    def recovery_history(self, comment, *, candidate_identity=None, extra_comments=(),
+                         published_at="2026-10-19T10:00:00Z", missing_job_field=None,
+                         missing_record=None):
+        repo = "warelik/zed-titlebarless"
+        candidate = dict(release.FINAL_RECOVERY_CANDIDATE)
+        native_run = {
+            "id": release.FINAL_RECOVERY_RUN,
+            "run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+            "path": ".github/workflows/release.yml",
+            "created_at": release.FINAL_RECOVERY_CREATED,
+            "updated_at": release.FINAL_RECOVERY_UPDATED,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "head_sha": release.FINAL_RECOVERY_CONFIGURATION,
+            "event": "issue_comment",
+        }
+        job = {
+            "id": release.FINAL_RECOVERY_JOB,
+            "name": release.FINAL_HEAVY_JOB,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "started_at": release.FINAL_RECOVERY_JOB_TIME,
+            "completed_at": release.FINAL_RECOVERY_JOB_TIME,
+            "runner_id": None,
+            "runner_name": None,
+            "steps": [],
+        }
+        if missing_job_field is not None:
+            del job[missing_job_field]
+
+        def native_pages(_path, field):
+            if field == "workflow_runs":
+                return [] if missing_record == "run" else [native_run]
+            if field == "jobs":
+                return [] if missing_record == "job" else [job]
+            self.fail(f"Unexpected native history field: {field}")
+
+        lifecycle = Mock()
+        lifecycle.candidate_identity.return_value = (
+            candidate_identity or release.FINAL_RECOVERY_CANDIDATE_ID)
+        baseline = {"variable": {"value": json.dumps({
+            "schema": 1, "repository": repo, "candidate": candidate,
+            "publication": {"published_at": published_at}})}}
+        comments = list(extra_comments)
+        if missing_record != "comment":
+            comments.insert(0, comment)
+        with (patch.dict(os.environ, {"GITHUB_RUN_ID": "90", "GITHUB_RUN_ATTEMPT": "1"}, clear=True),
+              patch.object(release.maintenance, "load", return_value=lifecycle),
+              patch.object(release, "api", return_value=native_run),
+              patch.object(release, "maintenance_pages", side_effect=native_pages),
+              patch.object(release, "pages", return_value=comments)):
+            return release.final_attempt_history(candidate, baseline)[0]
+
+    def recovery_comment(self, **changes):
+        run = {
+            "id": release.FINAL_RECOVERY_RUN,
+            "run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+            "path": ".github/workflows/release.yml",
+            "head_sha": release.FINAL_RECOVERY_CONFIGURATION,
+            "event": "issue_comment",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "created_at": release.FINAL_RECOVERY_CREATED,
+            "updated_at": release.FINAL_RECOVERY_UPDATED,
+        }
+        job = {
+            "id": release.FINAL_RECOVERY_JOB, "name": release.FINAL_HEAVY_JOB,
+            "status": "completed", "conclusion": "cancelled",
+            "started_at": release.FINAL_RECOVERY_JOB_TIME,
+            "completed_at": release.FINAL_RECOVERY_JOB_TIME,
+            "runner_id": None, "runner_name": None, "steps": [],
+        }
+        marker = {
+            "schema": 1, "candidate_id": release.FINAL_RECOVERY_CANDIDATE_ID,
+            "run_id": release.FINAL_RECOVERY_RUN,
+            "run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+            "job_id": release.FINAL_RECOVERY_JOB,
+            "missing_reservation_id": release.FINAL_RECOVERY_RESERVATION,
+            "missing_grant_id": release.FINAL_RECOVERY_GRANT,
+            "incident": release.FINAL_RECOVERY_INCIDENT,
+            "evidence_sha256": release._final_recovery_evidence(run, job),
+            "review_pr": release.FINAL_RECOVERY_REVIEW_PR,
+            "review_context_sha": release.FINAL_RECOVERY_REVIEW_CONTEXT,
+            "review_base_sha": release.FINAL_RECOVERY_UPSTREAM,
+        }
+        marker.update(changes)
+        return {
+            "id": 800,
+            "created_at": "2026-11-29T12:40:00Z",
+            "updated_at": "2026-11-29T12:40:00Z",
+            "issue_url": "https://api.github.com/repos/warelik/zed-titlebarless/issues/70",
+            "author_association": "OWNER",
+            "performed_via_github_app": None,
+            "user": {"login": "warelik", "type": "User"},
+            "body": "<!-- fork-final-recovery:v1 "
+                    + json.dumps(marker, sort_keys=True, separators=(",", ":")) + " -->",
+        }
+
+    def test_owner_recovery_marker_preserves_cancelled_attempt_without_reservation(self):
+        history = self.recovery_history(self.recovery_comment())
+        self.assertTrue(history["complete"])
+        self.assertEqual(len(history["attempts"]), 1)
+        attempt = history["attempts"][0]
+        self.assertNotIn("reservation", attempt)
+        self.assertEqual(attempt["recovery"]["marker"]["missing_reservation_id"],
+                         release.FINAL_RECOVERY_RESERVATION)
+
+    def test_recovery_at_publication_cutoff_is_kept_and_verified(self):
+        cutoff = release.FINAL_RECOVERY_UPDATED
+        result = self.recovery_history(self.recovery_comment(), published_at=cutoff)
+        self.assertTrue(result["complete"])
+        self.assertEqual(len(result["attempts"]), 1)
+        self.assertEqual(result["attempts"][0]["run"]["id"], release.FINAL_RECOVERY_RUN)
+        bad = self.recovery_comment(job_id=release.FINAL_RECOVERY_JOB + 1)
+        result = self.recovery_history(bad, published_at=cutoff)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["attempts"], [])
+
+    def test_recovery_requires_native_comment_run_and_job_through_publication_cutoff(self):
+        for cutoff in ("2026-10-19T10:00:00Z", release.FINAL_RECOVERY_UPDATED):
+            for record in ("comment", "run", "job"):
+                with self.subTest(published_at=cutoff, missing=record):
+                    result = self.recovery_history(
+                        self.recovery_comment(), published_at=cutoff, missing_record=record)
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(result["attempts"], [])
+
+    def test_recovery_marker_rejects_boolean_and_fractional_integer_aliases(self):
+        for field, value in (("schema", True), ("review_pr", 70.0),
+                             ("missing_grant_id", float(release.FINAL_RECOVERY_GRANT))):
+            with self.subTest(field=field):
+                result = self.recovery_history(self.recovery_comment(**{field: value}))
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["attempts"], [])
+
+    def test_recovery_requires_explicit_runner_fields(self):
+        for field in ("runner_id", "runner_name"):
+            with self.subTest(field=field):
+                result = self.recovery_history(self.recovery_comment(), missing_job_field=field)
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["attempts"], [])
+
+    def test_comment_cannot_be_both_retry_grant_and_recovery(self):
+        comment = self.recovery_comment()
+        comment["body"] += "\n<!-- fork-final-retry:v1 " + json.dumps({
+            "schema": 1, "candidate_id": release.FINAL_RECOVERY_CANDIDATE_ID,
+            "previous_run_id": release.FINAL_RECOVERY_RUN,
+            "previous_run_attempt": release.FINAL_RECOVERY_RUN_ATTEMPT,
+        }) + " -->"
+        result = self.recovery_history(comment)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["attempts"], [])
+        self.assertEqual(result["grants"], [])
+
+    def test_recovery_marker_mismatch_or_foreign_marker_does_not_complete_history(self):
+        for comment in (
+                self.recovery_comment(job_id=release.FINAL_RECOVERY_JOB + 1),
+                {**self.recovery_comment(),
+                 "user": {"login": "someone-else", "type": "User"}}):
+            with self.subTest(comment=comment):
+                history = self.recovery_history(comment)
+                self.assertFalse(history["complete"])
+                self.assertEqual(history["attempts"], [])
+
+    def test_recovery_marker_from_before_the_new_baseline_does_not_orphan_the_new_cycle(self):
+        history = self.recovery_history(
+            self.recovery_comment(), published_at="2026-11-29T12:30:00Z")
+        self.assertTrue(history["complete"])
+        self.assertEqual(history["attempts"], [])
+
+    def test_recovery_identity_and_missing_comment_ids_must_be_unique(self):
+        with self.subTest(reason="candidate identity"):
+            history = self.recovery_history(
+                self.recovery_comment(), candidate_identity="0" * 64)
+            self.assertFalse(history["complete"])
+            self.assertEqual(history["attempts"], [])
+        with self.subTest(reason="reserved comment id collision"):
+            collision = {"id": release.FINAL_RECOVERY_RESERVATION,
+                         "body": "unrelated comment",
+                         "created_at": "2026-11-29T12:41:00Z",
+                         "updated_at": "2026-11-29T12:41:00Z",
+                         "user": {"login": "someone-else", "type": "User"}}
+            history = self.recovery_history(
+                self.recovery_comment(), extra_comments=(collision,))
+            self.assertFalse(history["complete"])
+
+    def test_edited_recovery_marker_is_rejected(self):
+        comment = {**self.recovery_comment(), "updated_at": "2026-11-29T12:40:01Z"}
+        with self.assertRaisesRegex(ValueError, "Native final comment identity"):
+            self.recovery_history(comment)
 
     def test_reserved_heavy_steps_without_native_start_are_rejected_before_activation(self):
         repo, candidate_id, workflow_sha = "owner/zed", "f" * 64, "4" * 40
@@ -1743,6 +2063,48 @@ class BootstrapTrustBoundaryTests(unittest.TestCase):
         self.assertIn("needs.verify-bootstrap-bundle.outputs.policy_ref", repair)
         self.assertIn("BOOTSTRAP_BUNDLE_FAILED", repair)
         self.assertNotIn("bootstrap-policy", repair)
+
+    def test_macos_requires_a_verified_native_policy_pin(self):
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        product = workflow.split("\n  test:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn("needs: [prepare, activate-policy, land]", product)
+        self.assertIn("needs.activate-policy.result == 'success'", product)
+        pin = workflow.split("      - name: Pin The Checked Controller For Subsequent Runs\n", 1)[1]
+        script = textwrap.dedent(pin.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
+        fake_gh = """
+gh() {
+    test ! -s "$GITHUB_OUTPUT" || return 90
+    printf '%s\\n' "$*" >> "$CALLS"
+    if [[ "$2" == get ]]; then
+        if [[ "$*" == *' --json value --jq .value | @json' ]]; then
+            printf '%s\\n' "$ENCODED_READBACK"
+        else
+            printf '%s\\n' "$READBACK"
+        fi
+        return "$READBACK_STATUS"
+    fi
+}
+"""
+        expected = "a" * 40
+        for value, status in ((expected, 0), ("b" * 40, 0), (expected + "\n", 0), (expected, 1)):
+            with self.subTest(value=value, status=status), tempfile.TemporaryDirectory() as temporary:
+                output, calls = (Path(temporary) / name for name in ("output", "calls"))
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", fake_gh + script],
+                    env={**os.environ, "GITHUB_OUTPUT": str(output), "CALLS": str(calls),
+                         "GITHUB_REPOSITORY": "owner/zed", "POLICY_REF": expected, "REPAIR_PR": "",
+                         "READBACK": value, "ENCODED_READBACK": json.dumps(value),
+                         "READBACK_STATUS": str(status)},
+                    capture_output=True, text=True)
+                self.assertEqual(calls.read_text().splitlines(), [
+                    f"variable set ZED_TRUSTED_POLICY --repo owner/zed --body {expected}",
+                    "variable get ZED_TRUSTED_POLICY --repo owner/zed --json value --jq .value | @json",
+                ])
+                if value == expected and status == 0:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), f"policy_ref={expected}\n")
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
 
 
 class SharedPolicyOutputBoundaryTests(unittest.TestCase):
