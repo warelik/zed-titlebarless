@@ -8048,7 +8048,7 @@ index 0d8a3fe6cd..e8946edfa7 100644
  picker = { workspace = true, features = ["test-support"] }
  project = { workspace = true, features = ["test-support"] }
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 524db498f6..81b70d1483 100644
+index 524db498f6..3537937b21 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -149,9 +149,47 @@ pub fn restore_project_group_connection_options(
@@ -9848,7 +9848,7 @@ index 524db498f6..81b70d1483 100644
 +            })
 +            .await
 +            .unwrap();
-+        let store = reopened_project.read_with(cx, |project, cx| project.breakpoint_store());
++        let store = reopened_project.read_with(cx, |project, _cx| project.breakpoint_store());
 +        for (column, expected) in [(0, &with_condition), (2, &with_condition), (0, &expected_breakpoints)] {
 +            store.update(cx, |store, cx| {
 +                let position = reopened_buffer.read(cx).anchor_before(language::Point::new(0, column));
