@@ -42,9 +42,10 @@ release maintenance.
 
 - Before any push, review or final marker, dispatch, rerun, comment or other action
   that sends a candidate to the GitHub release workflow, compile the exact
-  assembled application commit locally on Linux. Use the selected upstream
-  snapshot's Rust toolchain and `Cargo.lock` with `--locked`, selecting every
-  package named by the candidate regression manifest plus the `zed` binary.
+  assembled application commit locally on Linux. Use the Rust toolchain pinned by
+  the selected upstream snapshot and the assembled application commit's committed
+  `Cargo.lock` with `--locked`, selecting every package named by the candidate
+  regression manifest plus the `zed` binary.
   Run both `cargo check --locked --tests` and `cargo test --locked --no-run` for
   that selection. Match upstream CI's Cargo configuration and precedence by
   copying the exact snapshot's `.cargo/ci-config.toml` to the isolated checkout's
