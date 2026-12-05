@@ -469,6 +469,14 @@
     ],
     [
       "agent_ui",
+      "test_migrate_thread_remote_connections_backfills_after_native_migration_failure"
+    ],
+    [
+      "agent_ui",
+      "test_migration_does_not_restore_a_deleted_native_session_from_cache"
+    ],
+    [
+      "agent_ui",
       "test_migration_skips_native_sessions_pending_deletion_in_another_channel"
     ],
     [
