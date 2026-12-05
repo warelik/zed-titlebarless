@@ -7652,7 +7652,7 @@ index bfc663120e..7582b1fc85 100644
  terminal_view.workspace = true
  workspace = { workspace = true, features = ["test-support"] }
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index 32b36a7ff1..25e3c37075 100644
+index 32b36a7ff1..ec0724bcd7 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
 @@ -24,6 +24,7 @@ use agent_ui::{
@@ -8265,12 +8265,12 @@ index 32b36a7ff1..25e3c37075 100644
                      return anyhow::Ok(());
                  }
  
-+                let remote_connection = cx.update(|cx| {
++                let remote_connection = cx.update(|_window, cx| {
 +                    restore_archived_worktree_remote_connection(
 +                        metadata.remote_connection.clone(),
 +                        cx,
 +                    )
-+                })?;
++                })??;
                  for row in &archived_worktrees {
 -                    let restored_path = thread_worktree_archive::restore_archived_worktree(
 +                    thread_worktree_archive::restore_archived_worktree(
@@ -10260,7 +10260,7 @@ index 32b36a7ff1..25e3c37075 100644
                      })
                      .map(|this| {
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 5f325fef89..99cf24e223 100644
+index 5f325fef89..0060171660 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -12,7 +12,7 @@ use agent_ui::{
@@ -15278,7 +15278,7 @@ index 5f325fef89..99cf24e223 100644
 +exec git "$@"
 +"#).unwrap();
 +    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-+    cx.update(|cx| remote::MockConnection::set_git_program(
++    cx.update(|_, cx| remote::MockConnection::set_git_program(
 +        &route, Some(wrapper.to_str().unwrap().to_owned()), cx,
 +    ));
 +    let start_restore = |cancel, cx: &mut VisualTestContext| {
@@ -15328,7 +15328,7 @@ index 5f325fef89..99cf24e223 100644
 +exec git "$@"
 +"#).unwrap();
 +    std::fs::set_permissions(&add_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-+    cx.update(|cx| remote::MockConnection::set_git_program(
++    cx.update(|_, cx| remote::MockConnection::set_git_program(
 +        &route, Some(add_wrapper.to_str().unwrap().to_owned()), cx,
 +    ));
 +    {
@@ -15377,7 +15377,7 @@ index 5f325fef89..99cf24e223 100644
 +exec git "$@"
 +"#).unwrap();
 +    std::fs::set_permissions(&delete_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-+    cx.update(|cx| remote::MockConnection::set_git_program(
++    cx.update(|_, cx| remote::MockConnection::set_git_program(
 +        &route, Some(delete_wrapper.to_str().unwrap().to_owned()), cx,
 +    ));
 +    {
@@ -15417,7 +15417,7 @@ index 5f325fef89..99cf24e223 100644
 +    assert_eq!(kept.restored_path, Some(checkout.with_file_name("checkout-restored")));
 +    assert_eq!(git(&main, &["rev-parse", &archive_ref]).await, unstaged);
 +
-+    cx.update(|cx| remote::MockConnection::set_git_program(&route, None, cx));
++    cx.update(|_, cx| remote::MockConnection::set_git_program(&route, None, cx));
 +    let (_keep_open, cancel_rx) = async_channel::bounded::<()>(1);
 +    let restored = start_restore(cancel_rx, cx).await.unwrap().unwrap();
 +    assert_eq!(restored, checkout.with_file_name("checkout-restored"));
