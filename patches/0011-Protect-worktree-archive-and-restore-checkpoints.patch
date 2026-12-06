@@ -5,7 +5,7 @@ Subject: [PATCH] Protect worktree archive and restore checkpoints
 
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 25a94450b5..bd98880b04 100644
+index 25a94450b5c..bd98880b04b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -528,6 +528,7 @@ dependencies = [
@@ -33,7 +33,7 @@ index 25a94450b5..bd98880b04 100644
   "terminal_view",
   "theme",
 diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
-index e6be8b373d..467c147514 100644
+index e6be8b373d8..467c1475144 100644
 --- a/crates/agent_ui/Cargo.toml
 +++ b/crates/agent_ui/Cargo.toml
 @@ -21,6 +21,8 @@ test-support = [
@@ -62,7 +62,7 @@ index e6be8b373d..467c147514 100644
  http_client = { workspace = true, features = ["test-support"] }
  indoc.workspace = true
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 7810a484da..4cf08dddca 100644
+index 7810a484da7..4cf08dddcaf 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -1264,7 +1264,7 @@ impl BaseView {
@@ -302,7 +302,7 @@ index 7810a484da..4cf08dddca 100644
      async fn test_late_terminal_restore_preserves_workspace_focus(app: &mut TestAppContext) {
          let (workspace, panel, mut cx) = setup_workspace_panel(app).await;
 diff --git a/crates/agent_ui/src/test_support.rs b/crates/agent_ui/src/test_support.rs
-index ca8305f08c..f70a655d4e 100644
+index ca8305f08c3..f70a655d4e7 100644
 --- a/crates/agent_ui/src/test_support.rs
 +++ b/crates/agent_ui/src/test_support.rs
 @@ -17,6 +17,18 @@ use workspace::{MultiWorkspace, Sidebar as WorkspaceSidebar, SidebarEvent, Sideb
@@ -325,7 +325,7 @@ index ca8305f08c..f70a655d4e 100644
  thread_local! {
      static STUB_AGENT_CONNECTION: RefCell<Option<StubAgentConnection>> = const { RefCell::new(None) };
 diff --git a/crates/agent_ui/src/thread_import.rs b/crates/agent_ui/src/thread_import.rs
-index cc1192727d..5f9bfbd5c0 100644
+index cc1192727d3..5f9bfbd5c02 100644
 --- a/crates/agent_ui/src/thread_import.rs
 +++ b/crates/agent_ui/src/thread_import.rs
 @@ -29,7 +29,9 @@ use workspace::{ModalView, MultiWorkspace, Workspace};
@@ -495,7 +495,7 @@ index cc1192727d..5f9bfbd5c0 100644
              // Verify archived state is preserved.
              let thread_a2 = store
 diff --git a/crates/agent_ui/src/thread_metadata_store.rs b/crates/agent_ui/src/thread_metadata_store.rs
-index 37587d73d6..634857d0a4 100644
+index 37587d73d64..634857d0a42 100644
 --- a/crates/agent_ui/src/thread_metadata_store.rs
 +++ b/crates/agent_ui/src/thread_metadata_store.rs
 @@ -1,6 +1,9 @@
@@ -3079,7 +3079,7 @@ index 37587d73d6..634857d0a4 100644
              )
              .unwrap();
 diff --git a/crates/agent_ui/src/thread_worktree_archive.rs b/crates/agent_ui/src/thread_worktree_archive.rs
-index f5c6f30d31..e3ed60286d 100644
+index f5c6f30d312..e3ed60286d9 100644
 --- a/crates/agent_ui/src/thread_worktree_archive.rs
 +++ b/crates/agent_ui/src/thread_worktree_archive.rs
 @@ -1,27 +1,46 @@
@@ -5666,7 +5666,7 @@ index f5c6f30d31..e3ed60286d 100644
      }
  
 diff --git a/crates/fs/src/fake_git_repo.rs b/crates/fs/src/fake_git_repo.rs
-index 69b198c5f3..8d698c45af 100644
+index 69b198c5f3f..8d698c45af1 100644
 --- a/crates/fs/src/fake_git_repo.rs
 +++ b/crates/fs/src/fake_git_repo.rs
 @@ -12,11 +12,11 @@ use git::{
@@ -5997,7 +5997,7 @@ index 69b198c5f3..8d698c45af 100644
          async { Ok(()) }.boxed()
      }
 diff --git a/crates/fs/src/fs.rs b/crates/fs/src/fs.rs
-index c522d84fe8..1090cebd26 100644
+index c522d84fe83..1090cebd260 100644
 --- a/crates/fs/src/fs.rs
 +++ b/crates/fs/src/fs.rs
 @@ -1597,7 +1597,8 @@ pub struct FakeFs {
@@ -6011,7 +6011,7 @@ index c522d84fe8..1090cebd26 100644
  
  #[cfg(feature = "test-support")]
 diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
-index fbd8583a33..debd3a043a 100644
+index fbd8583a334..debd3a043a4 100644
 --- a/crates/git/src/repository.rs
 +++ b/crates/git/src/repository.rs
 @@ -3,7 +3,7 @@ use crate::stash::GitStash;
@@ -7623,7 +7623,7 @@ index fbd8583a33..debd3a043a 100644
      async fn test_initial_graph_data_ref_set(cx: &mut TestAppContext) {
          disable_git_global_config();
 diff --git a/crates/git_ui_core/src/worktree_service.rs b/crates/git_ui_core/src/worktree_service.rs
-index 419f00802e..2824a2553f 100644
+index 419f00802e4..2824a2553f6 100644
 --- a/crates/git_ui_core/src/worktree_service.rs
 +++ b/crates/git_ui_core/src/worktree_service.rs
 @@ -1191,11 +1191,11 @@ async fn open_worktree_workspace(
@@ -7678,7 +7678,7 @@ index 419f00802e..2824a2553f 100644
  
      let panels_task = new_workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
 diff --git a/crates/project/src/git_store.rs b/crates/project/src/git_store.rs
-index cef5577b8e..23c0e75e0f 100644
+index cef5577b8e3..23c0e75e0f7 100644
 --- a/crates/project/src/git_store.rs
 +++ b/crates/project/src/git_store.rs
 @@ -38,11 +38,12 @@ use git::{
@@ -8087,7 +8087,7 @@ index cef5577b8e..23c0e75e0f 100644
      async fn test_auto_fetch_without_manual_git_operation(cx: &mut TestAppContext) {
          use git::repository::{Upstream, UpstreamTracking};
 diff --git a/crates/recent_projects/Cargo.toml b/crates/recent_projects/Cargo.toml
-index 0d8a3fe6cd..e8946edfa7 100644
+index 0d8a3fe6cda..e8946edfa77 100644
 --- a/crates/recent_projects/Cargo.toml
 +++ b/crates/recent_projects/Cargo.toml
 @@ -61,6 +61,7 @@ fs.workspace = true
@@ -8099,7 +8099,7 @@ index 0d8a3fe6cd..e8946edfa7 100644
  picker = { workspace = true, features = ["test-support"] }
  project = { workspace = true, features = ["test-support"] }
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 82f4d6cfbc..523b15ec09 100644
+index 82f4d6cfbc7..523b15ec095 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -149,9 +149,47 @@ pub fn restore_project_group_connection_options(
@@ -10282,7 +10282,7 @@ index 82f4d6cfbc..523b15ec09 100644
              .await;
          server_cx.update(HeadlessProject::init);
 diff --git a/crates/recent_projects/src/remote_servers.rs b/crates/recent_projects/src/remote_servers.rs
-index 115bce0fe9..5fe0671d2a 100644
+index 115bce0fe98..5fe0671d2a3 100644
 --- a/crates/recent_projects/src/remote_servers.rs
 +++ b/crates/recent_projects/src/remote_servers.rs
 @@ -1583,6 +1583,29 @@ impl RemoteServerProjects {
@@ -10442,7 +10442,7 @@ index 115bce0fe9..5fe0671d2a 100644
          cx.update(|cx| {
              let state = AppState::test(cx);
 diff --git a/crates/remote/src/remote.rs b/crates/remote/src/remote.rs
-index 3d86838374..5a1bc34f35 100644
+index 3d868383741..5a1bc34f354 100644
 --- a/crates/remote/src/remote.rs
 +++ b/crates/remote/src/remote.rs
 @@ -11,8 +11,8 @@ pub use remote_client::OpenWslPath;
@@ -10457,7 +10457,7 @@ index 3d86838374..5a1bc34f35 100644
  pub use remote_identity::RemoteConnectionIdentity;
  pub use transport::docker::DockerConnectionOptions;
 diff --git a/crates/remote/src/remote_client.rs b/crates/remote/src/remote_client.rs
-index 26469cb6cd..b0eb5d8b57 100644
+index 26469cb6cd3..b0eb5d8b574 100644
 --- a/crates/remote/src/remote_client.rs
 +++ b/crates/remote/src/remote_client.rs
 @@ -413,20 +413,73 @@ pub async fn connect(
@@ -10686,7 +10686,7 @@ index 26469cb6cd..b0eb5d8b57 100644
              remote_client.set_state(State::Reconnecting, cx);
          });
 diff --git a/crates/remote/src/transport/mock.rs b/crates/remote/src/transport/mock.rs
-index 926ba79083..e30c4b83f6 100644
+index 926ba790839..e30c4b83f67 100644
 --- a/crates/remote/src/transport/mock.rs
 +++ b/crates/remote/src/transport/mock.rs
 @@ -53,7 +53,8 @@ use std::{
@@ -10827,7 +10827,7 @@ index 926ba79083..e30c4b83f6 100644
          let mut shell_args = Vec::new();
          match interactive {
 diff --git a/crates/remote_connection/src/remote_connection.rs b/crates/remote_connection/src/remote_connection.rs
-index 0c1bacff26..67bea6e035 100644
+index 0c1bacff263..67bea6e035a 100644
 --- a/crates/remote_connection/src/remote_connection.rs
 +++ b/crates/remote_connection/src/remote_connection.rs
 @@ -10,7 +10,9 @@ use gpui::{
@@ -10968,7 +10968,7 @@ index 0c1bacff26..67bea6e035 100644
                  delegate,
                  cx,
 diff --git a/crates/sidebar/Cargo.toml b/crates/sidebar/Cargo.toml
-index bfc663120e..7582b1fc85 100644
+index bfc663120e4..7582b1fc852 100644
 --- a/crates/sidebar/Cargo.toml
 +++ b/crates/sidebar/Cargo.toml
 @@ -68,7 +68,7 @@ prompt_store.workspace = true
@@ -10989,7 +10989,7 @@ index bfc663120e..7582b1fc85 100644
  terminal_view.workspace = true
  workspace = { workspace = true, features = ["test-support"] }
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index 04ea0f35b2..e3d2184096 100644
+index 6fadda9367c..4fa7109af9b 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
 @@ -11,7 +11,8 @@ use agent_ui::terminal_thread_metadata_store::{
@@ -12591,8 +12591,8 @@ index 04ea0f35b2..e3d2184096 100644
      fn close_terminal(
          &mut self,
          metadata: &TerminalThreadMetadata,
-@@ -5887,41 +5934,6 @@ impl Sidebar {
-             self.show_unknown_terminal_route(cx);
+@@ -5897,41 +5944,6 @@ impl Sidebar {
+             }
              return;
          }
 -        if let ThreadEntryWorkspace::Closed {
@@ -12633,7 +12633,7 @@ index 04ea0f35b2..e3d2184096 100644
          let was_active = self.is_active_terminal_entry(metadata.terminal_id, workspace, cx);
          self.finish_close_terminal(metadata, workspace, was_active, window, cx);
      }
-@@ -5936,48 +5948,82 @@ impl Sidebar {
+@@ -5946,48 +5958,82 @@ impl Sidebar {
      ) -> Task<anyhow::Result<Entity<project::Project>>> {
          let multi_workspace = self.multi_workspace.clone();
          let connection_options = metadata.remote_connection.clone();
@@ -12732,7 +12732,7 @@ index 04ea0f35b2..e3d2184096 100644
              for path in paths {
                  let load = project.update(cx, |project, cx| {
                      project.find_or_create_worktree(path.as_path(), true, cx)
-@@ -5986,7 +6032,9 @@ impl Sidebar {
+@@ -5996,7 +6042,9 @@ impl Sidebar {
                  // Remote AddWorktree returns before its initial snapshot is
                  // delivered. Use the existing scan barrier before inspecting it.
                  if worktree.read_with(cx, |worktree, _| worktree.is_remote()) {
@@ -12743,7 +12743,7 @@ index 04ea0f35b2..e3d2184096 100644
                  }
                  // The loaded model, rather than a pre-load existence query,
                  // must provide a directory for root-scoped terminal settings.
-@@ -6011,10 +6059,16 @@ impl Sidebar {
+@@ -6021,10 +6069,16 @@ impl Sidebar {
              if !same_terminal_remote_connection(
                  state.project().read(cx).remote_connection_options(cx),
                  metadata.remote_connection.as_ref(),
@@ -12763,7 +12763,7 @@ index 04ea0f35b2..e3d2184096 100644
              {
                  owners.push((window, workspace, panel));
              }
-@@ -6033,9 +6087,10 @@ impl Sidebar {
+@@ -6043,9 +6097,10 @@ impl Sidebar {
          cx: &App,
      ) -> Entity<project::Project> {
          let is_connected = |project: &Entity<project::Project>| {
@@ -12777,7 +12777,7 @@ index 04ea0f35b2..e3d2184096 100644
          };
          if is_connected(preferred)
              || !terminal_remote_route_is_known(metadata.remote_connection.as_ref())
-@@ -6063,7 +6118,9 @@ impl Sidebar {
+@@ -6073,7 +6128,9 @@ impl Sidebar {
      ) -> bool {
          let stores = self.workspace_stores(cx);
          let owners = Self::terminal_owners(metadata, &stores, cx);
@@ -12788,7 +12788,7 @@ index 04ea0f35b2..e3d2184096 100644
          // Only the exact owner handled by the ordinary close path can bypass
          // coordination. Saved paths can classify an entry as closed or point
          // at another workspace even while this window still owns its terminal.
-@@ -6092,9 +6149,10 @@ impl Sidebar {
+@@ -6102,9 +6159,10 @@ impl Sidebar {
              .map(|(_, workspace, _)| workspace.read(cx).project().clone())
              .chain(direct_project)
              .find(|project| {
@@ -12802,7 +12802,7 @@ index 04ea0f35b2..e3d2184096 100644
              })
              .unwrap_or_else(|| workspace.read(cx).project().clone());
          let metadata = metadata.clone();
-@@ -6117,18 +6175,28 @@ impl Sidebar {
+@@ -6127,18 +6185,28 @@ impl Sidebar {
                  if may_exist {
                      cx.update(|cx| {
                          let mut expected = TerminalThreadMetadataStore::try_global(cx)
@@ -12838,7 +12838,7 @@ index 04ea0f35b2..e3d2184096 100644
                              }
                          }
                          anyhow::Ok(())
-@@ -6144,22 +6212,27 @@ impl Sidebar {
+@@ -6154,22 +6222,27 @@ impl Sidebar {
                      // different window. Remove only this terminal's views, not
                      // their workspaces, buffers or worktree directories.
                      for (window, _, panel) in Self::terminal_owners(&metadata, &stores, cx) {
@@ -12874,7 +12874,7 @@ index 04ea0f35b2..e3d2184096 100644
          true
      }
  
-@@ -6171,7 +6244,12 @@ impl Sidebar {
+@@ -6181,7 +6254,12 @@ impl Sidebar {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -12888,7 +12888,7 @@ index 04ea0f35b2..e3d2184096 100644
              return;
          }
          let project = match workspace {
-@@ -6193,13 +6271,24 @@ impl Sidebar {
+@@ -6203,13 +6281,24 @@ impl Sidebar {
              let project = match prepare.await {
                  Ok(project) => project,
                  Err(error) => {
@@ -12916,7 +12916,7 @@ index 04ea0f35b2..e3d2184096 100644
                      return;
                  }
                  // Re-read live state after connection setup: activation may have
-@@ -6227,7 +6316,8 @@ impl Sidebar {
+@@ -6237,7 +6326,8 @@ impl Sidebar {
                  );
              })?;
              anyhow::Ok(())
@@ -12926,7 +12926,7 @@ index 04ea0f35b2..e3d2184096 100644
      }
  
      fn finish_close_terminal_with_project(
-@@ -6263,176 +6353,54 @@ impl Sidebar {
+@@ -6273,176 +6363,54 @@ impl Sidebar {
              .and_then(|position| self.neighboring_activatable_entry(position, cx));
  
          let stores = self.workspace_stores(cx);
@@ -13144,7 +13144,7 @@ index 04ea0f35b2..e3d2184096 100644
                  let is_active =
                      was_active && this.is_active_terminal_entry(terminal_id, &workspace, cx);
                  this.close_terminal_entry(
-@@ -6440,82 +6408,11 @@ impl Sidebar {
+@@ -6450,82 +6418,11 @@ impl Sidebar {
                      &workspace,
                      neighbor.as_ref(),
                      is_active,
@@ -13229,7 +13229,7 @@ index 04ea0f35b2..e3d2184096 100644
          })
          .detach_and_log_err(cx);
      }
-@@ -6528,10 +6425,15 @@ impl Sidebar {
+@@ -6538,10 +6435,15 @@ impl Sidebar {
          self.find_workspace_in_current_window(cx, |workspace, cx| {
              let project = workspace.read(cx).project().read(cx);
              same_terminal_remote_connection(
@@ -13248,7 +13248,7 @@ index 04ea0f35b2..e3d2184096 100644
      }
  
      #[cfg(test)]
-@@ -6554,7 +6456,10 @@ impl Sidebar {
+@@ -6564,7 +6466,10 @@ impl Sidebar {
      }
  
      fn show_terminal_cleanup_skipped(&self, cx: &mut App) {
@@ -13260,7 +13260,7 @@ index 04ea0f35b2..e3d2184096 100644
      }
  
      fn show_worktree_archive_status(&self, message: &'static str, cx: &mut App) {
-@@ -6624,23 +6529,26 @@ impl Sidebar {
+@@ -6634,23 +6539,26 @@ impl Sidebar {
          workspace: &ThreadEntryWorkspace,
          neighbor: Option<&ActivatableEntry>,
          is_active: bool,
@@ -13295,7 +13295,7 @@ index 04ea0f35b2..e3d2184096 100644
  
          if let ThreadEntryWorkspace::Open(workspace) = workspace
              && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
-@@ -6648,7 +6556,7 @@ impl Sidebar {
+@@ -6658,7 +6566,7 @@ impl Sidebar {
              panel.update(cx, |panel, cx| {
                  panel.close_terminal_after_session_kill(
                      terminal_id,
@@ -13304,7 +13304,7 @@ index 04ea0f35b2..e3d2184096 100644
                      window,
                      cx,
                  );
-@@ -6661,7 +6569,7 @@ impl Sidebar {
+@@ -6671,7 +6579,7 @@ impl Sidebar {
                  .as_ref()
                  .is_some_and(|neighbor| self.activate_entry(neighbor, window, cx))
              {
@@ -13313,7 +13313,7 @@ index 04ea0f35b2..e3d2184096 100644
              }
              if defer_draft_activation && let ThreadEntryWorkspace::Open(workspace) = workspace {
                  workspace.update(cx, |workspace, cx| {
-@@ -6675,51 +6583,9 @@ impl Sidebar {
+@@ -6685,51 +6593,9 @@ impl Sidebar {
              self.sync_active_entry_from_active_workspace(cx);
          }
          self.update_entries(cx);
@@ -13366,7 +13366,7 @@ index 04ea0f35b2..e3d2184096 100644
      fn plan_archived_worktree_cleanup(
          &self,
          roots_to_archive: &[thread_worktree_archive::RootPlan],
-@@ -6775,6 +6641,7 @@ impl Sidebar {
+@@ -6785,6 +6651,7 @@ impl Sidebar {
          mixed_workspaces
      }
  
@@ -13374,7 +13374,7 @@ index 04ea0f35b2..e3d2184096 100644
      fn archived_worktree_ids(
          project: &Entity<project::Project>,
          roots_to_archive: &[thread_worktree_archive::RootPlan],
-@@ -6787,152 +6654,6 @@ impl Sidebar {
+@@ -6797,152 +6664,6 @@ impl Sidebar {
              .collect()
      }
  
@@ -13527,7 +13527,7 @@ index 04ea0f35b2..e3d2184096 100644
      fn archive_thread(
          &mut self,
          session_id: &acp::SessionId,
-@@ -6940,47 +6661,7 @@ impl Sidebar {
+@@ -6950,47 +6671,7 @@ impl Sidebar {
          cx: &mut Context<Self>,
      ) {
          let (metadata, thread_entry) = self.thread_to_archive(session_id, cx);
@@ -13576,7 +13576,7 @@ index 04ea0f35b2..e3d2184096 100644
      }
  
      fn thread_to_archive(
-@@ -7005,7 +6686,7 @@ impl Sidebar {
+@@ -7015,7 +6696,7 @@ impl Sidebar {
          (metadata, thread_entry)
      }
  
@@ -13585,7 +13585,7 @@ index 04ea0f35b2..e3d2184096 100644
          &mut self,
          session_id: &acp::SessionId,
          metadata: Option<ThreadMetadata>,
-@@ -7042,24 +6723,6 @@ impl Sidebar {
+@@ -7052,24 +6733,6 @@ impl Sidebar {
                      .map(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)))
              });
  
@@ -13610,7 +13610,7 @@ index 04ea0f35b2..e3d2184096 100644
          let current_pos = self.contents.entries.iter().position(|entry| match entry {
              ListEntry::Thread(thread) => thread_id.map_or_else(
                  || thread.metadata.session_id.as_ref() == Some(session_id),
-@@ -7070,130 +6733,43 @@ impl Sidebar {
+@@ -7080,130 +6743,43 @@ impl Sidebar {
          let neighbor =
              current_pos.and_then(|position| self.neighboring_activatable_entry(position, cx));
  
@@ -13757,7 +13757,7 @@ index 04ea0f35b2..e3d2184096 100644
              });
          }
  
-@@ -7211,10 +6787,9 @@ impl Sidebar {
+@@ -7221,10 +6797,9 @@ impl Sidebar {
              // archived thread from its workspace's panel so that switching
              // to that workspace later doesn't show a stale thread.
              if let Some(folder_paths) = thread_folder_paths {
@@ -13771,7 +13771,7 @@ index 04ea0f35b2..e3d2184096 100644
                      if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                          let panel_shows_archived = panel
                              .read(cx)
-@@ -7241,10 +6816,8 @@ impl Sidebar {
+@@ -7251,10 +6826,8 @@ impl Sidebar {
          // No neighbor or its workspace isn't open — just clear the
          // panel so the group is left empty.
          if let Some(folder_paths) = thread_folder_paths {
@@ -13784,7 +13784,7 @@ index 04ea0f35b2..e3d2184096 100644
              if let Some(workspace) = workspace {
                  if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                      panel.update(cx, |panel, cx| {
-@@ -7255,6 +6828,7 @@ impl Sidebar {
+@@ -7265,6 +6838,7 @@ impl Sidebar {
          }
      }
  
@@ -13792,7 +13792,7 @@ index 04ea0f35b2..e3d2184096 100644
      fn start_archive_worktree_task(
          &self,
          thread_id: ThreadId,
-@@ -7283,7 +6857,9 @@ impl Sidebar {
+@@ -7293,7 +6867,9 @@ impl Sidebar {
                          });
                      });
                      if let ArchiveWorktreeOutcome::Partial { error: Some(error) } = outcome {
@@ -13803,7 +13803,7 @@ index 04ea0f35b2..e3d2184096 100644
                          this.update(cx, |this, cx| {
                              this.show_worktree_archive_status(
                                  "Worktree archive did not finish; recovery checkpoints were kept",
-@@ -7307,6 +6883,7 @@ impl Sidebar {
+@@ -7317,6 +6893,7 @@ impl Sidebar {
          Some((task, cancel_tx))
      }
  
@@ -13811,7 +13811,7 @@ index 04ea0f35b2..e3d2184096 100644
      fn start_detached_archive_worktree_task(
          &self,
          roots: Vec<thread_worktree_archive::RootPlan>,
-@@ -7330,7 +6907,7 @@ impl Sidebar {
+@@ -7340,7 +6917,7 @@ impl Sidebar {
                      this.update(cx, |this, cx| {
                          if !terminal_cleanup {
                              this.show_worktree_archive_status(
@@ -13820,7 +13820,7 @@ index 04ea0f35b2..e3d2184096 100644
                                  cx,
                              );
                          } else if archived == 0 {
-@@ -7363,6 +6940,7 @@ impl Sidebar {
+@@ -7373,6 +6950,7 @@ impl Sidebar {
          .detach();
      }
  
@@ -13828,7 +13828,7 @@ index 04ea0f35b2..e3d2184096 100644
      async fn archive_worktree_roots(
          roots: Vec<thread_worktree_archive::RootPlan>,
          cancel_rx: async_channel::Receiver<()>,
-@@ -7380,11 +6958,24 @@ impl Sidebar {
+@@ -7390,11 +6968,24 @@ impl Sidebar {
              if cancel_rx.is_closed() {
                  return interrupted(archived > 0, None);
              }
@@ -13857,7 +13857,7 @@ index 04ea0f35b2..e3d2184096 100644
  
              if cancel_rx.is_closed() {
                  thread_worktree_archive::rollback_persist(id, &root, cx).await;
-@@ -7395,9 +6986,10 @@ impl Sidebar {
+@@ -7405,9 +6996,10 @@ impl Sidebar {
              let cancel_removal = cancel_rx.clone();
              let can_remove = move |root: &thread_worktree_archive::RootPlan, stage, cx: &App| {
                  !cancel_removal.is_closed()
@@ -13869,7 +13869,7 @@ index 04ea0f35b2..e3d2184096 100644
                  Ok(true) => archived += 1,
                  Ok(false) => {
                      thread_worktree_archive::rollback_persist(id, &root, cx).await;
-@@ -7625,7 +7217,10 @@ impl Sidebar {
+@@ -7635,7 +7227,10 @@ impl Sidebar {
                      }))
                  }
                  ListEntry::Terminal(terminal) => {
@@ -13881,7 +13881,7 @@ index 04ea0f35b2..e3d2184096 100644
                          return None;
                      }
                      let timestamp: SharedString =
-@@ -7699,7 +7294,9 @@ impl Sidebar {
+@@ -7709,7 +7304,9 @@ impl Sidebar {
                          workspace: workspace.clone(),
                      });
                      self.update_entries(cx);
@@ -13892,7 +13892,7 @@ index 04ea0f35b2..e3d2184096 100644
                  }
              }
              ThreadSwitcherSelection::Terminal {
-@@ -7748,7 +7345,7 @@ impl Sidebar {
+@@ -7758,7 +7355,7 @@ impl Sidebar {
                  });
                  self.update_entries(cx);
                  self.dismiss_thread_switcher(cx);
@@ -13901,7 +13901,7 @@ index 04ea0f35b2..e3d2184096 100644
              }
              ThreadSwitcherSelection::Thread {
                  metadata,
-@@ -7764,6 +7361,8 @@ impl Sidebar {
+@@ -7774,6 +7371,8 @@ impl Sidebar {
                      metadata.clone(),
                      folder_paths.clone(),
                      project_group_key,
@@ -13910,7 +13910,7 @@ index 04ea0f35b2..e3d2184096 100644
                      window,
                      cx,
                  );
-@@ -7861,6 +7460,7 @@ impl Sidebar {
+@@ -7871,6 +7470,7 @@ impl Sidebar {
                                      original_ws,
                                      metadata,
                                      false,
@@ -13918,7 +13918,7 @@ index 04ea0f35b2..e3d2184096 100644
                                      window,
                                      cx,
                                  );
-@@ -8154,7 +7754,14 @@ impl Sidebar {
+@@ -8164,7 +7764,14 @@ impl Sidebar {
                      this.selection = None;
                      match &thread_workspace {
                          ThreadEntryWorkspace::Open(workspace) => {
@@ -13934,7 +13934,7 @@ index 04ea0f35b2..e3d2184096 100644
                          }
                          ThreadEntryWorkspace::Closed {
                              folder_paths,
-@@ -8164,6 +7771,8 @@ impl Sidebar {
+@@ -8174,6 +7781,8 @@ impl Sidebar {
                                  metadata.clone(),
                                  folder_paths.clone(),
                                  project_group_key,
@@ -13943,7 +13943,7 @@ index 04ea0f35b2..e3d2184096 100644
                                  window,
                                  cx,
                              );
-@@ -8446,9 +8055,11 @@ impl Sidebar {
+@@ -8460,9 +8069,11 @@ impl Sidebar {
                  });
                  if let Some(metadata) = forget {
                      menu.entry("Forget Terminal Record…", None, move |window, cx| {
@@ -13958,7 +13958,7 @@ index 04ea0f35b2..e3d2184096 100644
                      })
                  } else {
                      menu
-@@ -8667,64 +8278,6 @@ impl Sidebar {
+@@ -8689,64 +8300,6 @@ impl Sidebar {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -14023,7 +14023,7 @@ index 04ea0f35b2..e3d2184096 100644
          let was_active = self
              .active_entry
              .as_ref()
-@@ -8741,90 +8294,7 @@ impl Sidebar {
+@@ -8763,90 +8316,7 @@ impl Sidebar {
              })
              .and_then(|position| self.neighboring_activatable_entry(position, cx));
  
@@ -14115,7 +14115,7 @@ index 04ea0f35b2..e3d2184096 100644
  
          let removed_from_panel = if let ThreadEntryWorkspace::Open(workspace) = workspace {
              workspace.update(cx, |workspace, cx| {
-@@ -8851,16 +8321,6 @@ impl Sidebar {
+@@ -8873,16 +8343,6 @@ impl Sidebar {
              });
          }
  
@@ -14132,7 +14132,7 @@ index 04ea0f35b2..e3d2184096 100644
          if was_active {
              self.active_entry = None;
              if !activate_panel_draft {
-@@ -9138,7 +8598,9 @@ impl Sidebar {
+@@ -9160,7 +8620,9 @@ impl Sidebar {
              .filter_map(|(ix, entry)| match entry {
                  ListEntry::Thread(_) => Some(ix),
                  ListEntry::Terminal(terminal)
@@ -14143,7 +14143,7 @@ index 04ea0f35b2..e3d2184096 100644
                  {
                      Some(ix)
                  }
-@@ -9175,7 +8637,7 @@ impl Sidebar {
+@@ -9197,7 +8659,7 @@ impl Sidebar {
                  match &thread.workspace {
                      ThreadEntryWorkspace::Open(workspace) => {
                          let workspace = workspace.clone();
@@ -14152,7 +14152,7 @@ index 04ea0f35b2..e3d2184096 100644
                      }
                      ThreadEntryWorkspace::Closed {
                          folder_paths,
-@@ -9187,6 +8649,8 @@ impl Sidebar {
+@@ -9209,6 +8671,8 @@ impl Sidebar {
                              metadata,
                              folder_paths,
                              &project_group_key,
@@ -14161,7 +14161,7 @@ index 04ea0f35b2..e3d2184096 100644
                              window,
                              cx,
                          );
-@@ -9671,15 +9135,25 @@ impl Sidebar {
+@@ -9693,15 +9157,25 @@ impl Sidebar {
                      this.open_thread_from_archive(thread.clone(), window, cx);
                  }
                  ThreadsArchiveViewEvent::CancelRestore { thread_id } => {
@@ -14194,7 +14194,7 @@ index 04ea0f35b2..e3d2184096 100644
                      }
                  }
                  ThreadsArchiveViewEvent::Import => {
-@@ -10059,7 +9533,11 @@ impl Render for Sidebar {
+@@ -10081,7 +9555,11 @@ impl Render for Sidebar {
                                  .id("terminal-metadata-load-error")
                                  .p_2()
                                  .flex_shrink_0()
@@ -14208,7 +14208,7 @@ index 04ea0f35b2..e3d2184096 100644
                      })
                      .map(|this| {
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 8b0afcfbd6..c4a0af094d 100644
+index abcc0707ec0..a2fdcf9f4ec 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -12,7 +12,7 @@ use agent_ui::{
@@ -22238,7 +22238,7 @@ index 8b0afcfbd6..c4a0af094d 100644
          assert!(
              ActivatableEntry::from_list_entry(&ListEntry::Terminal(terminal.clone()), cx).is_none()
          );
-@@ -22679,7 +26674,15 @@ async fn test_opening_unresolved_ssh_group_shows_recovery_message(cx: &mut TestA
+@@ -22800,7 +26795,15 @@ async fn test_opening_unresolved_ssh_group_shows_recovery_message(cx: &mut TestA
          assert!(take_error(cx));
          sidebar.open_workspace_and_create_entry(&group, NewEntryTarget::Terminal, window, cx);
          assert!(take_error(cx));
@@ -22255,7 +22255,7 @@ index 8b0afcfbd6..c4a0af094d 100644
          assert!(take_error(cx));
          assert!(sidebar.pending_thread_activation.is_none());
      });
-@@ -22809,7 +26812,10 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
+@@ -22930,7 +26933,10 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
  
      let mut distinct_row_ys: Vec<Pixels> = Vec::new();
      for bounds in &thread_tab_bounds {
@@ -22267,7 +22267,7 @@ index 8b0afcfbd6..c4a0af094d 100644
              distinct_row_ys.push(bounds.origin.y);
          }
      }
-@@ -22819,8 +26825,14 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
+@@ -22940,8 +26946,14 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
          "threads + terminals tabs must wrap across exactly 3 rows when max_tab_rows = 3, got rows: {distinct_row_ys:?}"
      );
      let (row1_y, row2_y, row3_y) = (distinct_row_ys[0], distinct_row_ys[1], distinct_row_ys[2]);
@@ -22284,7 +22284,7 @@ index 8b0afcfbd6..c4a0af094d 100644
  
      // On macOS with title_bar_to_status_bar = true and left panel, row 1 is inset by threads_inset
      // (cap1 = 1) while rows 2 and 3 span the full 300px panel width (cap2 = 2).
-@@ -22944,14 +26956,20 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
+@@ -23065,14 +27077,20 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
      let single_row_y = cx.debug_bounds("TAB-thread-tab-0").unwrap().origin.y;
      for ix in 1..6 {
          assert_eq!(
@@ -22308,7 +22308,7 @@ index 8b0afcfbd6..c4a0af094d 100644
              "terminal tab {ix} must return to single row when max_tab_rows = 1"
          );
 diff --git a/crates/workspace/src/multi_workspace.rs b/crates/workspace/src/multi_workspace.rs
-index 920ca4adfb..c65ed7d98e 100644
+index 920ca4adfb3..c65ed7d98e3 100644
 --- a/crates/workspace/src/multi_workspace.rs
 +++ b/crates/workspace/src/multi_workspace.rs
 @@ -1024,7 +1024,7 @@ impl MultiWorkspace {

@@ -6859,10 +6859,10 @@ index 403b20fb7f..7a7f81c312 100644
 +    }
  }
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index e180b7f113..c428560855 100644
+index db176fabbb..5361100f7a 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-@@ -1293,6 +1293,9 @@ impl TerminalThreadMetadataStore {
+@@ -1303,6 +1303,9 @@ impl TerminalThreadMetadataStore {
              cx.spawn(async move |this, cx| {
                  let rows = cx
                      .background_spawn(async move {
@@ -6872,7 +6872,7 @@ index e180b7f113..c428560855 100644
                          let metadata = db
                              .list()
                              .context("Failed to fetch terminal thread metadata")?;
-@@ -1444,6 +1447,11 @@ impl Domain for TerminalThreadMetadataDb {
+@@ -1454,6 +1457,11 @@ impl Domain for TerminalThreadMetadataDb {
              ALTER TABLE sidebar_terminal_threads ADD COLUMN delta_clones TEXT;
          ),
      ];
@@ -6884,7 +6884,7 @@ index e180b7f113..c428560855 100644
  }
  
  db::static_connection!(TerminalThreadMetadataDb, []);
-@@ -1579,7 +1587,7 @@ impl TerminalThreadMetadataDb {
+@@ -1589,7 +1597,7 @@ impl TerminalThreadMetadataDb {
                             main_worktree_paths_order = COALESCE(excluded.main_worktree_paths_order, sidebar_terminal_threads.main_worktree_paths_order), \
                             remote_connection = COALESCE(excluded.remote_connection, sidebar_terminal_threads.remote_connection), \
                             shpool_context = COALESCE(sidebar_terminal_threads.shpool_context, excluded.shpool_context), \
@@ -6893,7 +6893,7 @@ index e180b7f113..c428560855 100644
              }
              let mut stmt = Statement::prepare(conn, &sql)?;
              let mut i = stmt.bind(&terminal_id, 1)?;
-@@ -1640,6 +1648,59 @@ impl TerminalThreadMetadataDb {
+@@ -1650,6 +1658,59 @@ impl TerminalThreadMetadataDb {
          .await
      }
  
@@ -6953,7 +6953,7 @@ index e180b7f113..c428560855 100644
      fn list_shpool_reservations(
          &self,
      ) -> anyhow::Result<LoadedTerminalRows<(TerminalId, ShpoolSessionReservation)>> {
-@@ -1665,8 +1726,7 @@ impl TerminalThreadMetadataDb {
+@@ -1675,8 +1736,7 @@ impl TerminalThreadMetadataDb {
              row.column::<(String, String, String, Option<String>, bool, bool)>()?;
          let context: project::terminals::ShpoolSessionContext = serde_json::from_str(&context)?;
          context.validate()?;
@@ -6963,7 +6963,7 @@ index e180b7f113..c428560855 100644
          Ok((
              TerminalId::from_key_string(&logical_id)?,
              ShpoolSessionReservation {
-@@ -2281,6 +2341,102 @@ mod tests {
+@@ -2370,6 +2430,102 @@ mod tests {
          }
      }
  
@@ -7066,7 +7066,7 @@ index e180b7f113..c428560855 100644
      #[gpui::test]
      async fn test_corrupt_terminal_metadata_rows_are_isolated_and_recoverable(
          cx: &mut TestAppContext,
-@@ -2808,6 +2964,7 @@ mod tests {
+@@ -2897,6 +3053,7 @@ mod tests {
                  terminals_by_paths: HashMap::default(),
                  terminals_by_main_paths: HashMap::default(),
                  reload_task: None,
@@ -7074,7 +7074,7 @@ index e180b7f113..c428560855 100644
                  load_error: None,
                  pending_terminal_ops_tx,
                  _db_operations_task: Task::ready(()),
-@@ -3739,4 +3896,112 @@ mod tests {
+@@ -3828,4 +3985,112 @@ mod tests {
          .unwrap();
          assert_eq!(db.list_shpool_reservations().unwrap().failed_rows, 1);
      }

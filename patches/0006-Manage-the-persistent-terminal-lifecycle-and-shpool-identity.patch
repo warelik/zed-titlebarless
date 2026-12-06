@@ -70,7 +70,7 @@ index 88b2d43583..403b20fb7f 100644
  
          panel.update_in(&mut cx, |panel, window, cx| {
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index a6b11a0a73..e180b7f113 100644
+index a6b11a0a73..db176fabbb 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
 @@ -10,22 +10,52 @@ use db::{
@@ -139,7 +139,7 @@ index a6b11a0a73..e180b7f113 100644
  }
  
  impl TerminalThreadMetadata {
-@@ -164,24 +195,81 @@ pub struct TerminalThreadMetadataStore {
+@@ -164,24 +195,82 @@ pub struct TerminalThreadMetadataStore {
      terminals_by_main_paths: HashMap<PathList, HashSet<TerminalId>>,
      reload_task: Option<Shared<Task<()>>>,
      is_loaded: bool,
@@ -184,6 +184,7 @@ index a6b11a0a73..e180b7f113 100644
      Delete(TerminalId),
 +    ForgetUnlocated {
 +        terminal_id: TerminalId,
++        discard_locators: bool,
 +        result: oneshot::Sender<anyhow::Result<()>>,
 +    },
 +    MarkLegacyUnresolved {
@@ -230,7 +231,7 @@ index a6b11a0a73..e180b7f113 100644
  
  impl TerminalThreadMetadataStore {
      #[cfg(not(any(test, feature = "test-support")))]
-@@ -216,10 +304,50 @@ impl TerminalThreadMetadataStore {
+@@ -216,10 +305,50 @@ impl TerminalThreadMetadataStore {
          self.terminals.get(&terminal_id)
      }
  
@@ -281,7 +282,7 @@ index a6b11a0a73..e180b7f113 100644
      pub fn reload_task(&self) -> Shared<Task<()>> {
          self.reload_task
              .clone()
-@@ -230,6 +358,11 @@ impl TerminalThreadMetadataStore {
+@@ -230,6 +359,11 @@ impl TerminalThreadMetadataStore {
          self.is_loaded
      }
  
@@ -293,7 +294,7 @@ index a6b11a0a73..e180b7f113 100644
      pub fn entries_for_path<'a>(
          &'a self,
          path_list: &PathList,
-@@ -241,8 +374,10 @@ impl TerminalThreadMetadataStore {
+@@ -241,8 +375,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -306,7 +307,7 @@ index a6b11a0a73..e180b7f113 100644
              })
      }
  
-@@ -257,11 +392,14 @@ impl TerminalThreadMetadataStore {
+@@ -257,11 +393,14 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -323,7 +324,7 @@ index a6b11a0a73..e180b7f113 100644
      pub fn path_is_referenced_by_terminal(
          &self,
          terminal_id: Option<TerminalId>,
-@@ -270,8 +408,10 @@ impl TerminalThreadMetadataStore {
+@@ -270,8 +409,10 @@ impl TerminalThreadMetadataStore {
      ) -> bool {
          self.entries().any(|terminal| {
              Some(terminal.terminal_id) != terminal_id
@@ -336,7 +337,7 @@ index a6b11a0a73..e180b7f113 100644
                  && terminal
                      .folder_paths()
                      .paths()
-@@ -281,16 +421,492 @@ impl TerminalThreadMetadataStore {
+@@ -281,16 +422,498 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn save(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
@@ -762,10 +763,11 @@ index a6b11a0a73..e180b7f113 100644
 +        !self.is_restore_blocked(terminal_id)
 +            && self.reload_task.is_none()
 +            && !self.shpool_operations.contains_key(&terminal_id)
-+            && self.shpool_reservations(terminal_id).is_empty()
-+            && self
-+                .entry(terminal_id)
-+                .is_some_and(|entry| entry.shpool_context.is_none())
++            && self.entry(terminal_id).is_some_and(|entry| {
++                (entry.shpool_context.is_none() && self.shpool_reservations(terminal_id).is_empty())
++                    // An unknown SSH route cannot reach the daemon, so explicit forget is the only exit.
++                    || !terminal_remote_route_is_known(entry.remote_connection.as_ref())
++            })
 +    }
 +
 +    /// Removes the saved record after explicit user confirmation, without contacting a daemon.
@@ -774,6 +776,9 @@ index a6b11a0a73..e180b7f113 100644
 +        terminal_id: TerminalId,
 +        cx: &mut Context<Self>,
 +    ) -> Task<anyhow::Result<bool>> {
++        let discard_locators = self
++            .entry(terminal_id)
++            .is_some_and(|entry| !terminal_remote_route_is_known(entry.remote_connection.as_ref()));
 +        if !self.can_forget_unlocated_terminal(terminal_id)
 +            || !self.begin_intentional_close(terminal_id)
 +        {
@@ -784,6 +789,7 @@ index a6b11a0a73..e180b7f113 100644
 +            .pending_terminal_ops_tx
 +            .try_send(DbOperation::ForgetUnlocated {
 +                terminal_id,
++                discard_locators,
 +                result,
 +            })
 +            .is_err()
@@ -805,6 +811,7 @@ index a6b11a0a73..e180b7f113 100644
 +                if receipt.is_ok() {
 +                    store.intentionally_closed_terminal_ids.insert(terminal_id);
 +                    store.legacy_unresolved_terminal_ids.remove(&terminal_id);
++                    store.shpool_reservations.remove(&terminal_id);
 +                    store.remove_cached_metadata(terminal_id);
 +                }
 +                cx.notify();
@@ -829,7 +836,7 @@ index a6b11a0a73..e180b7f113 100644
          let Some(mut metadata) = self.entry(terminal_id).cloned() else {
              return;
          };
-@@ -318,8 +934,10 @@ impl TerminalThreadMetadataStore {
+@@ -318,8 +941,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter(|id| {
                  self.terminals.get(id).is_some_and(|terminal| {
@@ -842,7 +849,7 @@ index a6b11a0a73..e180b7f113 100644
                  })
              })
              .copied()
-@@ -327,7 +945,9 @@ impl TerminalThreadMetadataStore {
+@@ -327,7 +952,9 @@ impl TerminalThreadMetadataStore {
  
          let mut changed = false;
          for terminal_id in terminal_ids {
@@ -853,7 +860,7 @@ index a6b11a0a73..e180b7f113 100644
                  let worktree_paths = terminal.worktree_paths.clone();
                  mutate(&mut terminal.worktree_paths);
                  if terminal.worktree_paths == worktree_paths {
-@@ -343,8 +963,129 @@ impl TerminalThreadMetadataStore {
+@@ -343,8 +970,129 @@ impl TerminalThreadMetadataStore {
          }
      }
  
@@ -984,7 +991,7 @@ index a6b11a0a73..e180b7f113 100644
              if existing.folder_paths() != metadata.folder_paths()
                  && let Some(ids) = self.terminals_by_paths.get_mut(existing.folder_paths())
              {
-@@ -384,6 +1125,23 @@ impl TerminalThreadMetadataStore {
+@@ -384,6 +1132,23 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
@@ -1008,7 +1015,7 @@ index a6b11a0a73..e180b7f113 100644
          if let Some(terminal) = self.terminals.remove(&terminal_id) {
              if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                  ids.remove(&terminal_id);
-@@ -396,10 +1154,6 @@ impl TerminalThreadMetadataStore {
+@@ -396,10 +1161,6 @@ impl TerminalThreadMetadataStore {
                  ids.remove(&terminal_id);
              }
          }
@@ -1019,7 +1026,7 @@ index a6b11a0a73..e180b7f113 100644
      }
  
      fn new(db: TerminalThreadMetadataDb, cx: &mut Context<Self>) -> Self {
-@@ -412,17 +1166,87 @@ impl TerminalThreadMetadataStore {
+@@ -412,17 +1173,90 @@ impl TerminalThreadMetadataStore {
                      while let Ok(update) = rx.try_recv() {
                          updates.push(update);
                      }
@@ -1090,9 +1097,12 @@ index a6b11a0a73..e180b7f113 100644
 +                            }
 +                            DbOperation::ForgetUnlocated {
 +                                terminal_id,
++                                discard_locators,
 +                                result,
 +                            } => {
-+                                let _ = result.send(db.forget_unlocated_terminal(terminal_id).await);
++                                let _ = result.send(
++                                    db.forget_unlocated_terminal(terminal_id, discard_locators).await,
++                                );
 +                            }
 +                            DbOperation::MarkLegacyUnresolved {
 +                                terminal_id,
@@ -1113,7 +1123,7 @@ index a6b11a0a73..e180b7f113 100644
                  }
              }
          });
-@@ -432,8 +1256,17 @@ impl TerminalThreadMetadataStore {
+@@ -432,8 +1266,17 @@ impl TerminalThreadMetadataStore {
              terminals: HashMap::default(),
              terminals_by_paths: HashMap::default(),
              terminals_by_main_paths: HashMap::default(),
@@ -1131,7 +1141,7 @@ index a6b11a0a73..e180b7f113 100644
              pending_terminal_ops_tx: tx,
              _db_operations_task,
          };
-@@ -441,15 +1274,17 @@ impl TerminalThreadMetadataStore {
+@@ -441,15 +1284,17 @@ impl TerminalThreadMetadataStore {
          this
      }
  
@@ -1156,7 +1166,7 @@ index a6b11a0a73..e180b7f113 100644
      }
  
      fn reload(&mut self, cx: &mut Context<Self>) {
-@@ -458,24 +1293,69 @@ impl TerminalThreadMetadataStore {
+@@ -458,24 +1303,69 @@ impl TerminalThreadMetadataStore {
              cx.spawn(async move |this, cx| {
                  let rows = cx
                      .background_spawn(async move {
@@ -1238,7 +1248,7 @@ index a6b11a0a73..e180b7f113 100644
                      cx.notify();
                  })
                  .ok();
-@@ -487,24 +1367,79 @@ impl TerminalThreadMetadataStore {
+@@ -487,24 +1377,79 @@ impl TerminalThreadMetadataStore {
  
  struct TerminalThreadMetadataDb(ThreadSafeConnection);
  
@@ -1330,7 +1340,7 @@ index a6b11a0a73..e180b7f113 100644
          sql!(
              ALTER TABLE sidebar_terminal_threads ADD COLUMN delta_clones TEXT;
          ),
-@@ -513,18 +1448,83 @@ impl Domain for TerminalThreadMetadataDb {
+@@ -513,18 +1458,83 @@ impl Domain for TerminalThreadMetadataDb {
  
  db::static_connection!(TerminalThreadMetadataDb, []);
  
@@ -1418,7 +1428,7 @@ index a6b11a0a73..e180b7f113 100644
          let terminal_id = row.terminal_id.to_key_string();
          let title = row.title.to_string();
          let custom_title = row.custom_title.as_ref().map(ToString::to_string);
-@@ -546,29 +1546,42 @@ impl TerminalThreadMetadataDb {
+@@ -546,29 +1556,42 @@ impl TerminalThreadMetadataDb {
              } else {
                  (Some(main_serialized.paths), Some(main_serialized.order))
              };
@@ -1475,7 +1485,7 @@ index a6b11a0a73..e180b7f113 100644
              let mut i = stmt.bind(&terminal_id, 1)?;
              i = stmt.bind(&title, i)?;
              i = stmt.bind(&custom_title, i)?;
-@@ -579,8 +1592,191 @@ impl TerminalThreadMetadataDb {
+@@ -579,8 +1602,207 @@ impl TerminalThreadMetadataDb {
              i = stmt.bind(&main_worktree_paths, i)?;
              i = stmt.bind(&main_worktree_paths_order, i)?;
              i = stmt.bind(&remote_connection, i)?;
@@ -1649,16 +1659,32 @@ index a6b11a0a73..e180b7f113 100644
 +        .await
 +    }
 +
-+    async fn forget_unlocated_terminal(&self, terminal_id: TerminalId) -> anyhow::Result<()> {
++    async fn forget_unlocated_terminal(
++        &self,
++        terminal_id: TerminalId,
++        discard_locators: bool,
++    ) -> anyhow::Result<()> {
 +        let terminal_id = terminal_id.to_key_string();
 +        self.write(move |conn| {
 +            conn.with_savepoint("forget_unlocated_terminal", || {
-+                conn.exec_bound(
-+                    "DELETE FROM sidebar_terminal_threads
-+                     WHERE terminal_id = ?1 AND shpool_context IS NULL AND NOT EXISTS (
-+                         SELECT 1 FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?1
-+                     )",
-+                )?(terminal_id.as_str())?;
++                if discard_locators {
++                    conn.exec_bound(
++                        "DELETE FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?1",
++                    )?(terminal_id.as_str())?;
++                    conn.exec_bound(
++                        "DELETE FROM sidebar_terminal_legacy_unresolved WHERE terminal_id = ?1",
++                    )?(terminal_id.as_str())?;
++                    conn.exec_bound(
++                        "DELETE FROM sidebar_terminal_threads WHERE terminal_id = ?1",
++                    )?(terminal_id.as_str())?;
++                } else {
++                    conn.exec_bound(
++                        "DELETE FROM sidebar_terminal_threads
++                         WHERE terminal_id = ?1 AND shpool_context IS NULL AND NOT EXISTS (
++                             SELECT 1 FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?1
++                         )",
++                    )?(terminal_id.as_str())?;
++                }
 +                let remaining = conn.select_row_bound::<_, String>(
 +                    "SELECT terminal_id FROM sidebar_terminal_threads WHERE terminal_id = ?",
 +                )?(terminal_id.as_str())?;
@@ -1668,7 +1694,7 @@ index a6b11a0a73..e180b7f113 100644
          })
          .await
      }
-@@ -590,7 +1786,9 @@ impl TerminalThreadMetadataDb {
+@@ -590,7 +1812,9 @@ impl TerminalThreadMetadataDb {
          self.write(move |conn| {
              let mut stmt = Statement::prepare(
                  conn,
@@ -1679,7 +1705,7 @@ index a6b11a0a73..e180b7f113 100644
              )?;
              stmt.bind(&terminal_id, 1)?;
              stmt.exec()
-@@ -615,24 +1813,50 @@ impl Column for TerminalThreadMetadata {
+@@ -615,24 +1839,50 @@ impl Column for TerminalThreadMetadata {
              Column::column(statement, next)?;
          let (remote_connection_json, next): (Option<String>, i32) =
              Column::column(statement, next)?;
@@ -1737,7 +1763,7 @@ index a6b11a0a73..e180b7f113 100644
                  terminal_id: TerminalId::from_key_string(&terminal_id)?,
                  title: SharedString::from(title),
                  custom_title: custom_title
-@@ -668,6 +1892,7 @@ mod tests {
+@@ -668,6 +1918,7 @@ mod tests {
      fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
          let now = Utc::now();
          TerminalThreadMetadata {
@@ -1745,13 +1771,44 @@ index a6b11a0a73..e180b7f113 100644
              terminal_id: TerminalId::new(),
              title: SharedString::from(title.to_string()),
              custom_title: None,
-@@ -678,6 +1903,615 @@ mod tests {
+@@ -678,151 +1929,823 @@ mod tests {
          }
      }
  
-+    #[gpui::test]
+-    #[test]
+-    fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
+-        assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
+-        assert_eq!(terminal_title_prefix(">>>   Thinking"), Some(">>>   "));
+-        assert_eq!(terminal_title_prefix("⠋ Running"), Some("⠋ "));
+-        assert_eq!(terminal_title_prefix("* Claude"), Some("* "));
+-        assert_eq!(terminal_title_prefix("✳Thinking"), None);
+-        assert_eq!(terminal_title_prefix("Thinking"), None);
+-        assert_eq!(terminal_title_prefix(" Thinking"), None);
+-        assert_eq!(terminal_title_prefix("✳"), None);
+-        assert_eq!(terminal_title_prefix("v1 Running"), None);
+-    }
+-
+-    #[test]
+-    fn test_terminal_thread_display_title_combines_raw_and_custom_titles() {
+-        let mut metadata = metadata(
+-            "⠋ Thinking",
+-            WorktreePaths::from_folder_paths(&PathList::default()),
+-        );
+-        metadata.custom_title = Some("Fix bug".into());
+-        assert_eq!(metadata.display_title().as_ref(), "⠋ Fix bug");
+-
+-        metadata.title = "Thinking".into();
+-        assert_eq!(metadata.display_title().as_ref(), "Fix bug");
+-    }
+-
+     #[gpui::test]
+-    async fn test_rename_terminal_updates_stored_custom_title(cx: &mut TestAppContext) {
 +    async fn test_forget_unlocated_terminal_only_removes_unowned_record(cx: &mut TestAppContext) {
-+        init_test(cx);
+         init_test(cx);
+-
+-        let metadata = metadata(
+-            "⠋ Dev Server",
+-            WorktreePaths::from_folder_paths(&PathList::default()),
 +        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
 +        store.read_with(cx, |store, _| store.reload_task()).await;
 +        let legacy = metadata("Old ordinary terminal", WorktreePaths::default());
@@ -1774,7 +1831,8 @@ index a6b11a0a73..e180b7f113 100644
 +                .update(cx, |store, cx| store.forget_unlocated_terminal(located.terminal_id, cx))
 +                .await
 +                .unwrap()
-+        );
+         );
+-        let terminal_id = metadata.terminal_id;
 +        assert!(
 +            !store
 +                .update(cx, |store, cx| {
@@ -1787,7 +1845,12 @@ index a6b11a0a73..e180b7f113 100644
 +        store.update(cx, |store, cx| {
 +            store.complete_intentional_close(legacy.terminal_id, false, cx);
 +        });
-+
+ 
+-        cx.update(|cx| {
+-            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+-                store.save(metadata, cx);
+-                store.rename_terminal(terminal_id, "Renamed Terminal".into(), cx);
+-            });
 +        let db = store.read_with(cx, |store, _| store.db.clone());
 +        db.write(|conn| {
 +            conn.exec(
@@ -1812,14 +1875,22 @@ index a6b11a0a73..e180b7f113 100644
 +            assert_eq!(store.entry(legacy.terminal_id), Some(&legacy));
 +            assert!(store.has_legacy_unresolved(legacy.terminal_id));
 +            assert!(store.can_forget_unlocated_terminal(legacy.terminal_id));
-+        });
+         });
 +        assert!(db.list().unwrap().rows.contains(&legacy));
 +        assert!(
 +            db.list_legacy_unresolved()
 +                .unwrap()
 +                .contains(&legacy.terminal_id)
 +        );
-+
+ 
+-        cx.update(|cx| {
+-            let store = TerminalThreadMetadataStore::global(cx);
+-            let metadata = store
+-                .read(cx)
+-                .entry(terminal_id)
+-                .expect("renamed terminal metadata should exist");
+-            assert_eq!(metadata.custom_title.as_deref(), Some("Renamed Terminal"));
+-            assert_eq!(metadata.display_title().as_ref(), "⠋ Renamed Terminal");
 +        db.write(|conn| conn.exec("DROP TRIGGER block_forget_terminal")?())
 +            .await
 +            .unwrap();
@@ -1836,8 +1907,19 @@ index a6b11a0a73..e180b7f113 100644
 +            assert!(store.is_restore_blocked(legacy.terminal_id));
 +            store.save(legacy.clone(), cx);
 +            assert!(store.entry(legacy.terminal_id).is_none());
-+        });
-+
+         });
+ 
+-        cx.update(|cx| {
+-            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+-                store.rename_terminal(terminal_id, "Dev Server".into(), cx);
+-            });
+-            let store = TerminalThreadMetadataStore::global(cx);
+-            let metadata = store
+-                .read(cx)
+-                .entry(terminal_id)
+-                .expect("renamed terminal metadata should exist");
+-            assert_eq!(metadata.custom_title, None);
+-            assert_eq!(metadata.display_title().as_ref(), "⠋ Dev Server");
 +        let reloaded = cx.update(|cx| cx.new(|cx| TerminalThreadMetadataStore::new(db, cx)));
 +        reloaded.read_with(cx, |store, _| store.reload_task()).await;
 +        reloaded.read_with(cx, |store, _| {
@@ -1847,18 +1929,136 @@ index a6b11a0a73..e180b7f113 100644
 +            );
 +            assert!(!store.has_legacy_unresolved(legacy.terminal_id));
 +            assert_eq!(store.entry(located.terminal_id), Some(&located));
+         });
+     }
+ 
+     #[gpui::test]
+-    async fn test_change_worktree_paths_skips_unchanged_terminals(cx: &mut TestAppContext) {
++    async fn test_forget_unlocated_terminal_discards_locators_for_unknown_route(
++        cx: &mut TestAppContext,
++    ) {
+         init_test(cx);
+         let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
+-        let folder_paths = PathList::new(&[Path::new("/projects/checkout")]);
+-        let metadata = metadata(
+-            "Dev Server",
+-            WorktreePaths::from_folder_paths(&folder_paths),
+-        );
+-        let terminal_id = metadata.terminal_id;
+-        store.update(cx, |store, cx| store.save(metadata, cx));
+-        cx.run_until_parked();
+-
+-        let notification_count = Rc::new(Cell::new(0));
+-        let _subscription = cx.update(|cx| {
+-            let notification_count = notification_count.clone();
+-            cx.observe(&store, move |_, _| {
+-                notification_count.set(notification_count.get() + 1);
+-            })
+-        });
+-        let mut main_paths = Vec::new();
+-        for _ in 0..2 {
+-            store.update(cx, |store, cx| {
+-                store.change_worktree_paths(
+-                    &folder_paths,
++        store.read_with(cx, |store, _| store.reload_task()).await;
++        let mut unknown = metadata("Unknown route", WorktreePaths::default());
++        unknown.remote_connection = Some(RemoteConnectionOptions::Ssh(
++            remote::SshConnectionOptions {
++                host: "legacy-route".into(),
++                ..Default::default()
++            },
++        ));
++        unknown.shpool_context = Some(project::terminals::ShpoolSessionContext::for_test());
++        let context = project::terminals::ShpoolSessionContext::for_test();
++        let mut known = metadata("Known route", WorktreePaths::default());
++        known.shpool_context = Some(context.clone());
++        store.update(cx, |store, cx| store.save(known.clone(), cx));
++        store
++            .update(cx, |store, cx| {
++                store.reserve_shpool_session(
++                    unknown.clone(),
++                    TerminalId::new(),
++                    context.clone(),
+                     None,
+-                    |paths| {
+-                        paths.add_path(
+-                            Path::new("/projects/source"),
+-                            Path::new("/projects/checkout"),
+-                        )
+-                    },
+                     cx,
+-                );
+-            });
+-            cx.run_until_parked();
+-            main_paths.push(store.read_with(cx, |store, _| {
+-                store
+-                    .entry(terminal_id)
+-                    .map(|terminal| terminal.main_worktree_paths().paths().to_vec())
+-            }));
+-        }
+-
+-        assert_eq!(
+-            (main_paths, notification_count.get()),
+-            (vec![Some(vec![PathBuf::from("/projects/source")]); 2], 1)
+-        );
++                )
++            })
++            .await
++            .unwrap();
++        assert!(store.read_with(cx, |store, _| {
++            store.can_forget_unlocated_terminal(unknown.terminal_id)
++        }));
++        assert!(!store.read_with(cx, |store, _| {
++            store.can_forget_unlocated_terminal(known.terminal_id)
++        }));
++        assert!(store
++            .update(cx, |store, cx| {
++                store.forget_unlocated_terminal(unknown.terminal_id, cx)
++            })
++            .await
++            .unwrap());
++        store.read_with(cx, |store, _| {
++            assert!(store.entry(unknown.terminal_id).is_none());
++            assert!(store.shpool_reservations(unknown.terminal_id).is_empty());
 +        });
-+    }
-+
-+    #[gpui::test]
++        let db = store.read_with(cx, |store, _| store.db.clone());
++        let reloaded = cx.update(|cx| cx.new(|cx| TerminalThreadMetadataStore::new(db.clone(), cx)));
++        reloaded.read_with(cx, |store, _| store.reload_task()).await;
++        reloaded.read_with(cx, |store, _| {
++            assert!(store.entry(unknown.terminal_id).is_none());
++            assert!(store.shpool_reservations(unknown.terminal_id).is_empty());
++            assert_eq!(store.entry(known.terminal_id), Some(&known));
++        });
++        assert!(!db
++            .list_shpool_reservations()
++            .unwrap()
++            .rows
++            .iter()
++            .any(|(id, _)| *id == unknown.terminal_id));
+     }
+ 
+     #[gpui::test]
+-    async fn test_change_worktree_paths_reindexes_terminal_metadata(cx: &mut TestAppContext) {
 +    async fn test_intentional_close_blocks_restore_and_tombstones_stale_snapshots(
 +        cx: &mut TestAppContext,
 +    ) {
-+        init_test(cx);
+         init_test(cx);
+-
+-        let old_main_paths = PathList::new(&[Path::new("/repo")]);
+-        let old_folder_paths = PathList::new(&[Path::new("/repo-feature")]);
+-        let new_main_path = Path::new("/repo");
+-        let new_folder_path = Path::new("/repo-feature-renamed");
+-        let new_folder_paths = PathList::new(&[new_folder_path]);
+-        let metadata = metadata(
+-            "Dev Server",
+-            WorktreePaths::from_path_lists(old_main_paths.clone(), old_folder_paths.clone())
+-                .unwrap(),
+-        );
 +        let metadata = metadata("Closing", WorktreePaths::default());
-+        let terminal_id = metadata.terminal_id;
-+        cx.update(|cx| {
-+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+         let terminal_id = metadata.terminal_id;
+-
+         cx.update(|cx| {
+             TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
 +                store.save(metadata.clone(), cx);
 +                assert!(store.begin_intentional_close(terminal_id));
 +                assert!(store.is_intentionally_closing(terminal_id));
@@ -1869,15 +2069,22 @@ index a6b11a0a73..e180b7f113 100644
 +                store.complete_intentional_close(terminal_id, true, cx);
 +                assert!(store.is_restore_blocked(terminal_id));
 +                assert!(!store.begin_intentional_close(terminal_id));
-+                store.save(metadata, cx);
+                 store.save(metadata, cx);
 +                assert!(
 +                    store.entry(terminal_id).is_none(),
 +                    "a stale restore snapshot must not resurrect an intentionally closed terminal"
 +                );
-+            });
-+        });
+             });
+         });
 +    }
-+
+ 
+-        cx.update(|cx| {
+-            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+-                store.change_worktree_paths(
+-                    &old_folder_paths,
+-                    None,
+-                    |paths| {
+-                        paths.add_path(new_main_path, new_folder_path);
 +    #[gpui::test]
 +    async fn test_terminal_daemon_locator_remains_immutable_in_cache_and_database(
 +        cx: &mut TestAppContext,
@@ -2358,10 +2565,155 @@ index a6b11a0a73..e180b7f113 100644
 +        });
 +    }
 +
-     #[test]
-     fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
-         assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
-@@ -856,4 +2690,1053 @@ mod tests {
++    #[test]
++    fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
++        assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
++        assert_eq!(terminal_title_prefix(">>>   Thinking"), Some(">>>   "));
++        assert_eq!(terminal_title_prefix("⠋ Running"), Some("⠋ "));
++        assert_eq!(terminal_title_prefix("* Claude"), Some("* "));
++        assert_eq!(terminal_title_prefix("✳Thinking"), None);
++        assert_eq!(terminal_title_prefix("Thinking"), None);
++        assert_eq!(terminal_title_prefix(" Thinking"), None);
++        assert_eq!(terminal_title_prefix("✳"), None);
++        assert_eq!(terminal_title_prefix("v1 Running"), None);
++    }
++
++    #[test]
++    fn test_terminal_thread_display_title_combines_raw_and_custom_titles() {
++        let mut metadata = metadata(
++            "⠋ Thinking",
++            WorktreePaths::from_folder_paths(&PathList::default()),
++        );
++        metadata.custom_title = Some("Fix bug".into());
++        assert_eq!(metadata.display_title().as_ref(), "⠋ Fix bug");
++
++        metadata.title = "Thinking".into();
++        assert_eq!(metadata.display_title().as_ref(), "Fix bug");
++    }
++
++    #[gpui::test]
++    async fn test_rename_terminal_updates_stored_custom_title(cx: &mut TestAppContext) {
++        init_test(cx);
++
++        let metadata = metadata(
++            "⠋ Dev Server",
++            WorktreePaths::from_folder_paths(&PathList::default()),
++        );
++        let terminal_id = metadata.terminal_id;
++
++        cx.update(|cx| {
++            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
++                store.save(metadata, cx);
++                store.rename_terminal(terminal_id, "Renamed Terminal".into(), cx);
++            });
++        });
++
++        cx.update(|cx| {
++            let store = TerminalThreadMetadataStore::global(cx);
++            let metadata = store
++                .read(cx)
++                .entry(terminal_id)
++                .expect("renamed terminal metadata should exist");
++            assert_eq!(metadata.custom_title.as_deref(), Some("Renamed Terminal"));
++            assert_eq!(metadata.display_title().as_ref(), "⠋ Renamed Terminal");
++        });
++
++        cx.update(|cx| {
++            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
++                store.rename_terminal(terminal_id, "Dev Server".into(), cx);
++            });
++            let store = TerminalThreadMetadataStore::global(cx);
++            let metadata = store
++                .read(cx)
++                .entry(terminal_id)
++                .expect("renamed terminal metadata should exist");
++            assert_eq!(metadata.custom_title, None);
++            assert_eq!(metadata.display_title().as_ref(), "⠋ Dev Server");
++        });
++    }
++
++    #[gpui::test]
++    async fn test_change_worktree_paths_skips_unchanged_terminals(cx: &mut TestAppContext) {
++        init_test(cx);
++        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
++        let folder_paths = PathList::new(&[Path::new("/projects/checkout")]);
++        let metadata = metadata(
++            "Dev Server",
++            WorktreePaths::from_folder_paths(&folder_paths),
++        );
++        let terminal_id = metadata.terminal_id;
++        store.update(cx, |store, cx| store.save(metadata, cx));
++        cx.run_until_parked();
++
++        let notification_count = Rc::new(Cell::new(0));
++        let _subscription = cx.update(|cx| {
++            let notification_count = notification_count.clone();
++            cx.observe(&store, move |_, _| {
++                notification_count.set(notification_count.get() + 1);
++            })
++        });
++        let mut main_paths = Vec::new();
++        for _ in 0..2 {
++            store.update(cx, |store, cx| {
++                store.change_worktree_paths(
++                    &folder_paths,
++                    None,
++                    |paths| {
++                        paths.add_path(
++                            Path::new("/projects/source"),
++                            Path::new("/projects/checkout"),
++                        )
++                    },
++                    cx,
++                );
++            });
++            cx.run_until_parked();
++            main_paths.push(store.read_with(cx, |store, _| {
++                store
++                    .entry(terminal_id)
++                    .map(|terminal| terminal.main_worktree_paths().paths().to_vec())
++            }));
++        }
++
++        assert_eq!(
++            (main_paths, notification_count.get()),
++            (vec![Some(vec![PathBuf::from("/projects/source")]); 2], 1)
++        );
++    }
++
++    #[gpui::test]
++    async fn test_change_worktree_paths_reindexes_terminal_metadata(cx: &mut TestAppContext) {
++        init_test(cx);
++
++        let old_main_paths = PathList::new(&[Path::new("/repo")]);
++        let old_folder_paths = PathList::new(&[Path::new("/repo-feature")]);
++        let new_main_path = Path::new("/repo");
++        let new_folder_path = Path::new("/repo-feature-renamed");
++        let new_folder_paths = PathList::new(&[new_folder_path]);
++        let metadata = metadata(
++            "Dev Server",
++            WorktreePaths::from_path_lists(old_main_paths.clone(), old_folder_paths.clone())
++                .unwrap(),
++        );
++        let terminal_id = metadata.terminal_id;
++
++        cx.update(|cx| {
++            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
++                store.save(metadata, cx);
++            });
++        });
++
++        cx.update(|cx| {
++            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
++                store.change_worktree_paths(
++                    &old_folder_paths,
++                    None,
++                    |paths| {
++                        paths.add_path(new_main_path, new_folder_path);
+                         paths.remove_folder_path(Path::new("/repo-feature"));
+                     },
+                     cx,
+@@ -856,4 +2779,1053 @@ mod tests {
              );
          });
      }

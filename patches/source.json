@@ -433,6 +433,10 @@
     ],
     [
       "agent_ui",
+      "test_forget_unlocated_terminal_discards_locators_for_unknown_route"
+    ],
+    [
+      "agent_ui",
       "test_forget_unlocated_terminal_only_removes_unowned_record"
     ],
     [
@@ -973,6 +977,10 @@
     ],
     [
       "sidebar",
+      "test_closing_unreachable_saved_ssh_terminal_forgets_record_with_locator"
+    ],
+    [
+      "sidebar",
       "test_cmd_n_shows_new_thread_entry"
     ],
     [
@@ -1074,6 +1082,10 @@
     [
       "sidebar",
       "test_legacy_archive_restore_route_rehydrates_active_profile"
+    ],
+    [
+      "sidebar",
+      "test_live_unknown_route_terminal_is_not_forgotten_on_close"
     ],
     [
       "sidebar",
