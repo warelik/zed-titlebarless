@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import functools
 import maintenance
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -127,6 +128,9 @@ TEST_FUNCTION = re.compile(
     rf"[ \t]*(?:async[ \t]+)?fn[ \t]+({RUST_TEST_NAME})[ \t]*\("
 )
 CRATE_FILE = re.compile(r"^\+\+\+ b/crates/([A-Za-z0-9_-]+)/.+\.rs$")
+TOKEN = re.compile(r"//|/\*|r#*\"|\"|'")
+CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
+RAW_STRING_OPEN = re.compile(r'r(#*)"')
 API_GET_ATTEMPTS = 4
 
 def run(*args, cwd=None, env=None):
@@ -427,15 +431,97 @@ def assemble_application(app, upstream, patches):
     return run("git", "rev-parse", "HEAD", cwd=app)
 
 
-def source_has_test_function(app, crate, test):
-    root = app / "crates" / crate
+def _blank_rust_segment(segment):
+    return "".join("\n" if char == "\n" else " " for char in segment)
+
+
+def rust_code_only(text):
+    parts = []
+    position = 0
+    while position < len(text):
+        match = TOKEN.search(text, position)
+        if match is None:
+            parts.append(text[position:])
+            break
+        start = match.start()
+        parts.append(text[position:start])
+        token = match.group()
+        if token == "//":
+            end = text.find("\n", start)
+            if end == -1:
+                end = len(text)
+            parts.append(_blank_rust_segment(text[start:end]))
+            position = end
+            continue
+        if token == "/*":
+            depth = 1
+            cursor = start + 2
+            while depth and cursor < len(text):
+                opening = text.find("/*", cursor)
+                closing = text.find("*/", cursor)
+                if closing == -1:
+                    cursor = len(text)
+                    break
+                if opening != -1 and opening < closing:
+                    depth += 1
+                    cursor = opening + 2
+                else:
+                    depth -= 1
+                    cursor = closing + 2
+            parts.append(_blank_rust_segment(text[start:cursor]))
+            position = cursor
+            continue
+        if token.startswith("r"):
+            raw = RAW_STRING_OPEN.match(text, start)
+            if raw is None:
+                parts.append(text[start])
+                position = start + 1
+                continue
+            hashes = raw.group(1)
+            opener_end = raw.end()
+            closing = "\"" + hashes
+            end = text.find(closing, opener_end)
+            end = len(text) if end == -1 else end + len(closing)
+            parts.append(_blank_rust_segment(text[start:end]))
+            position = end
+            continue
+        if token == "\"":
+            cursor = start + 1
+            while cursor < len(text):
+                if text[cursor] == "\\":
+                    cursor += 2
+                elif text[cursor] == "\"":
+                    cursor += 1
+                    break
+                else:
+                    cursor += 1
+            parts.append(_blank_rust_segment(text[start:cursor]))
+            position = cursor
+            continue
+        char = CHAR_LITERAL.match(text, start)
+        if char:
+            parts.append(_blank_rust_segment(char.group(0)))
+            position = char.end()
+        else:
+            parts.append("'")
+            position = start + 1
+    return "".join(parts)
+
+
+@functools.lru_cache(maxsize=None)
+def source_test_functions(app, crate):
+    root = Path(app) / "crates" / crate
     if not root.is_dir():
-        return False
-    for path in root.rglob("*.rs"):
-        if any(match.group(1) == test for match in TEST_FUNCTION.finditer(
-                path.read_text(encoding="utf-8"))):
-            return True
-    return False
+        return frozenset()
+    names = set()
+    for path in sorted(root.rglob("*.rs")):
+        source = rust_code_only(path.read_text(encoding="utf-8"))
+        names.update(match.group(1) for match in TEST_FUNCTION.finditer(source))
+    return frozenset(names)
+
+
+def source_has_test_function(app, crate, test):
+    return test in source_test_functions(Path(app), crate)
 
 
 def local_gate_cargo_selection(packages):

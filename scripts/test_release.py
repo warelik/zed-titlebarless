@@ -325,15 +325,40 @@ class ApplicationRegressionExtractorTests(unittest.TestCase):
 
     def test_local_gate_selector_requires_test_attribute(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "crates/demo/src"
-            root.mkdir(parents=True)
-            source = root / "lib.rs"
-            source.write_text("fn test_helper() {}\n// fn test_commented() {}\n")
             app = Path(directory)
-            self.assertFalse(release.source_has_test_function(app, "demo", "test_helper"))
-            self.assertFalse(release.source_has_test_function(app, "demo", "test_commented"))
-            source.write_text("#[test]\nfn test_real() {}\n")
-            self.assertTrue(release.source_has_test_function(app, "demo", "test_real"))
+            cases = [
+                ("block", "test_block", "/* #[test]\nfn test_block() {} */\n"),
+                ("nested", "test_nested", "/* /* */ #[test]\nfn test_nested() {} */\n"),
+                ("string", "test_in_string", '"#[test]\nfn test_in_string() {}"\n'),
+                ("raw", "test_in_raw", 'let s = r"#[test]\nfn test_in_raw() {}";\n'),
+            ]
+            for crate, test, text in cases:
+                root = app / f"crates/{crate}/src"
+                root.mkdir(parents=True)
+                (root / "lib.rs").write_text(text)
+                release.source_test_functions.cache_clear()
+                self.assertFalse(release.source_has_test_function(app, crate, test))
+            root = app / "crates/real/src"
+            root.mkdir(parents=True)
+            (root / "lib.rs").write_text(
+                'let g = "src/**/*.rs";\n'
+                "let q = '\"';\n"
+                'let r = r#"/* x"#;\n'
+                'let p = r"/* y";\n'
+                "fn f<'a>(x: &'a str) {}\n"
+                "#[test]\nfn test_after_literals() {}\n"
+            )
+            release.source_test_functions.cache_clear()
+            self.assertTrue(release.source_has_test_function(app, "real", "test_after_literals"))
+            root = app / "crates/basic/src"
+            root.mkdir(parents=True)
+            (root / "lib.rs").write_text("fn test_helper() {}\n// fn test_commented() {}\n")
+            release.source_test_functions.cache_clear()
+            self.assertFalse(release.source_has_test_function(app, "basic", "test_helper"))
+            self.assertFalse(release.source_has_test_function(app, "basic", "test_commented"))
+            (root / "lib.rs").write_text("#[test]\nfn test_real() {}\n")
+            release.source_test_functions.cache_clear()
+            self.assertTrue(release.source_has_test_function(app, "basic", "test_real"))
 
     def test_baseline_manifest_preserves_nonprefixed_cases_and_metadata(self):
         manifest = json.loads((Path(__file__).parents[1] / "patches/source.json").read_text())
