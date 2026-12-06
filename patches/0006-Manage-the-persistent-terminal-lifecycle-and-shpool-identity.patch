@@ -1045,8 +1045,6 @@ index a6b11a0a73..db176fabbb 100644
 +                                pending.insert(terminal_id, None);
 +                                continue;
                              }
--                        }
--                    }
 +                            operation => operation,
 +                        };
 +                        Self::flush_metadata(&db, &mut pending).await;
@@ -1117,8 +1115,8 @@ index a6b11a0a73..db176fabbb 100644
 +                                let _ = result.send(db.clear_legacy_unresolved(terminal_id).await);
 +                            }
 +                            DbOperation::Upsert(_) | DbOperation::Delete(_) => unreachable!(),
-+                        }
-+                    }
+                         }
+                     }
 +                    Self::flush_metadata(&db, &mut pending).await;
                  }
              }
@@ -1307,7 +1305,7 @@ index a6b11a0a73..db176fabbb 100644
 +                main_worktree_paths_order TEXT,
 +                remote_connection TEXT
 +            ) STRICT;
-         ),
++        ),
 +        r#"
 +        UPDATE sidebar_terminal_threads
 +        SET remote_connection = CASE WHEN json_valid(remote_connection)
@@ -1317,7 +1315,7 @@ index a6b11a0a73..db176fabbb 100644
 +    "#,
 +        sql!(
 +            ALTER TABLE sidebar_terminal_threads ADD COLUMN shpool_context TEXT;
-+        ),
+         ),
 +        "
 +        CREATE TABLE sidebar_terminal_shpool_reservations (
 +            terminal_id TEXT NOT NULL REFERENCES sidebar_terminal_threads(terminal_id),
@@ -1771,44 +1769,13 @@ index a6b11a0a73..db176fabbb 100644
              terminal_id: TerminalId::new(),
              title: SharedString::from(title.to_string()),
              custom_title: None,
-@@ -678,151 +1929,823 @@ mod tests {
+@@ -678,6 +1929,678 @@ mod tests {
          }
      }
  
--    #[test]
--    fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
--        assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
--        assert_eq!(terminal_title_prefix(">>>   Thinking"), Some(">>>   "));
--        assert_eq!(terminal_title_prefix("⠋ Running"), Some("⠋ "));
--        assert_eq!(terminal_title_prefix("* Claude"), Some("* "));
--        assert_eq!(terminal_title_prefix("✳Thinking"), None);
--        assert_eq!(terminal_title_prefix("Thinking"), None);
--        assert_eq!(terminal_title_prefix(" Thinking"), None);
--        assert_eq!(terminal_title_prefix("✳"), None);
--        assert_eq!(terminal_title_prefix("v1 Running"), None);
--    }
--
--    #[test]
--    fn test_terminal_thread_display_title_combines_raw_and_custom_titles() {
--        let mut metadata = metadata(
--            "⠋ Thinking",
--            WorktreePaths::from_folder_paths(&PathList::default()),
--        );
--        metadata.custom_title = Some("Fix bug".into());
--        assert_eq!(metadata.display_title().as_ref(), "⠋ Fix bug");
--
--        metadata.title = "Thinking".into();
--        assert_eq!(metadata.display_title().as_ref(), "Fix bug");
--    }
--
-     #[gpui::test]
--    async fn test_rename_terminal_updates_stored_custom_title(cx: &mut TestAppContext) {
++    #[gpui::test]
 +    async fn test_forget_unlocated_terminal_only_removes_unowned_record(cx: &mut TestAppContext) {
-         init_test(cx);
--
--        let metadata = metadata(
--            "⠋ Dev Server",
--            WorktreePaths::from_folder_paths(&PathList::default()),
++        init_test(cx);
 +        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
 +        store.read_with(cx, |store, _| store.reload_task()).await;
 +        let legacy = metadata("Old ordinary terminal", WorktreePaths::default());
@@ -1831,8 +1798,7 @@ index a6b11a0a73..db176fabbb 100644
 +                .update(cx, |store, cx| store.forget_unlocated_terminal(located.terminal_id, cx))
 +                .await
 +                .unwrap()
-         );
--        let terminal_id = metadata.terminal_id;
++        );
 +        assert!(
 +            !store
 +                .update(cx, |store, cx| {
@@ -1845,12 +1811,7 @@ index a6b11a0a73..db176fabbb 100644
 +        store.update(cx, |store, cx| {
 +            store.complete_intentional_close(legacy.terminal_id, false, cx);
 +        });
- 
--        cx.update(|cx| {
--            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
--                store.save(metadata, cx);
--                store.rename_terminal(terminal_id, "Renamed Terminal".into(), cx);
--            });
++
 +        let db = store.read_with(cx, |store, _| store.db.clone());
 +        db.write(|conn| {
 +            conn.exec(
@@ -1875,22 +1836,14 @@ index a6b11a0a73..db176fabbb 100644
 +            assert_eq!(store.entry(legacy.terminal_id), Some(&legacy));
 +            assert!(store.has_legacy_unresolved(legacy.terminal_id));
 +            assert!(store.can_forget_unlocated_terminal(legacy.terminal_id));
-         });
++        });
 +        assert!(db.list().unwrap().rows.contains(&legacy));
 +        assert!(
 +            db.list_legacy_unresolved()
 +                .unwrap()
 +                .contains(&legacy.terminal_id)
 +        );
- 
--        cx.update(|cx| {
--            let store = TerminalThreadMetadataStore::global(cx);
--            let metadata = store
--                .read(cx)
--                .entry(terminal_id)
--                .expect("renamed terminal metadata should exist");
--            assert_eq!(metadata.custom_title.as_deref(), Some("Renamed Terminal"));
--            assert_eq!(metadata.display_title().as_ref(), "⠋ Renamed Terminal");
++
 +        db.write(|conn| conn.exec("DROP TRIGGER block_forget_terminal")?())
 +            .await
 +            .unwrap();
@@ -1907,19 +1860,8 @@ index a6b11a0a73..db176fabbb 100644
 +            assert!(store.is_restore_blocked(legacy.terminal_id));
 +            store.save(legacy.clone(), cx);
 +            assert!(store.entry(legacy.terminal_id).is_none());
-         });
- 
--        cx.update(|cx| {
--            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
--                store.rename_terminal(terminal_id, "Dev Server".into(), cx);
--            });
--            let store = TerminalThreadMetadataStore::global(cx);
--            let metadata = store
--                .read(cx)
--                .entry(terminal_id)
--                .expect("renamed terminal metadata should exist");
--            assert_eq!(metadata.custom_title, None);
--            assert_eq!(metadata.display_title().as_ref(), "⠋ Dev Server");
++        });
++
 +        let reloaded = cx.update(|cx| cx.new(|cx| TerminalThreadMetadataStore::new(db, cx)));
 +        reloaded.read_with(cx, |store, _| store.reload_task()).await;
 +        reloaded.read_with(cx, |store, _| {
@@ -1929,37 +1871,15 @@ index a6b11a0a73..db176fabbb 100644
 +            );
 +            assert!(!store.has_legacy_unresolved(legacy.terminal_id));
 +            assert_eq!(store.entry(located.terminal_id), Some(&located));
-         });
-     }
- 
-     #[gpui::test]
--    async fn test_change_worktree_paths_skips_unchanged_terminals(cx: &mut TestAppContext) {
++        });
++    }
++
++    #[gpui::test]
 +    async fn test_forget_unlocated_terminal_discards_locators_for_unknown_route(
 +        cx: &mut TestAppContext,
 +    ) {
-         init_test(cx);
-         let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
--        let folder_paths = PathList::new(&[Path::new("/projects/checkout")]);
--        let metadata = metadata(
--            "Dev Server",
--            WorktreePaths::from_folder_paths(&folder_paths),
--        );
--        let terminal_id = metadata.terminal_id;
--        store.update(cx, |store, cx| store.save(metadata, cx));
--        cx.run_until_parked();
--
--        let notification_count = Rc::new(Cell::new(0));
--        let _subscription = cx.update(|cx| {
--            let notification_count = notification_count.clone();
--            cx.observe(&store, move |_, _| {
--                notification_count.set(notification_count.get() + 1);
--            })
--        });
--        let mut main_paths = Vec::new();
--        for _ in 0..2 {
--            store.update(cx, |store, cx| {
--                store.change_worktree_paths(
--                    &folder_paths,
++        init_test(cx);
++        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
 +        store.read_with(cx, |store, _| store.reload_task()).await;
 +        let mut unknown = metadata("Unknown route", WorktreePaths::default());
 +        unknown.remote_connection = Some(RemoteConnectionOptions::Ssh(
@@ -1979,28 +1899,8 @@ index a6b11a0a73..db176fabbb 100644
 +                    unknown.clone(),
 +                    TerminalId::new(),
 +                    context.clone(),
-                     None,
--                    |paths| {
--                        paths.add_path(
--                            Path::new("/projects/source"),
--                            Path::new("/projects/checkout"),
--                        )
--                    },
-                     cx,
--                );
--            });
--            cx.run_until_parked();
--            main_paths.push(store.read_with(cx, |store, _| {
--                store
--                    .entry(terminal_id)
--                    .map(|terminal| terminal.main_worktree_paths().paths().to_vec())
--            }));
--        }
--
--        assert_eq!(
--            (main_paths, notification_count.get()),
--            (vec![Some(vec![PathBuf::from("/projects/source")]); 2], 1)
--        );
++                    None,
++                    cx,
 +                )
 +            })
 +            .await
@@ -2035,30 +1935,17 @@ index a6b11a0a73..db176fabbb 100644
 +            .rows
 +            .iter()
 +            .any(|(id, _)| *id == unknown.terminal_id));
-     }
- 
-     #[gpui::test]
--    async fn test_change_worktree_paths_reindexes_terminal_metadata(cx: &mut TestAppContext) {
++    }
++
++    #[gpui::test]
 +    async fn test_intentional_close_blocks_restore_and_tombstones_stale_snapshots(
 +        cx: &mut TestAppContext,
 +    ) {
-         init_test(cx);
--
--        let old_main_paths = PathList::new(&[Path::new("/repo")]);
--        let old_folder_paths = PathList::new(&[Path::new("/repo-feature")]);
--        let new_main_path = Path::new("/repo");
--        let new_folder_path = Path::new("/repo-feature-renamed");
--        let new_folder_paths = PathList::new(&[new_folder_path]);
--        let metadata = metadata(
--            "Dev Server",
--            WorktreePaths::from_path_lists(old_main_paths.clone(), old_folder_paths.clone())
--                .unwrap(),
--        );
++        init_test(cx);
 +        let metadata = metadata("Closing", WorktreePaths::default());
-         let terminal_id = metadata.terminal_id;
--
-         cx.update(|cx| {
-             TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
++        let terminal_id = metadata.terminal_id;
++        cx.update(|cx| {
++            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
 +                store.save(metadata.clone(), cx);
 +                assert!(store.begin_intentional_close(terminal_id));
 +                assert!(store.is_intentionally_closing(terminal_id));
@@ -2069,22 +1956,15 @@ index a6b11a0a73..db176fabbb 100644
 +                store.complete_intentional_close(terminal_id, true, cx);
 +                assert!(store.is_restore_blocked(terminal_id));
 +                assert!(!store.begin_intentional_close(terminal_id));
-                 store.save(metadata, cx);
++                store.save(metadata, cx);
 +                assert!(
 +                    store.entry(terminal_id).is_none(),
 +                    "a stale restore snapshot must not resurrect an intentionally closed terminal"
 +                );
-             });
-         });
++            });
++        });
 +    }
- 
--        cx.update(|cx| {
--            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
--                store.change_worktree_paths(
--                    &old_folder_paths,
--                    None,
--                    |paths| {
--                        paths.add_path(new_main_path, new_folder_path);
++
 +    #[gpui::test]
 +    async fn test_terminal_daemon_locator_remains_immutable_in_cache_and_database(
 +        cx: &mut TestAppContext,
@@ -2565,154 +2445,9 @@ index a6b11a0a73..db176fabbb 100644
 +        });
 +    }
 +
-+    #[test]
-+    fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
-+        assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
-+        assert_eq!(terminal_title_prefix(">>>   Thinking"), Some(">>>   "));
-+        assert_eq!(terminal_title_prefix("⠋ Running"), Some("⠋ "));
-+        assert_eq!(terminal_title_prefix("* Claude"), Some("* "));
-+        assert_eq!(terminal_title_prefix("✳Thinking"), None);
-+        assert_eq!(terminal_title_prefix("Thinking"), None);
-+        assert_eq!(terminal_title_prefix(" Thinking"), None);
-+        assert_eq!(terminal_title_prefix("✳"), None);
-+        assert_eq!(terminal_title_prefix("v1 Running"), None);
-+    }
-+
-+    #[test]
-+    fn test_terminal_thread_display_title_combines_raw_and_custom_titles() {
-+        let mut metadata = metadata(
-+            "⠋ Thinking",
-+            WorktreePaths::from_folder_paths(&PathList::default()),
-+        );
-+        metadata.custom_title = Some("Fix bug".into());
-+        assert_eq!(metadata.display_title().as_ref(), "⠋ Fix bug");
-+
-+        metadata.title = "Thinking".into();
-+        assert_eq!(metadata.display_title().as_ref(), "Fix bug");
-+    }
-+
-+    #[gpui::test]
-+    async fn test_rename_terminal_updates_stored_custom_title(cx: &mut TestAppContext) {
-+        init_test(cx);
-+
-+        let metadata = metadata(
-+            "⠋ Dev Server",
-+            WorktreePaths::from_folder_paths(&PathList::default()),
-+        );
-+        let terminal_id = metadata.terminal_id;
-+
-+        cx.update(|cx| {
-+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-+                store.save(metadata, cx);
-+                store.rename_terminal(terminal_id, "Renamed Terminal".into(), cx);
-+            });
-+        });
-+
-+        cx.update(|cx| {
-+            let store = TerminalThreadMetadataStore::global(cx);
-+            let metadata = store
-+                .read(cx)
-+                .entry(terminal_id)
-+                .expect("renamed terminal metadata should exist");
-+            assert_eq!(metadata.custom_title.as_deref(), Some("Renamed Terminal"));
-+            assert_eq!(metadata.display_title().as_ref(), "⠋ Renamed Terminal");
-+        });
-+
-+        cx.update(|cx| {
-+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-+                store.rename_terminal(terminal_id, "Dev Server".into(), cx);
-+            });
-+            let store = TerminalThreadMetadataStore::global(cx);
-+            let metadata = store
-+                .read(cx)
-+                .entry(terminal_id)
-+                .expect("renamed terminal metadata should exist");
-+            assert_eq!(metadata.custom_title, None);
-+            assert_eq!(metadata.display_title().as_ref(), "⠋ Dev Server");
-+        });
-+    }
-+
-+    #[gpui::test]
-+    async fn test_change_worktree_paths_skips_unchanged_terminals(cx: &mut TestAppContext) {
-+        init_test(cx);
-+        let store = cx.update(|cx| TerminalThreadMetadataStore::global(cx));
-+        let folder_paths = PathList::new(&[Path::new("/projects/checkout")]);
-+        let metadata = metadata(
-+            "Dev Server",
-+            WorktreePaths::from_folder_paths(&folder_paths),
-+        );
-+        let terminal_id = metadata.terminal_id;
-+        store.update(cx, |store, cx| store.save(metadata, cx));
-+        cx.run_until_parked();
-+
-+        let notification_count = Rc::new(Cell::new(0));
-+        let _subscription = cx.update(|cx| {
-+            let notification_count = notification_count.clone();
-+            cx.observe(&store, move |_, _| {
-+                notification_count.set(notification_count.get() + 1);
-+            })
-+        });
-+        let mut main_paths = Vec::new();
-+        for _ in 0..2 {
-+            store.update(cx, |store, cx| {
-+                store.change_worktree_paths(
-+                    &folder_paths,
-+                    None,
-+                    |paths| {
-+                        paths.add_path(
-+                            Path::new("/projects/source"),
-+                            Path::new("/projects/checkout"),
-+                        )
-+                    },
-+                    cx,
-+                );
-+            });
-+            cx.run_until_parked();
-+            main_paths.push(store.read_with(cx, |store, _| {
-+                store
-+                    .entry(terminal_id)
-+                    .map(|terminal| terminal.main_worktree_paths().paths().to_vec())
-+            }));
-+        }
-+
-+        assert_eq!(
-+            (main_paths, notification_count.get()),
-+            (vec![Some(vec![PathBuf::from("/projects/source")]); 2], 1)
-+        );
-+    }
-+
-+    #[gpui::test]
-+    async fn test_change_worktree_paths_reindexes_terminal_metadata(cx: &mut TestAppContext) {
-+        init_test(cx);
-+
-+        let old_main_paths = PathList::new(&[Path::new("/repo")]);
-+        let old_folder_paths = PathList::new(&[Path::new("/repo-feature")]);
-+        let new_main_path = Path::new("/repo");
-+        let new_folder_path = Path::new("/repo-feature-renamed");
-+        let new_folder_paths = PathList::new(&[new_folder_path]);
-+        let metadata = metadata(
-+            "Dev Server",
-+            WorktreePaths::from_path_lists(old_main_paths.clone(), old_folder_paths.clone())
-+                .unwrap(),
-+        );
-+        let terminal_id = metadata.terminal_id;
-+
-+        cx.update(|cx| {
-+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-+                store.save(metadata, cx);
-+            });
-+        });
-+
-+        cx.update(|cx| {
-+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-+                store.change_worktree_paths(
-+                    &old_folder_paths,
-+                    None,
-+                    |paths| {
-+                        paths.add_path(new_main_path, new_folder_path);
-                         paths.remove_folder_path(Path::new("/repo-feature"));
-                     },
-                     cx,
+     #[test]
+     fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
+         assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
 @@ -856,4 +2779,1053 @@ mod tests {
              );
          });
@@ -4649,18 +4384,14 @@ index 4c9d083284..f078eb75af 100644
                      ))
                  })??
                  .await?;
-@@ -287,95 +971,804 @@ impl Project {
+@@ -287,7 +971,697 @@ impl Project {
          cwd: Option<PathBuf>,
          cx: &mut Context<Self>,
      ) -> Task<Result<Entity<Terminal>>> {
 -        self.create_terminal_shell_internal(cwd, false, cx)
 +        self.create_terminal_shell_internal(cwd, false, None, PtyStartup::default(), TerminalMode::interactive(), cx)
-     }
- 
--    /// Creates a local terminal even if the project is remote.
--    /// In remote projects: opens in Zed's launch directory (bypasses SSH).
--    /// In local projects: opens in the project directory (same as regular terminals).
--    pub fn create_local_terminal(
++    }
++
 +    /// Creates a terminal whose shell lives in the shpool session `session_name`
 +    /// on the host the shell runs on, so the shell outlives the terminal, the
 +    /// SSH connection and Zed itself. Reattaches when the session exists.
@@ -4669,30 +4400,17 @@ index 4c9d083284..f078eb75af 100644
 +    /// restores the session's screen at the size the terminal opens with.
 +    #[cfg(any(test, feature = "test-support"))]
 +    pub fn create_persistent_terminal_shell(
-         &mut self,
++        &mut self,
 +        cwd: Option<PathBuf>,
 +        session_name: String,
 +        bounds: Option<TerminalBounds>,
-         cx: &mut Context<Self>,
--    ) -> Task<Result<Entity<Terminal>>> {
--        let working_directory = if self.remote_client.is_some() {
--            // Remote project: don't use remote paths, let shell use Zed's cwd
--            None
--        } else {
--            // Local project: use project directory like normal terminals
--            self.active_project_directory(cx).map(|p| p.to_path_buf())
--        };
--        self.create_terminal_shell_internal(working_directory, true, cx)
++        cx: &mut Context<Self>,
 +    ) -> Task<Result<PersistentTerminal>> {
 +        self.create_persistent_terminal_shell_in_context(
 +            cwd, session_name, bounds, None, false, cx,
 +        )
-     }
- 
--    /// Internal method for creating terminal shells.
--    /// If force_local is true, creates a local terminal even if the project has a remote client.
--    /// This allows "breaking out" to a local shell in remote projects.
--    fn create_terminal_shell_internal(
++    }
++
 +    pub fn persistent_terminal_context(&self, session_name: &str) -> Option<&ShpoolSessionContext> {
 +        self.terminals.session_contexts.get(session_name)
 +    }
@@ -4710,30 +4428,19 @@ index 4c9d083284..f078eb75af 100644
 +
 +    #[cfg(any(test, feature = "test-support"))]
 +    pub fn create_persistent_terminal_shell_in_context(
-         &mut self,
-         cwd: Option<PathBuf>,
--        force_local: bool,
++        &mut self,
++        cwd: Option<PathBuf>,
 +        session_name: String,
 +        bounds: Option<TerminalBounds>,
 +        context: Option<ShpoolSessionContext>,
 +        restoring_existing: bool,
-         cx: &mut Context<Self>,
--    ) -> Task<Result<Entity<Terminal>>> {
--        let path = cwd.map(|p| Arc::from(&*p));
--        let is_via_remote = !force_local && self.remote_client.is_some();
++        cx: &mut Context<Self>,
 +    ) -> Task<Result<PersistentTerminal>> {
 +        self.create_persistent_terminal_shell_inner(
 +            cwd, session_name, bounds, context, restoring_existing, false, cx,
 +        )
 +    }
- 
--        let mut settings_location = None;
--        if let Some(path) = path.as_ref()
--            && let Some((worktree, _)) = self.find_worktree(path, cx)
--        {
--            settings_location = Some(SettingsLocation {
--                worktree_id: worktree.read(cx).id(),
--                path: RelPath::empty(),
++
 +    pub fn probe_persistent_terminal_shpool(
 +        &mut self,
 +        cwd: Option<PathBuf>,
@@ -4751,52 +4458,11 @@ index 4c9d083284..f078eb75af 100644
 +                    probe.program = context.program;
 +                }
 +                Ok(probe)
-             });
-         }
--        let settings = TerminalSettings::get(settings_location, cx).clone();
--        let detect_venv = settings.detect_venv.as_option().is_some();
--        let local_path = if is_via_remote { None } else { path.clone() };
++            });
++        }
 +        probe
 +    }
- 
--        // See create_terminal_task: scope the toolchain lookup to the
--        // worktree the terminal is opened in, not the active editor's
--        // worktree or other visible worktrees.
--        let project_path_contexts: Vec<ProjectPath> = path
--            .as_ref()
--            .and_then(|p| self.find_worktree(p, cx))
--            .map(|(worktree, relative_path)| ProjectPath {
--                worktree_id: worktree.read(cx).id(),
--                path: relative_path,
--            })
--            .into_iter()
--            .collect();
--        let toolchains = project_path_contexts
--            .into_iter()
--            .filter(|_| detect_venv)
--            .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
--            .collect::<Vec<_>>();
--        let remote_client = if force_local {
--            None
--        } else {
--            self.remote_client.clone()
--        };
--        let remote_shell_request = remote_client.as_ref().map(|remote_client| {
--            remote_client
--                .read(cx)
--                .proto_client()
--                .request(proto::GetTerminalShell {
--                    project_id: proto::REMOTE_SERVER_PROJECT_ID,
--                    worktree_id: settings_location
--                        .map(|settings_location| settings_location.worktree_id.to_proto()),
--                })
--        });
--        let shell = match &remote_client {
--            Some(remote_client) => remote_client
--                .read(cx)
--                .shell()
--                .unwrap_or_else(get_default_system_shell),
--            None => settings.shell.program(),
++
 +    /// Starts exactly one physical generation. The caller must persist its
 +    /// unique name first and retain it if the acknowledgement is lost.
 +    pub fn create_shpool_terminal_generation(
@@ -4829,10 +4495,7 @@ index 4c9d083284..f078eb75af 100644
 +            reattaching: false,
 +            stub_on_create: false,
 +            background: true,
-         };
--        let env_shell = match &remote_client {
--            Some(_) => shell.clone(),
--            None => get_system_shell(),
++        };
 +        let executor = cx.background_executor().clone();
 +        #[cfg(any(test, feature = "test-support"))]
 +        if let Some(fake) = &self.fake_shpool {
@@ -4883,8 +4546,7 @@ index 4c9d083284..f078eb75af 100644
 +            session_owned_shell: true,
 +            spawn_gate: Some(dispatch.gate()),
 +            ..Default::default()
-         };
--
++        };
 +        let creator = self.create_terminal_shell_internal(
 +            cwd, false, Some(command), startup, TerminalMode::interactive_with_completion(tx), cx,
 +        );
@@ -5418,22 +5080,14 @@ index 4c9d083284..f078eb75af 100644
 +            let output = command.output().await?;
 +            parse_shpool_probe_output(&output)
 +        })
-+    }
-+
-+    /// Creates a local terminal even if the project is remote.
-+    /// In remote projects: opens in Zed's launch directory (bypasses SSH).
-+    /// In local projects: opens in the project directory (same as regular terminals).
-+    pub fn create_local_terminal(
-+        &mut self,
-+        cx: &mut Context<Self>,
-+    ) -> Task<Result<Entity<Terminal>>> {
-+        let working_directory = if self.remote_client.is_some() {
-+            // Remote project: don't use remote paths, let shell use Zed's cwd
-+            None
-+        } else {
-+            // Local project: use project directory like normal terminals
-+            self.active_project_directory(cx).map(|p| p.to_path_buf())
-+        };
+     }
+ 
+     /// Creates a local terminal even if the project is remote.
+@@ -304,33 +1678,50 @@ impl Project {
+             // Local project: use project directory like normal terminals
+             self.active_project_directory(cx).map(|p| p.to_path_buf())
+         };
+-        self.create_terminal_shell_internal(working_directory, true, cx)
 +        self.create_terminal_shell_internal(
 +            working_directory,
 +            true,
@@ -5442,9 +5096,9 @@ index 4c9d083284..f078eb75af 100644
 +            TerminalMode::interactive(),
 +            cx,
 +        )
-+    }
-+
-+    /// Internal method for creating terminal shells.
+     }
+ 
+     /// Internal method for creating terminal shells.
 +    fn terminal_settings_location(
 +        &self,
 +        cwd: Option<&Path>,
@@ -5457,77 +5111,53 @@ index 4c9d083284..f078eb75af 100644
 +        })
 +    }
 +
-+    /// If force_local is true, creates a local terminal even if the project has a remote client.
-+    /// This allows "breaking out" to a local shell in remote projects.
+     /// If force_local is true, creates a local terminal even if the project has a remote client.
+     /// This allows "breaking out" to a local shell in remote projects.
 +    /// `command` replaces the configured shell.
-+    fn create_terminal_shell_internal(
-+        &mut self,
-+        cwd: Option<PathBuf>,
-+        force_local: bool,
+     fn create_terminal_shell_internal(
+         &mut self,
+         cwd: Option<PathBuf>,
+         force_local: bool,
 +        command: Option<ShellCommand>,
 +        pty_startup: PtyStartup,
 +        mode: TerminalMode,
-+        cx: &mut Context<Self>,
-+    ) -> Task<Result<Entity<Terminal>>> {
-+        let path = cwd.map(|p| Arc::from(&*p));
-+        let is_via_remote = !force_local && self.remote_client.is_some();
-+
+         cx: &mut Context<Self>,
+     ) -> Task<Result<Entity<Terminal>>> {
+         let path = cwd.map(|p| Arc::from(&*p));
+         let is_via_remote = !force_local && self.remote_client.is_some();
+ 
+-        let mut settings_location = None;
+-        if let Some(path) = path.as_ref()
+-            && let Some((worktree, _)) = self.find_worktree(path, cx)
+-        {
+-            settings_location = Some(SettingsLocation {
+-                worktree_id: worktree.read(cx).id(),
+-                path: RelPath::empty(),
+-            });
+-        }
 +        let settings_location = self.terminal_settings_location(path.as_deref(), cx);
-+        let settings = TerminalSettings::get(settings_location, cx).clone();
-+        let detect_venv = settings.detect_venv.as_option().is_some();
+         let settings = TerminalSettings::get(settings_location, cx).clone();
+         let detect_venv = settings.detect_venv.as_option().is_some();
+-        let local_path = if is_via_remote { None } else { path.clone() };
 +        // The client runs independently of the daemon's shell directory.
 +        let client_path = path.clone().filter(|_| command.is_none());
 +        let local_path = if is_via_remote { None } else { client_path.clone() };
-+
-+        // See create_terminal_task: scope the toolchain lookup to the
-+        // worktree the terminal is opened in, not the active editor's
-+        // worktree or other visible worktrees.
-+        let project_path_contexts: Vec<ProjectPath> = path
-+            .as_ref()
-+            .and_then(|p| self.find_worktree(p, cx))
-+            .map(|(worktree, relative_path)| ProjectPath {
-+                worktree_id: worktree.read(cx).id(),
-+                path: relative_path,
-+            })
-+            .into_iter()
-+            .collect();
+ 
+         // See create_terminal_task: scope the toolchain lookup to the
+         // worktree the terminal is opened in, not the active editor's
+@@ -344,9 +1735,11 @@ impl Project {
+             })
+             .into_iter()
+             .collect();
 +        // An activation script is typed into the shell, while the shell that
 +        // `command` starts, e.g. a reattached shpool session, may already run a program.
-+        let toolchains = project_path_contexts
-+            .into_iter()
+         let toolchains = project_path_contexts
+             .into_iter()
+-            .filter(|_| detect_venv)
 +            .filter(|_| detect_venv && command.is_none())
-+            .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
-+            .collect::<Vec<_>>();
-+        let remote_client = if force_local {
-+            None
-+        } else {
-+            self.remote_client.clone()
-+        };
-+        let remote_shell_request = remote_client.as_ref().map(|remote_client| {
-+            remote_client
-+                .read(cx)
-+                .proto_client()
-+                .request(proto::GetTerminalShell {
-+                    project_id: proto::REMOTE_SERVER_PROJECT_ID,
-+                    worktree_id: settings_location
-+                        .map(|settings_location| settings_location.worktree_id.to_proto()),
-+                })
-+        });
-+        let shell = match &remote_client {
-+            Some(remote_client) => remote_client
-+                .read(cx)
-+                .shell()
-+                .unwrap_or_else(get_default_system_shell),
-+            None => settings.shell.program(),
-+        };
-+        let env_shell = match &remote_client {
-+            Some(_) => shell.clone(),
-+            None => get_system_shell(),
-+        };
-+
-         let path_style = self.path_style(cx);
- 
-         // Prepare a task for resolving the environment
+             .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
+             .collect::<Vec<_>>();
+         let remote_client = if force_local {
 @@ -400,6 +1793,18 @@ impl Project {
              } else {
                  None
@@ -5609,16 +5239,14 @@ index 4c9d083284..f078eb75af 100644
  
                  this.terminals
                      .local_handles
-@@ -550,26 +1976,74 @@ impl Project {
+@@ -550,6 +1976,116 @@ impl Project {
          TerminalSettings::get(settings_location, cx)
      }
  
--    pub fn exec_in_shell(
 +    /// A captured daemon locator must not be reinterpreted through current
 +    /// project roots, shell settings, PATH, HOME or XDG_RUNTIME_DIR.
 +    fn exec_shpool_context_script(
-         &self,
--        command: String,
++        &self,
 +        script: String,
 +        cx: &mut Context<Self>,
 +    ) -> Task<Result<smol::process::Command>> {
@@ -5649,9 +5277,9 @@ index 4c9d083284..f078eb75af 100644
 +    pub fn exec_script_in_sh(
 +        &self,
 +        script: String,
-         cx: &mut Context<Self>,
-     ) -> Task<Result<smol::process::Command>> {
-         let path = self.first_project_directory(cx);
++        cx: &mut Context<Self>,
++    ) -> Task<Result<smol::process::Command>> {
++        let path = self.first_project_directory(cx);
 +        self.exec_script_in_sh_at(script, path, cx)
 +    }
 +
@@ -5675,77 +5303,14 @@ index 4c9d083284..f078eb75af 100644
 +            return Task::ready(Err(anyhow::anyhow!("POSIX sh is not supported on Windows")));
 +        }
 +
-         let remote_client = self.remote_client.clone();
-         let settings = self.terminal_settings(&path, cx).clone();
--        let shell = remote_client
--            .as_ref()
--            .and_then(|remote_client| remote_client.read(cx).shell())
--            .map(Shell::Program)
--            .unwrap_or(Shell::System);
--        let is_windows = self.path_style(cx).is_windows();
--        let builder = ShellBuilder::new(&shell, is_windows).non_interactive();
--        let (command, args) = builder.build(Some(command), &Vec::new());
-+        let program = "/bin/sh".to_string();
-+        let args = vec!["-c".to_string(), script];
- 
-         let env_task = self.resolve_directory_environment(
--            &shell.program(),
--            path.as_ref().map(|p| Arc::from(&**p)),
-+            &program,
-+            path.as_ref().map(|path| Arc::from(&**path)),
-             remote_client.clone(),
-             cx,
-         );
-@@ -582,7 +2056,7 @@ impl Project {
-                 match remote_client {
-                     Some(remote_client) => {
-                         let command_template = remote_client.read(cx).build_command(
--                            Some(command),
-+                            Some(program),
-                             &args,
-                             &env,
-                             None,
-@@ -595,10 +2069,10 @@ impl Project {
-                         Ok(command)
-                     }
-                     None => {
--                        let mut command = new_std_command(command);
-+                        let mut command = new_std_command(program);
-                         command.args(args);
-                         command.envs(env);
--                        if let Some(path) = path {
-+                        if let Some(path) = path.filter(|_| use_local_cwd) {
-                             command.current_dir(path);
-                         }
-                         Ok(command)
-@@ -612,11 +2086,73 @@ impl Project {
-         })
-     }
- 
--    fn resolve_directory_environment(
-+    pub fn exec_in_shell(
-         &self,
--        shell: &str,
--        path: Option<Arc<Path>>,
--        remote_client: Option<Entity<RemoteClient>>,
-+        command: String,
-+        cx: &mut Context<Self>,
-+    ) -> Task<Result<smol::process::Command>> {
-+        let path = self.first_project_directory(cx);
 +        let remote_client = self.remote_client.clone();
 +        let settings = self.terminal_settings(&path, cx).clone();
-+        let shell = remote_client
-+            .as_ref()
-+            .and_then(|remote_client| remote_client.read(cx).shell())
-+            .map(Shell::Program)
-+            .unwrap_or(Shell::System);
-+        let is_windows = self.path_style(cx).is_windows();
-+        let builder = ShellBuilder::new(&shell, is_windows).non_interactive();
-+        let (command, args) = builder.build(Some(command), &Vec::new());
++        let program = "/bin/sh".to_string();
++        let args = vec!["-c".to_string(), script];
 +
 +        let env_task = self.resolve_directory_environment(
-+            &shell.program(),
-+            path.as_ref().map(|p| Arc::from(&**p)),
++            &program,
++            path.as_ref().map(|path| Arc::from(&**path)),
 +            remote_client.clone(),
 +            cx,
 +        );
@@ -5758,7 +5323,7 @@ index 4c9d083284..f078eb75af 100644
 +                match remote_client {
 +                    Some(remote_client) => {
 +                        let command_template = remote_client.read(cx).build_command(
-+                            Some(command),
++                            Some(program),
 +                            &args,
 +                            &env,
 +                            None,
@@ -5771,10 +5336,10 @@ index 4c9d083284..f078eb75af 100644
 +                        Ok(command)
 +                    }
 +                    None => {
-+                        let mut command = new_std_command(command);
++                        let mut command = new_std_command(program);
 +                        command.args(args);
 +                        command.envs(env);
-+                        if let Some(path) = path {
++                        if let Some(path) = path.filter(|_| use_local_cwd) {
 +                            command.current_dir(path);
 +                        }
 +                        Ok(command)
@@ -5788,14 +5353,9 @@ index 4c9d083284..f078eb75af 100644
 +        })
 +    }
 +
-+    fn resolve_directory_environment(
-+        &self,
-+        shell: &str,
-+        path: Option<Arc<Path>>,
-+        remote_client: Option<Entity<RemoteClient>>,
-         cx: &mut App,
-     ) -> Shared<Task<Option<HashMap<String, String>>>> {
-         if let Some(path) = &path {
+     pub fn exec_in_shell(
+         &self,
+         command: String,
 @@ -743,9 +2279,78 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
  #[cfg(test)]
  mod tests {
