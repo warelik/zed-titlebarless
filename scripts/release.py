@@ -427,6 +427,27 @@ def assemble_application(app, upstream, patches):
     return run("git", "rev-parse", "HEAD", cwd=app)
 
 
+def source_has_test_function(app, crate, test):
+    root = app / "crates" / crate
+    if not root.is_dir():
+        return False
+    for path in root.rglob("*.rs"):
+        if any(match.group(1) == test for match in TEST_FUNCTION.finditer(
+                path.read_text(encoding="utf-8"))):
+            return True
+    return False
+
+
+def local_gate_cargo_selection(packages):
+    packages = sorted(set(packages) | {"zed"})
+    selection = ["--lib"] if any(package != "zed" for package in packages) else []
+    for package in packages:
+        if package == "zed":
+            selection.extend(("--bin", "zed"))
+        selection.extend(("-p", package))
+    return selection
+
+
 def local_gate(workdir):
     """Reproduce the CI source assembly and the Linux compile gate before any push."""
     upstream = os.environ.get("UPSTREAM_SHA", "")
@@ -443,21 +464,14 @@ def local_gate(workdir):
     tree = run("git", "rev-parse", "HEAD^{tree}", cwd=app)
     misses = []
     for crate, test in manifest_cases(manifest):
-        try:
-            subprocess.run(["git", "grep", "-qE", rf"fn {test}\b", "--", f"crates/{crate}/"],
-                           cwd=app, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except subprocess.CalledProcessError:
+        if not source_has_test_function(app, crate, test):
             misses.append(f"{crate}::{test}")
     if misses:
         raise ValueError("Manifest selectors missing from assembled source: " + ", ".join(misses))
     env = os.environ.copy()
     diff = capture(["git", "diff", "--no-ext-diff", "--unified=3", upstream, "HEAD", "--", "crates"], cwd=app, env=env)
-    packages = sorted({package for package, _ in manifest_cases(manifest) | added_cases(diff)})
-    selection = (["--lib"] if any(package != "zed" for package in packages) else [])
-    for package in packages:
-        if package == "zed":
-            selection.extend(("--bin", "zed"))
-        selection.extend(("-p", package))
+    packages = {package for package, _ in manifest_cases(manifest) | added_cases(diff)}
+    selection = local_gate_cargo_selection(packages)
     cargo_config = workdir / ".cargo"
     cargo_config.mkdir()
     shutil.copy2(app / ".cargo/ci-config.toml", cargo_config / "config.toml")

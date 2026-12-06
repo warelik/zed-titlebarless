@@ -317,6 +317,24 @@ class ApplicationRegressionExtractorTests(unittest.TestCase):
             manifest["regression_cases"] = [["a", "y"], ["b", "x"], ["demo", "test_new"]]
             self.assertEqual(release.local_manifest_problems([patch_path], manifest), [])
 
+    def test_local_gate_always_selects_zed_binary(self):
+        self.assertEqual(
+            release.local_gate_cargo_selection({"workspace"}),
+            ["--lib", "-p", "workspace", "--bin", "zed", "-p", "zed"],
+        )
+
+    def test_local_gate_selector_requires_test_attribute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "crates/demo/src"
+            root.mkdir(parents=True)
+            source = root / "lib.rs"
+            source.write_text("fn test_helper() {}\n// fn test_commented() {}\n")
+            app = Path(directory)
+            self.assertFalse(release.source_has_test_function(app, "demo", "test_helper"))
+            self.assertFalse(release.source_has_test_function(app, "demo", "test_commented"))
+            source.write_text("#[test]\nfn test_real() {}\n")
+            self.assertTrue(release.source_has_test_function(app, "demo", "test_real"))
+
     def test_baseline_manifest_preserves_nonprefixed_cases_and_metadata(self):
         manifest = json.loads((Path(__file__).parents[1] / "patches/source.json").read_text())
         self.assertEqual(manifest["baseline_tag"], "v1.24.2")
