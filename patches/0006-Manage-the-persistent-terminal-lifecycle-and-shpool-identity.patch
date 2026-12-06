@@ -70,7 +70,7 @@ index 88b2d43583..403b20fb7f 100644
  
          panel.update_in(&mut cx, |panel, window, cx| {
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index a6b11a0a73..90047da5df 100644
+index a6b11a0a73..e180b7f113 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
 @@ -10,22 +10,52 @@ use db::{
@@ -139,7 +139,7 @@ index a6b11a0a73..90047da5df 100644
  }
  
  impl TerminalThreadMetadata {
-@@ -164,24 +195,77 @@ pub struct TerminalThreadMetadataStore {
+@@ -164,24 +195,81 @@ pub struct TerminalThreadMetadataStore {
      terminals_by_main_paths: HashMap<PathList, HashSet<TerminalId>>,
      reload_task: Option<Shared<Task<()>>>,
      is_loaded: bool,
@@ -182,6 +182,10 @@ index a6b11a0a73..90047da5df 100644
  enum DbOperation {
      Upsert(TerminalThreadMetadata),
      Delete(TerminalId),
++    ForgetUnlocated {
++        terminal_id: TerminalId,
++        result: oneshot::Sender<anyhow::Result<()>>,
++    },
 +    MarkLegacyUnresolved {
 +        terminal_id: TerminalId,
 +        result: oneshot::Sender<anyhow::Result<()>>,
@@ -226,7 +230,7 @@ index a6b11a0a73..90047da5df 100644
  
  impl TerminalThreadMetadataStore {
      #[cfg(not(any(test, feature = "test-support")))]
-@@ -216,10 +300,50 @@ impl TerminalThreadMetadataStore {
+@@ -216,10 +304,50 @@ impl TerminalThreadMetadataStore {
          self.terminals.get(&terminal_id)
      }
  
@@ -277,7 +281,7 @@ index a6b11a0a73..90047da5df 100644
      pub fn reload_task(&self) -> Shared<Task<()>> {
          self.reload_task
              .clone()
-@@ -230,6 +354,11 @@ impl TerminalThreadMetadataStore {
+@@ -230,6 +358,11 @@ impl TerminalThreadMetadataStore {
          self.is_loaded
      }
  
@@ -289,7 +293,7 @@ index a6b11a0a73..90047da5df 100644
      pub fn entries_for_path<'a>(
          &'a self,
          path_list: &PathList,
-@@ -241,8 +370,10 @@ impl TerminalThreadMetadataStore {
+@@ -241,8 +374,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -302,7 +306,7 @@ index a6b11a0a73..90047da5df 100644
              })
      }
  
-@@ -257,11 +388,14 @@ impl TerminalThreadMetadataStore {
+@@ -257,11 +392,14 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter_map(|id| self.terminals.get(id))
              .filter(move |terminal| {
@@ -319,7 +323,7 @@ index a6b11a0a73..90047da5df 100644
      pub fn path_is_referenced_by_terminal(
          &self,
          terminal_id: Option<TerminalId>,
-@@ -270,8 +404,10 @@ impl TerminalThreadMetadataStore {
+@@ -270,8 +408,10 @@ impl TerminalThreadMetadataStore {
      ) -> bool {
          self.entries().any(|terminal| {
              Some(terminal.terminal_id) != terminal_id
@@ -332,7 +336,7 @@ index a6b11a0a73..90047da5df 100644
                  && terminal
                      .folder_paths()
                      .paths()
-@@ -281,16 +417,457 @@ impl TerminalThreadMetadataStore {
+@@ -281,16 +421,492 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn save(&mut self, metadata: TerminalThreadMetadata, cx: &mut Context<Self>) {
@@ -769,13 +773,48 @@ index a6b11a0a73..90047da5df 100644
 +        &mut self,
 +        terminal_id: TerminalId,
 +        cx: &mut Context<Self>,
-+    ) -> bool {
-+        if !self.can_forget_unlocated_terminal(terminal_id) {
-+            return false;
++    ) -> Task<anyhow::Result<bool>> {
++        if !self.can_forget_unlocated_terminal(terminal_id)
++            || !self.begin_intentional_close(terminal_id)
++        {
++            return Task::ready(Ok(false));
 +        }
-+        self.intentionally_closed_terminal_ids.insert(terminal_id);
-+        self.delete(terminal_id, cx);
-+        true
++        let (result, rx) = oneshot::channel();
++        if self
++            .pending_terminal_ops_tx
++            .try_send(DbOperation::ForgetUnlocated {
++                terminal_id,
++                result,
++            })
++            .is_err()
++        {
++            self.closing_terminal_ids.remove(&terminal_id);
++            return Task::ready(Err(anyhow::anyhow!("terminal metadata writer stopped")));
++        }
++
++        // The store must settle the intent even if the caller drops its receipt.
++        let store = cx.entity();
++        let (done, completion) = oneshot::channel();
++        cx.spawn(async move |_, cx| {
++            let receipt = rx
++                .await
++                .context("terminal metadata writer stopped")
++                .and_then(|result| result);
++            store.update(cx, |store, cx| {
++                store.closing_terminal_ids.remove(&terminal_id);
++                if receipt.is_ok() {
++                    store.intentionally_closed_terminal_ids.insert(terminal_id);
++                    store.legacy_unresolved_terminal_ids.remove(&terminal_id);
++                    store.remove_cached_metadata(terminal_id);
++                }
++                cx.notify();
++            });
++            let _ = done.send(receipt.map(|()| true));
++        })
++        .detach();
++        cx.background_spawn(async move {
++            completion.await.context("terminal forget did not complete")?
++        })
 +    }
 +
      pub fn rename_terminal(
@@ -790,7 +829,7 @@ index a6b11a0a73..90047da5df 100644
          let Some(mut metadata) = self.entry(terminal_id).cloned() else {
              return;
          };
-@@ -318,8 +895,10 @@ impl TerminalThreadMetadataStore {
+@@ -318,8 +934,10 @@ impl TerminalThreadMetadataStore {
              .flatten()
              .filter(|id| {
                  self.terminals.get(id).is_some_and(|terminal| {
@@ -803,7 +842,7 @@ index a6b11a0a73..90047da5df 100644
                  })
              })
              .copied()
-@@ -327,7 +906,9 @@ impl TerminalThreadMetadataStore {
+@@ -327,7 +945,9 @@ impl TerminalThreadMetadataStore {
  
          let mut changed = false;
          for terminal_id in terminal_ids {
@@ -814,7 +853,7 @@ index a6b11a0a73..90047da5df 100644
                  let worktree_paths = terminal.worktree_paths.clone();
                  mutate(&mut terminal.worktree_paths);
                  if terminal.worktree_paths == worktree_paths {
-@@ -343,8 +924,129 @@ impl TerminalThreadMetadataStore {
+@@ -343,8 +963,129 @@ impl TerminalThreadMetadataStore {
          }
      }
  
@@ -945,7 +984,7 @@ index a6b11a0a73..90047da5df 100644
              if existing.folder_paths() != metadata.folder_paths()
                  && let Some(ids) = self.terminals_by_paths.get_mut(existing.folder_paths())
              {
-@@ -384,6 +1086,23 @@ impl TerminalThreadMetadataStore {
+@@ -384,6 +1125,23 @@ impl TerminalThreadMetadataStore {
      }
  
      pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
@@ -969,7 +1008,7 @@ index a6b11a0a73..90047da5df 100644
          if let Some(terminal) = self.terminals.remove(&terminal_id) {
              if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                  ids.remove(&terminal_id);
-@@ -396,10 +1115,6 @@ impl TerminalThreadMetadataStore {
+@@ -396,10 +1154,6 @@ impl TerminalThreadMetadataStore {
                  ids.remove(&terminal_id);
              }
          }
@@ -980,7 +1019,7 @@ index a6b11a0a73..90047da5df 100644
      }
  
      fn new(db: TerminalThreadMetadataDb, cx: &mut Context<Self>) -> Self {
-@@ -412,17 +1127,81 @@ impl TerminalThreadMetadataStore {
+@@ -412,17 +1166,87 @@ impl TerminalThreadMetadataStore {
                      while let Ok(update) = rx.try_recv() {
                          updates.push(update);
                      }
@@ -998,7 +1037,9 @@ index a6b11a0a73..90047da5df 100644
 -                                db.delete(terminal_id).await.log_err();
 +                                pending.insert(terminal_id, None);
 +                                continue;
-+                            }
+                             }
+-                        }
+-                    }
 +                            operation => operation,
 +                        };
 +                        Self::flush_metadata(&db, &mut pending).await;
@@ -1025,7 +1066,7 @@ index a6b11a0a73..90047da5df 100644
 +                                let _ = result.send(
 +                                    db.acknowledge_shpool_session(logical_id, physical_id).await,
 +                                );
-                             }
++                            }
 +                            DbOperation::Forget {
 +                                logical_id,
 +                                physical_id,
@@ -1047,6 +1088,12 @@ index a6b11a0a73..90047da5df 100644
 +                                        .await,
 +                                );
 +                            }
++                            DbOperation::ForgetUnlocated {
++                                terminal_id,
++                                result,
++                            } => {
++                                let _ = result.send(db.forget_unlocated_terminal(terminal_id).await);
++                            }
 +                            DbOperation::MarkLegacyUnresolved {
 +                                terminal_id,
 +                                result,
@@ -1060,13 +1107,13 @@ index a6b11a0a73..90047da5df 100644
 +                                let _ = result.send(db.clear_legacy_unresolved(terminal_id).await);
 +                            }
 +                            DbOperation::Upsert(_) | DbOperation::Delete(_) => unreachable!(),
-                         }
-                     }
++                        }
++                    }
 +                    Self::flush_metadata(&db, &mut pending).await;
                  }
              }
          });
-@@ -432,8 +1211,17 @@ impl TerminalThreadMetadataStore {
+@@ -432,8 +1256,17 @@ impl TerminalThreadMetadataStore {
              terminals: HashMap::default(),
              terminals_by_paths: HashMap::default(),
              terminals_by_main_paths: HashMap::default(),
@@ -1084,7 +1131,7 @@ index a6b11a0a73..90047da5df 100644
              pending_terminal_ops_tx: tx,
              _db_operations_task,
          };
-@@ -441,15 +1229,17 @@ impl TerminalThreadMetadataStore {
+@@ -441,15 +1274,17 @@ impl TerminalThreadMetadataStore {
          this
      }
  
@@ -1109,7 +1156,7 @@ index a6b11a0a73..90047da5df 100644
      }
  
      fn reload(&mut self, cx: &mut Context<Self>) {
-@@ -458,24 +1248,69 @@ impl TerminalThreadMetadataStore {
+@@ -458,24 +1293,69 @@ impl TerminalThreadMetadataStore {
              cx.spawn(async move |this, cx| {
                  let rows = cx
                      .background_spawn(async move {
@@ -1138,8 +1185,6 @@ index a6b11a0a73..90047da5df 100644
 -                    this.terminals_by_paths.clear();
 -                    this.terminals_by_main_paths.clear();
 -
--                    for row in rows {
--                        this.cache_terminal_metadata(row);
 +                    let (rows, reservations, legacy_unresolved) = match rows {
 +                        Ok((metadata, mut reservations, legacy_unresolved)) => {
 +                            this.is_loaded = true;
@@ -1179,7 +1224,8 @@ index a6b11a0a73..90047da5df 100644
 +                            .or_default()
 +                            .push(reservation);
 +                    }
-+                    for row in rows {
+                     for row in rows {
+-                        this.cache_terminal_metadata(row);
 +                        if !this.deleted_terminal_ids.contains(&row.terminal_id)
 +                            && !this.terminals.contains_key(&row.terminal_id)
 +                        {
@@ -1192,7 +1238,7 @@ index a6b11a0a73..90047da5df 100644
                      cx.notify();
                  })
                  .ok();
-@@ -487,24 +1322,79 @@ impl TerminalThreadMetadataStore {
+@@ -487,24 +1367,79 @@ impl TerminalThreadMetadataStore {
  
  struct TerminalThreadMetadataDb(ThreadSafeConnection);
  
@@ -1284,7 +1330,7 @@ index a6b11a0a73..90047da5df 100644
          sql!(
              ALTER TABLE sidebar_terminal_threads ADD COLUMN delta_clones TEXT;
          ),
-@@ -513,18 +1403,83 @@ impl Domain for TerminalThreadMetadataDb {
+@@ -513,18 +1448,83 @@ impl Domain for TerminalThreadMetadataDb {
  
  db::static_connection!(TerminalThreadMetadataDb, []);
  
@@ -1372,7 +1418,7 @@ index a6b11a0a73..90047da5df 100644
          let terminal_id = row.terminal_id.to_key_string();
          let title = row.title.to_string();
          let custom_title = row.custom_title.as_ref().map(ToString::to_string);
-@@ -546,29 +1501,42 @@ impl TerminalThreadMetadataDb {
+@@ -546,29 +1546,42 @@ impl TerminalThreadMetadataDb {
              } else {
                  (Some(main_serialized.paths), Some(main_serialized.order))
              };
@@ -1429,7 +1475,7 @@ index a6b11a0a73..90047da5df 100644
              let mut i = stmt.bind(&terminal_id, 1)?;
              i = stmt.bind(&title, i)?;
              i = stmt.bind(&custom_title, i)?;
-@@ -579,8 +1547,171 @@ impl TerminalThreadMetadataDb {
+@@ -579,8 +1592,191 @@ impl TerminalThreadMetadataDb {
              i = stmt.bind(&main_worktree_paths, i)?;
              i = stmt.bind(&main_worktree_paths_order, i)?;
              i = stmt.bind(&remote_connection, i)?;
@@ -1599,10 +1645,30 @@ index a6b11a0a73..90047da5df 100644
 +                }
 +                Ok(())
 +            })
++        })
++        .await
++    }
++
++    async fn forget_unlocated_terminal(&self, terminal_id: TerminalId) -> anyhow::Result<()> {
++        let terminal_id = terminal_id.to_key_string();
++        self.write(move |conn| {
++            conn.with_savepoint("forget_unlocated_terminal", || {
++                conn.exec_bound(
++                    "DELETE FROM sidebar_terminal_threads
++                     WHERE terminal_id = ?1 AND shpool_context IS NULL AND NOT EXISTS (
++                         SELECT 1 FROM sidebar_terminal_shpool_reservations WHERE terminal_id = ?1
++                     )",
++                )?(terminal_id.as_str())?;
++                let remaining = conn.select_row_bound::<_, String>(
++                    "SELECT terminal_id FROM sidebar_terminal_threads WHERE terminal_id = ?",
++                )?(terminal_id.as_str())?;
++                anyhow::ensure!(remaining.is_none(), "saved terminal record was not removed");
++                Ok(())
++            })
          })
          .await
      }
-@@ -590,7 +1721,9 @@ impl TerminalThreadMetadataDb {
+@@ -590,7 +1786,9 @@ impl TerminalThreadMetadataDb {
          self.write(move |conn| {
              let mut stmt = Statement::prepare(
                  conn,
@@ -1613,7 +1679,7 @@ index a6b11a0a73..90047da5df 100644
              )?;
              stmt.bind(&terminal_id, 1)?;
              stmt.exec()
-@@ -615,24 +1748,50 @@ impl Column for TerminalThreadMetadata {
+@@ -615,24 +1813,50 @@ impl Column for TerminalThreadMetadata {
              Column::column(statement, next)?;
          let (remote_connection_json, next): (Option<String>, i32) =
              Column::column(statement, next)?;
@@ -1671,7 +1737,7 @@ index a6b11a0a73..90047da5df 100644
                  terminal_id: TerminalId::from_key_string(&terminal_id)?,
                  title: SharedString::from(title),
                  custom_title: custom_title
-@@ -668,6 +1827,7 @@ mod tests {
+@@ -668,6 +1892,7 @@ mod tests {
      fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
          let now = Utc::now();
          TerminalThreadMetadata {
@@ -1679,7 +1745,7 @@ index a6b11a0a73..90047da5df 100644
              terminal_id: TerminalId::new(),
              title: SharedString::from(title.to_string()),
              custom_title: None,
-@@ -678,6 +1838,558 @@ mod tests {
+@@ -678,6 +1903,615 @@ mod tests {
          }
      }
  
@@ -1699,22 +1765,79 @@ index a6b11a0a73..90047da5df 100644
 +            })
 +            .await
 +            .unwrap();
-+        store.update(cx, |store, cx| {
++        store.read_with(cx, |store, _| {
++            assert_eq!(store.entry(legacy.terminal_id), Some(&legacy));
 +            assert!(store.has_legacy_unresolved(legacy.terminal_id));
-+            assert!(!store.forget_unlocated_terminal(located.terminal_id, cx));
-+            assert!(store.begin_intentional_close(legacy.terminal_id));
-+            assert!(!store.forget_unlocated_terminal(legacy.terminal_id, cx));
++        });
++        assert!(
++            !store
++                .update(cx, |store, cx| store.forget_unlocated_terminal(located.terminal_id, cx))
++                .await
++                .unwrap()
++        );
++        assert!(
++            !store
++                .update(cx, |store, cx| {
++                    assert!(store.begin_intentional_close(legacy.terminal_id));
++                    store.forget_unlocated_terminal(legacy.terminal_id, cx)
++                })
++                .await
++                .unwrap()
++        );
++        store.update(cx, |store, cx| {
 +            store.complete_intentional_close(legacy.terminal_id, false, cx);
-+            assert!(store.forget_unlocated_terminal(legacy.terminal_id, cx));
++        });
++
++        let db = store.read_with(cx, |store, _| store.db.clone());
++        db.write(|conn| {
++            conn.exec(
++                "CREATE TRIGGER block_forget_terminal BEFORE DELETE ON sidebar_terminal_threads
++                 BEGIN SELECT RAISE(ABORT, 'injected terminal delete failure'); END",
++            )?()
++        })
++        .await
++        .unwrap();
++        let error = store
++            .update(cx, |store, cx| {
++                let receipt = store.forget_unlocated_terminal(legacy.terminal_id, cx);
++                assert!(store.is_intentionally_closing(legacy.terminal_id));
++                assert_eq!(store.entry(legacy.terminal_id), Some(&legacy));
++                assert!(store.has_legacy_unresolved(legacy.terminal_id));
++                receipt
++            })
++            .await
++            .unwrap_err();
++        assert!(format!("{error:#}").contains("injected terminal delete failure"));
++        store.read_with(cx, |store, _| {
++            assert_eq!(store.entry(legacy.terminal_id), Some(&legacy));
++            assert!(store.has_legacy_unresolved(legacy.terminal_id));
++            assert!(store.can_forget_unlocated_terminal(legacy.terminal_id));
++        });
++        assert!(db.list().unwrap().rows.contains(&legacy));
++        assert!(
++            db.list_legacy_unresolved()
++                .unwrap()
++                .contains(&legacy.terminal_id)
++        );
++
++        db.write(|conn| conn.exec("DROP TRIGGER block_forget_terminal")?())
++            .await
++            .unwrap();
++        assert!(
++            store
++                .update(cx, |store, cx| store.forget_unlocated_terminal(legacy.terminal_id, cx))
++                .await
++                .unwrap()
++        );
++        store.update(cx, |store, cx| {
 +            assert!(store.entry(legacy.terminal_id).is_none());
++            assert!(!store.has_legacy_unresolved(legacy.terminal_id));
 +            assert_eq!(store.entry(located.terminal_id), Some(&located));
 +            assert!(store.is_restore_blocked(legacy.terminal_id));
 +            store.save(legacy.clone(), cx);
 +            assert!(store.entry(legacy.terminal_id).is_none());
 +        });
-+        cx.run_until_parked();
 +
-+        let db = store.read_with(cx, |store, _| store.db.clone());
 +        let reloaded = cx.update(|cx| cx.new(|cx| TerminalThreadMetadataStore::new(db, cx)));
 +        reloaded.read_with(cx, |store, _| store.reload_task()).await;
 +        reloaded.read_with(cx, |store, _| {
@@ -2238,7 +2361,7 @@ index a6b11a0a73..90047da5df 100644
      #[test]
      fn test_terminal_title_prefix_preserves_non_alphanumeric_prefixes() {
          assert_eq!(terminal_title_prefix("✳ Thinking"), Some("✳ "));
-@@ -856,4 +2568,1053 @@ mod tests {
+@@ -856,4 +2690,1053 @@ mod tests {
              );
          });
      }

@@ -1041,6 +1041,10 @@
     ],
     [
       "sidebar",
+      "test_failed_forget_keeps_terminal_record_and_view_until_retry"
+    ],
+    [
+      "sidebar",
       "test_find_workspace_across_windows_ignores_detached_and_staged_workspaces"
     ],
     [
@@ -1130,6 +1134,10 @@
     [
       "sidebar",
       "test_remote_archive_thread_with_active_connection"
+    ],
+    [
+      "sidebar",
+      "test_remote_linked_worktree_workspace_to_remove_uses_remote_connection"
     ],
     [
       "sidebar",
