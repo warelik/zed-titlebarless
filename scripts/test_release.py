@@ -265,6 +265,58 @@ class ApplicationRegressionExtractorTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, "Invalid preserved"):
                 release.manifest_cases({"test_cases": [case]})
 
+
+    def test_api_retries_transient_get(self):
+        failure = subprocess.CalledProcessError(
+            1, ["gh"], output="", stderr="gh: Server Error (HTTP 502)")
+        success = subprocess.CompletedProcess([], 0, stdout='{"ok": true}', stderr="")
+        with patch.object(subprocess, "run", side_effect=[failure, success]) as run, \
+                patch.object(release.time, "sleep") as sleep:
+            self.assertEqual(release.api("repos/o/r"), {"ok": True})
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_api_does_not_retry_404(self):
+        failure = subprocess.CalledProcessError(
+            1, ["gh"], output='{"status": "404"}', stderr="gh: Not Found (HTTP 404)")
+        with patch.object(subprocess, "run", side_effect=failure) as run, \
+                patch.object(release.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.api("repos/o/r")
+        run.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_api_does_not_retry_writes(self):
+        failure = subprocess.CalledProcessError(
+            1, ["gh"], output="", stderr="gh: Server Error (HTTP 502)")
+        with patch.object(subprocess, "run", side_effect=failure) as run, \
+                patch.object(release.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.api("repos/o/r", method="POST", data={"body": "x"})
+        run.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_local_manifest_problems(self):
+        patch_text = """diff --git a/crates/demo/src/lib.rs b/crates/demo/src/lib.rs
+--- a/crates/demo/src/lib.rs
++++ b/crates/demo/src/lib.rs
+@@ -1,1 +1,4 @@
+ fn a() {}
++#[test]
++fn test_new() {
++}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            patch_path = Path(directory) / "0001.patch"
+            patch_path.write_text(patch_text)
+            manifest = {"test_cases": [["demo", "test_old"]],
+                        "regression_cases": [["b", "x"], ["a", "y"]]}
+            problems = release.local_manifest_problems([patch_path], manifest)
+            self.assertTrue(any("not sorted" in problem for problem in problems))
+            self.assertTrue(any("demo::test_new" in problem for problem in problems))
+            manifest["regression_cases"] = [["a", "y"], ["b", "x"], ["demo", "test_new"]]
+            self.assertEqual(release.local_manifest_problems([patch_path], manifest), [])
+
     def test_baseline_manifest_preserves_nonprefixed_cases_and_metadata(self):
         manifest = json.loads((Path(__file__).parents[1] / "patches/source.json").read_text())
         self.assertEqual(manifest["baseline_tag"], "v1.24.2")
