@@ -5,10 +5,10 @@ Subject: [PATCH 09/11] Verify and install immutable fork updates
 
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 3526a8d36e..25a94450b5 100644
+index 02fbb6b..2124119 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1399,6 +1399,7 @@ dependencies = [
+@@ -1401,6 +1401,7 @@ dependencies = [
   "serde",
   "serde_json",
   "settings",
@@ -17,7 +17,7 @@ index 3526a8d36e..25a94450b5 100644
   "tempfile",
   "util",
 diff --git a/crates/auto_update/Cargo.toml b/crates/auto_update/Cargo.toml
-index 47b4f7a038..cf92e47b52 100644
+index eeeb37f..41d4486 100644
 --- a/crates/auto_update/Cargo.toml
 +++ b/crates/auto_update/Cargo.toml
 @@ -26,6 +26,7 @@ semver.workspace = true
@@ -29,7 +29,7 @@ index 47b4f7a038..cf92e47b52 100644
  tempfile.workspace = true
  util.workspace = true
 diff --git a/crates/auto_update/src/auto_update.rs b/crates/auto_update/src/auto_update.rs
-index 38324d5348..da9f49a651 100644
+index d3825d3..a7fc790 100644
 --- a/crates/auto_update/src/auto_update.rs
 +++ b/crates/auto_update/src/auto_update.rs
 @@ -10,8 +10,9 @@ use http_client::{HttpClient, HttpClientWithUrl};
@@ -43,7 +43,7 @@ index 38324d5348..da9f49a651 100644
  use smol::fs::File;
  use smol::{
      fs,
-@@ -181,6 +182,7 @@ pub enum AutoUpdateEvent {
+@@ -180,6 +181,7 @@ pub enum AutoUpdateEvent {
  pub struct AutoUpdater {
      status: AutoUpdateStatus,
      current_version: Version,
@@ -51,7 +51,7 @@ index 38324d5348..da9f49a651 100644
      client: Arc<Client>,
      pending_poll: Option<Task<Option<()>>>,
      quit_subscription: Option<gpui::Subscription>,
-@@ -195,6 +197,26 @@ pub struct ReleaseAsset {
+@@ -194,6 +196,26 @@ pub struct ReleaseAsset {
      pub url: String,
  }
  
@@ -78,7 +78,7 @@ index 38324d5348..da9f49a651 100644
  struct MacOsUnmounter<'a> {
      mount_path: PathBuf,
      background_executor: &'a BackgroundExecutor,
-@@ -462,6 +484,7 @@ impl AutoUpdater {
+@@ -461,6 +483,7 @@ impl AutoUpdater {
          Self {
              status: AutoUpdateStatus::Idle,
              current_version,
@@ -86,7 +86,7 @@ index 38324d5348..da9f49a651 100644
              client,
              pending_poll: None,
              quit_subscription,
-@@ -471,6 +494,56 @@ impl AutoUpdater {
+@@ -470,6 +493,56 @@ impl AutoUpdater {
          }
      }
  
@@ -143,7 +143,7 @@ index 38324d5348..da9f49a651 100644
      fn restart_after_wake(&mut self, cx: &mut Context<Self>) {
          // Only network phases can be safely restarted. `Installing` is a local
          // operation (mounting a dmg, rsync, etc.) that must not be interrupted.
-@@ -483,7 +556,10 @@ impl AutoUpdater {
+@@ -482,7 +555,10 @@ impl AutoUpdater {
  
          let check_type = self.update_check_type;
          self.pending_poll.take();
@@ -155,7 +155,7 @@ index 38324d5348..da9f49a651 100644
          self.poll(check_type, cx);
      }
  
-@@ -533,11 +609,13 @@ impl AutoUpdater {
+@@ -532,11 +608,13 @@ impl AutoUpdater {
  
          cx.notify();
  
@@ -169,7 +169,7 @@ index 38324d5348..da9f49a651 100644
                      let is_missing_dependency =
                          error.downcast_ref::<MissingDependencyError>().is_some();
                      this.status = match check_type {
-@@ -559,6 +637,15 @@ impl AutoUpdater {
+@@ -558,6 +636,15 @@ impl AutoUpdater {
                              }
                          }
                      };
@@ -185,7 +185,7 @@ index 38324d5348..da9f49a651 100644
  
                      cx.notify();
                  }
-@@ -717,34 +804,24 @@ impl AutoUpdater {
+@@ -716,34 +803,24 @@ impl AutoUpdater {
              },
          )?;
  
@@ -229,7 +229,7 @@ index 38324d5348..da9f49a651 100644
                  )
              });
  
-@@ -756,22 +833,50 @@ impl AutoUpdater {
+@@ -755,22 +832,50 @@ impl AutoUpdater {
              cx.notify();
          });
  
@@ -291,7 +291,7 @@ index 38324d5348..da9f49a651 100644
                      _ => {
                          if this.update_check_type.is_manual() {
                              cx.emit(AutoUpdateEvent::UpToDate);
-@@ -796,27 +901,34 @@ impl AutoUpdater {
+@@ -795,27 +900,34 @@ impl AutoUpdater {
              .await
              .context("Failed to create installer dir")?;
          let target_path = Self::target_path(&installer_dir).await?;
@@ -345,7 +345,7 @@ index 38324d5348..da9f49a651 100644
  
          this.update(cx, |this, cx| {
              this.status = AutoUpdateStatus::Installing {
-@@ -857,6 +969,9 @@ impl AutoUpdater {
+@@ -856,6 +968,9 @@ impl AutoUpdater {
          this.update(cx, |this, cx| {
              this.set_should_show_update_notification(true, cx)
                  .detach_and_log_err(cx);
@@ -355,7 +355,7 @@ index 38324d5348..da9f49a651 100644
              this.status = AutoUpdateStatus::Updated {
                  version: newer_version,
              };
-@@ -1073,10 +1188,169 @@ async fn cleanup_remote_server_cache(
+@@ -1072,10 +1187,169 @@ async fn cleanup_remote_server_cache(
      Ok(())
  }
  
@@ -525,7 +525,7 @@ index 38324d5348..da9f49a651 100644
      mut on_progress: impl FnMut(Option<f32>),
  ) -> Result<()> {
      let mut target_file = File::create(&target_path).await?;
-@@ -1104,8 +1378,16 @@ async fn download_release(
+@@ -1103,8 +1377,16 @@ async fn download_release(
          if bytes_read == 0 {
              break;
          }
@@ -543,7 +543,7 @@ index 38324d5348..da9f49a651 100644
  
          if let Some(total_bytes) = total_bytes {
              let fraction = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
-@@ -1126,6 +1408,59 @@ async fn download_release(
+@@ -1125,6 +1407,59 @@ async fn download_release(
      Ok(())
  }
  
@@ -603,7 +603,7 @@ index 38324d5348..da9f49a651 100644
  async fn install_release_linux(
      temp_dir: &InstallerDir,
      downloaded_tar_gz: &Path,
-@@ -1368,7 +1703,7 @@ mod tests {
+@@ -1367,7 +1702,7 @@ mod tests {
          rc::Rc,
          sync::{
              Arc,
@@ -612,7 +612,7 @@ index 38324d5348..da9f49a651 100644
          },
      };
      use tempfile::tempdir;
-@@ -1380,9 +1715,818 @@ mod tests {
+@@ -1379,9 +1714,818 @@ mod tests {
  
      use super::*;
  
@@ -1431,7 +1431,7 @@ index 38324d5348..da9f49a651 100644
      #[gpui::test]
      fn test_auto_update_defaults_to_true(cx: &mut TestAppContext) {
          cx.update(|cx| {
-@@ -1510,6 +2654,31 @@ mod tests {
+@@ -1509,6 +2653,31 @@ mod tests {
          assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
      }
  
@@ -1463,7 +1463,7 @@ index 38324d5348..da9f49a651 100644
      #[gpui::test]
      async fn test_download_release_reports_progress(cx: &mut TestAppContext) {
          cx.background_executor.allow_parking();
-@@ -1539,7 +2708,7 @@ mod tests {
+@@ -1538,7 +2707,7 @@ mod tests {
          };
  
          let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
@@ -1472,7 +1472,7 @@ index 38324d5348..da9f49a651 100644
              let reported = reported.clone();
              move |fraction| {
                  if let Some(fraction) = fraction {
-@@ -1599,7 +2768,7 @@ mod tests {
+@@ -1598,7 +2767,7 @@ mod tests {
          };
  
          let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));

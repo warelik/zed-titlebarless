@@ -5,7 +5,7 @@ Subject: [PATCH 03/11] Add compact styling and the Mono Light theme
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index b7d4aef5e0..f35377b1af 100644
+index 2bdf1d7..e340b24 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -12,6 +12,9 @@
@@ -52,7 +52,7 @@ index b7d4aef5e0..f35377b1af 100644
      // `flexible` is false.
 diff --git a/assets/themes/mono/mono.json b/assets/themes/mono/mono.json
 new file mode 100644
-index 0000000000..bd2223f2f9
+index 0000000..bd2223f
 --- /dev/null
 +++ b/assets/themes/mono/mono.json
 @@ -0,0 +1,99 @@
@@ -156,7 +156,7 @@ index 0000000000..bd2223f2f9
 +  ]
 +}
 diff --git a/crates/agent/src/tool_permissions.rs b/crates/agent/src/tool_permissions.rs
-index c28f51e122..f2429195d8 100644
+index c28f51e..f242919 100644
 --- a/crates/agent/src/tool_permissions.rs
 +++ b/crates/agent/src/tool_permissions.rs
 @@ -634,6 +634,7 @@ mod tests {
@@ -168,7 +168,7 @@ index c28f51e122..f2429195d8 100644
              thinking_display: Default::default(),
          }
 diff --git a/crates/agent_settings/src/agent_settings.rs b/crates/agent_settings/src/agent_settings.rs
-index 48325b1573..d70e9b1fc0 100644
+index 48325b1..d70e9b1 100644
 --- a/crates/agent_settings/src/agent_settings.rs
 +++ b/crates/agent_settings/src/agent_settings.rs
 @@ -34,7 +34,7 @@ pub const COMPACTION_PROMPT: &str = include_str!("prompts/compaction_prompt.txt"
@@ -220,7 +220,7 @@ index 48325b1573..d70e9b1fc0 100644
      fn test_threads_sidebar_settings_edit_and_reset_clears_legacy_keys(cx: &mut gpui::App) {
          let store = SettingsStore::test(cx);
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 74db026ec4..88b2d43583 100644
+index 6f1bdca..988ef02 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -99,7 +99,7 @@ use ui::{
@@ -232,7 +232,7 @@ index 74db026ec4..88b2d43583 100644
      dock::{DockPosition, Panel, PanelEvent},
      item::{ItemEvent, ItemHandle},
      notifications::NotifyTaskExt as _,
-@@ -6796,7 +6796,9 @@ impl Render for AgentPanel {
+@@ -6756,7 +6756,9 @@ impl Render for AgentPanel {
                                      v_flex()
                                          .group("toolbar")
                                          .relative()
@@ -244,10 +244,10 @@ index 74db026ec4..88b2d43583 100644
                                          .border_b_1()
                                          .border_color(cx.theme().colors().border_variant)
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index c55646c5b2..2b071f195c 100644
+index 07de28f..8329c49 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
-@@ -1218,6 +1218,7 @@ mod tests {
+@@ -1211,6 +1211,7 @@ mod tests {
                  auto_open: true,
                  default_width: px(300.),
                  position: settings::SidebarDockPosition::Left,
@@ -256,7 +256,7 @@ index c55646c5b2..2b071f195c 100644
              thinking_display: Default::default(),
          };
 diff --git a/crates/breadcrumbs/src/breadcrumbs.rs b/crates/breadcrumbs/src/breadcrumbs.rs
-index b981e17c33..68b331fcc7 100644
+index b981e17..68b331f 100644
 --- a/crates/breadcrumbs/src/breadcrumbs.rs
 +++ b/crates/breadcrumbs/src/breadcrumbs.rs
 @@ -3,7 +3,7 @@ use gpui::{
@@ -278,7 +278,7 @@ index b981e17c33..68b331fcc7 100644
              .text_ui(cx);
  
 diff --git a/crates/editor/src/element.rs b/crates/editor/src/element.rs
-index e7038226c2..b1c14b4d13 100644
+index 123d5c9..d96d9c1 100644
 --- a/crates/editor/src/element.rs
 +++ b/crates/editor/src/element.rs
 @@ -87,7 +87,7 @@ use std::{
@@ -290,7 +290,7 @@ index e7038226c2..b1c14b4d13 100644
  use ui::utils::ensure_minimum_contrast;
  use ui::{ButtonLike, POPOVER_Y_PADDING, Tooltip, prelude::*, scrollbars::ShowScrollbar};
  use unicode_segmentation::UnicodeSegmentation;
-@@ -1695,7 +1695,9 @@ impl EditorElement {
+@@ -1726,7 +1726,9 @@ impl EditorElement {
  
          let mut minimap = div()
              .size_full()
@@ -301,7 +301,7 @@ index e7038226c2..b1c14b4d13 100644
              .px(PADDING_OFFSET)
              .child(minimap_editor)
              .into_any_element();
-@@ -8622,7 +8624,14 @@ impl Element for EditorElement {
+@@ -8658,7 +8660,14 @@ impl Element for EditorElement {
  
                      let right_margin = minimap_width + vertical_scrollbar_width;
  
@@ -318,10 +318,10 @@ index e7038226c2..b1c14b4d13 100644
                      let editor_margins = EditorMargins {
                          gutter: gutter_dimensions,
 diff --git a/crates/git_ui/src/git_panel.rs b/crates/git_ui/src/git_panel.rs
-index 5dd4210f54..1d7f14efaf 100644
+index cdb638a..078c4e8 100644
 --- a/crates/git_ui/src/git_panel.rs
 +++ b/crates/git_ui/src/git_panel.rs
-@@ -8803,7 +8803,7 @@ impl GitPanel {
+@@ -8897,7 +8897,7 @@ impl GitPanel {
                                              ));
                                          }
                                          Some(GitListEntry::EmptySection(section)) => {
@@ -330,7 +330,7 @@ index 5dd4210f54..1d7f14efaf 100644
                                          }
                                          None => {}
                                      }
-@@ -8853,8 +8853,11 @@ impl GitPanel {
+@@ -8947,8 +8947,11 @@ impl GitPanel {
          Label::new(label.into()).single_line().color(color)
      }
  
@@ -344,7 +344,7 @@ index 5dd4210f54..1d7f14efaf 100644
      }
  
      fn render_list_header(
-@@ -8892,7 +8895,7 @@ impl GitPanel {
+@@ -8986,7 +8989,7 @@ impl GitPanel {
          h_flex()
              .id(id)
              .group(group_name)
@@ -353,7 +353,7 @@ index 5dd4210f54..1d7f14efaf 100644
              .w_full()
              .pl_2p5()
              .pr_1()
-@@ -8974,14 +8977,14 @@ impl GitPanel {
+@@ -9068,14 +9071,14 @@ impl GitPanel {
              .into_any_element()
      }
  
@@ -370,7 +370,7 @@ index 5dd4210f54..1d7f14efaf 100644
              .w_full()
              .pl_2p5()
              .pr_1()
-@@ -9403,7 +9406,7 @@ impl GitPanel {
+@@ -9497,7 +9500,7 @@ impl GitPanel {
  
          h_flex()
              .id(id)
@@ -379,7 +379,7 @@ index 5dd4210f54..1d7f14efaf 100644
              .w_full()
              .pl_2p5()
              .pr_1()
-@@ -9646,7 +9649,7 @@ impl GitPanel {
+@@ -9740,7 +9743,7 @@ impl GitPanel {
              .child(self.entry_label(entry.name.clone(), label_color).truncate());
          h_flex()
              .id(id)
@@ -389,7 +389,7 @@ index 5dd4210f54..1d7f14efaf 100644
              .w_full()
              .pl_2p5()
 diff --git a/crates/language_onboarding/src/python.rs b/crates/language_onboarding/src/python.rs
-index 64b6502327..d477b47e40 100644
+index 64b6502..d477b47 100644
 --- a/crates/language_onboarding/src/python.rs
 +++ b/crates/language_onboarding/src/python.rs
 @@ -66,6 +66,11 @@ impl Render for BasedPyrightBanner {
@@ -405,7 +405,7 @@ index 64b6502327..d477b47e40 100644
                                      }),
                                  ))
 diff --git a/crates/onboarding/src/multibuffer_hint.rs b/crates/onboarding/src/multibuffer_hint.rs
-index 56092863c8..a0bc7c6ab8 100644
+index 5609286..a0bc7c6 100644
 --- a/crates/onboarding/src/multibuffer_hint.rs
 +++ b/crates/onboarding/src/multibuffer_hint.rs
 @@ -6,7 +6,7 @@ use db::kvp::KeyValueStore;
@@ -429,10 +429,10 @@ index 56092863c8..a0bc7c6ab8 100644
              .bg(cx.theme().status().info_background.opacity(0.5))
              .border_1()
 diff --git a/crates/outline_panel/src/outline_panel.rs b/crates/outline_panel/src/outline_panel.rs
-index e895daa5b7..86bf6bb7ae 100644
+index c48be96..ed83ea3 100644
 --- a/crates/outline_panel/src/outline_panel.rs
 +++ b/crates/outline_panel/src/outline_panel.rs
-@@ -3028,9 +3028,11 @@ impl OutlinePanel {
+@@ -3041,9 +3041,11 @@ impl OutlinePanel {
              PanelEntry::Fs(FsEntry::File(file)) => file.is_deleted,
              _ => false,
          };
@@ -444,7 +444,7 @@ index e895daa5b7..86bf6bb7ae 100644
              .on_click({
                  let clicked_entry = rendered_entry.clone();
                  cx.listener(move |outline_panel, event: &gpui::ClickEvent, window, cx| {
-@@ -3052,6 +3054,7 @@ impl OutlinePanel {
+@@ -3065,6 +3067,7 @@ impl OutlinePanel {
              .cursor_pointer()
              .child(
                  ListItem::new(item_id)
@@ -453,7 +453,7 @@ index e895daa5b7..86bf6bb7ae 100644
                      .indent_step_size(px(settings.indent_size))
                      .toggle_state(is_active)
 diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
-index 3e31be758b..0dda1fbbb1 100644
+index 3e31be7..0dda1fb 100644
 --- a/crates/project_panel/src/project_panel.rs
 +++ b/crates/project_panel/src/project_panel.rs
 @@ -6261,8 +6261,11 @@ impl ProjectPanel {
@@ -494,7 +494,7 @@ index 3e31be758b..0dda1fbbb1 100644
                      let shadow_color_bottom = hsla(0.0, 0.0, 0.0, 0.);
                      let sticky_shadow = div()
 diff --git a/crates/search/src/buffer_search.rs b/crates/search/src/buffer_search.rs
-index 25992e04c4..50242df8a9 100644
+index 3833029..ccc3244 100644
 --- a/crates/search/src/buffer_search.rs
 +++ b/crates/search/src/buffer_search.rs
 @@ -6,9 +6,9 @@ use crate::{
@@ -575,7 +575,7 @@ index 25992e04c4..50242df8a9 100644
              .track_scroll(&self.scroll_handle)
              .key_context(key_context)
 diff --git a/crates/search/src/project_search.rs b/crates/search/src/project_search.rs
-index 32be4f55f0..99c45e6634 100644
+index 9455298..b2252fe 100644
 --- a/crates/search/src/project_search.rs
 +++ b/crates/search/src/project_search.rs
 @@ -5,8 +5,9 @@ use crate::{
@@ -599,7 +599,7 @@ index 32be4f55f0..99c45e6634 100644
      ToolbarItemView, Workspace, WorkspaceId,
      item::{Item, ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
      searchable::{Direction, SearchEvent, SearchToken, SearchableItem, SearchableItemHandle},
-@@ -3043,10 +3044,14 @@ impl Render for ProjectSearchBar {
+@@ -3046,10 +3047,14 @@ impl Render for ProjectSearchBar {
          let input_width = SearchInputWidth::calc_width(container_width);
  
          let input_base_styles = |panel: InputPanel| {
@@ -618,7 +618,7 @@ index 32be4f55f0..99c45e6634 100644
          };
          let theme_colors = cx.theme().colors();
          let project_search = search.entity.read(cx);
-@@ -3095,7 +3100,7 @@ impl Render for ProjectSearchBar {
+@@ -3098,7 +3103,7 @@ impl Render for ProjectSearchBar {
              .on_action(
                  cx.listener(|this, action, window, cx| this.next_history_query(action, window, cx)),
              )
@@ -627,7 +627,7 @@ index 32be4f55f0..99c45e6634 100644
                  &search.query_editor,
                  color_override,
                  cx,
-@@ -3259,11 +3264,7 @@ impl Render for ProjectSearchBar {
+@@ -3262,11 +3267,7 @@ impl Render for ProjectSearchBar {
  
          let replace_line = search.replace_enabled.then(|| {
              let replace_column = input_base_styles(InputPanel::Replacement).child(
@@ -640,7 +640,7 @@ index 32be4f55f0..99c45e6634 100644
              );
  
              let focus_handle = search.replacement_editor.read(cx).focus_handle(cx);
-@@ -3361,28 +3362,18 @@ impl Render for ProjectSearchBar {
+@@ -3364,28 +3365,18 @@ impl Render for ProjectSearchBar {
          let query_error_line = search
              .panels_with_errors
              .get(&InputPanel::Query)
@@ -675,7 +675,7 @@ index 32be4f55f0..99c45e6634 100644
              .key_context(key_context)
              .on_action(cx.listener(|this, _: &ToggleFocus, window, cx| {
 diff --git a/crates/search/src/search_bar.rs b/crates/search/src/search_bar.rs
-index 7673f052d5..a34b7e32ee 100644
+index 7673f05..a34b7e3 100644
 --- a/crates/search/src/search_bar.rs
 +++ b/crates/search/src/search_bar.rs
 @@ -6,6 +6,7 @@ use settings::Settings;
@@ -738,7 +738,7 @@ index 7673f052d5..a34b7e32ee 100644
              .mr_2()
              .px_2()
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 602819191c..b92bc0cc3a 100644
+index 6028191..b92bc0c 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
 @@ -1047,7 +1047,9 @@ impl VsCodeSettings {
@@ -752,7 +752,7 @@ index 602819191c..b92bc0cc3a 100644
              experimental_theme_overrides: None,
              theme_overrides: Default::default(),
 diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
-index 9afd8d1699..9d9c02fba3 100644
+index 159c385..77512c4 100644
 --- a/crates/settings_content/src/agent.rs
 +++ b/crates/settings_content/src/agent.rs
 @@ -51,12 +51,17 @@ pub struct ThreadsSidebarSettingsContent {
@@ -776,7 +776,7 @@ index 9afd8d1699..9d9c02fba3 100644
  
  #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 diff --git a/crates/settings_content/src/editor.rs b/crates/settings_content/src/editor.rs
-index b3822991ed..9d59c73137 100644
+index b382299..9d59c73 100644
 --- a/crates/settings_content/src/editor.rs
 +++ b/crates/settings_content/src/editor.rs
 @@ -400,6 +400,10 @@ pub struct ToolbarContent {
@@ -791,7 +791,7 @@ index b3822991ed..9d59c73137 100644
  
  /// Scrollbar related settings
 diff --git a/crates/settings_content/src/theme.rs b/crates/settings_content/src/theme.rs
-index 0b2b710609..1ae62495c0 100644
+index 0b2b710..1ae6249 100644
 --- a/crates/settings_content/src/theme.rs
 +++ b/crates/settings_content/src/theme.rs
 @@ -221,6 +221,10 @@ pub struct ThemeSettingsContent {
@@ -837,7 +837,7 @@ index 0b2b710609..1ae62495c0 100644
  #[derive(
      Clone,
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index f33dcf43e6..dac7e27a3f 100644
+index f33dcf4..dac7e27 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
 @@ -2569,7 +2569,13 @@ impl Sidebar {
@@ -952,7 +952,7 @@ index f33dcf43e6..dac7e27a3f 100644
                                      IconButton::new("clear_filter", IconName::Close)
                                          .icon_size(IconSize::Small)
 diff --git a/crates/theme_settings/src/settings.rs b/crates/theme_settings/src/settings.rs
-index 0a587340f5..43a4414794 100644
+index 0a58734..43a4414 100644
 --- a/crates/theme_settings/src/settings.rs
 +++ b/crates/theme_settings/src/settings.rs
 @@ -96,13 +96,26 @@ pub struct ThemeSettings {
@@ -1026,7 +1026,7 @@ index 0a587340f5..43a4414794 100644
          crate::refine_theme(&crate::ThemeContent {
              name: "Test".into(),
 diff --git a/crates/theme_settings/src/theme_settings.rs b/crates/theme_settings/src/theme_settings.rs
-index c18212c597..33c88067a0 100644
+index c18212c..33c8806 100644
 --- a/crates/theme_settings/src/theme_settings.rs
 +++ b/crates/theme_settings/src/theme_settings.rs
 @@ -30,8 +30,8 @@ use crate::settings::adjust_buffer_font_size;
@@ -1041,7 +1041,7 @@ index c18212c597..33c88067a0 100644
      buffer_line_height_from_settings, clamp_font_size, default_theme,
      observe_buffer_font_size_adjustment, reset_agent_buffer_font_size, reset_agent_ui_font_size,
 diff --git a/crates/ui/src/components/ai/thread_item.rs b/crates/ui/src/components/ai/thread_item.rs
-index 9a70b32f7a..84e0d958e9 100644
+index 9a70b32..84e0d95 100644
 --- a/crates/ui/src/components/ai/thread_item.rs
 +++ b/crates/ui/src/components/ai/thread_item.rs
 @@ -64,6 +64,7 @@ pub struct ThreadItem {
@@ -1218,7 +1218,7 @@ index 9a70b32f7a..84e0d958e9 100644
                  let status = self.status;
                  this.tooltip(Tooltip::element(move |_, _| match status {
 diff --git a/crates/workspace/src/toolbar.rs b/crates/workspace/src/toolbar.rs
-index 5618f33c3d..f1f84dad8a 100644
+index 5618f33..f1f84da 100644
 --- a/crates/workspace/src/toolbar.rs
 +++ b/crates/workspace/src/toolbar.rs
 @@ -1,9 +1,10 @@
@@ -1267,13 +1267,13 @@ index 5618f33c3d..f1f84dad8a 100644
              .group("toolbar")
              .relative()
 -            .py(DynamicSpacing::Base06.rems(cx))
--            .px(DynamicSpacing::Base08.rems(cx))
--            .when(has_left_items || has_right_items, |this| {
--                this.gap(DynamicSpacing::Base06.rems(cx))
 +            .when(compact_height.is_none(), |this| {
 +                this.py(DynamicSpacing::Base06.rems(cx))
-             })
-+            .px(DynamicSpacing::Base08.rems(cx))
++            })
+             .px(DynamicSpacing::Base08.rems(cx))
+-            .when(has_left_items || has_right_items, |this| {
+-                this.gap(DynamicSpacing::Base06.rems(cx))
+-            })
 +            .when(
 +                (has_left_items || has_right_items) && compact_height.is_none(),
 +                |this| this.gap(DynamicSpacing::Base06.rems(cx)),
@@ -1320,10 +1320,10 @@ index 5618f33c3d..f1f84dad8a 100644
  }
  
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 65774daa28..a699b3d992 100644
+index 2dabffd..056441b 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -335,6 +335,12 @@ pub fn title_bar_in_status_bar(cx: &App) -> bool {
+@@ -336,6 +336,12 @@ pub fn title_bar_in_status_bar(cx: &App) -> bool {
  /// Where stock Zed puts the traffic lights; the title bar is centred on them.
  pub const TRAFFIC_LIGHT_INSET: Pixels = px(9.);
  
@@ -1337,7 +1337,7 @@ index 65774daa28..a699b3d992 100644
  /// bottom border of the tab-height header beside them, as far from the left edge as from the top.
  /// The button size depends on the macOS SDK, so it is only known once the window exists; until
 diff --git a/crates/workspace/src/workspace_settings.rs b/crates/workspace/src/workspace_settings.rs
-index c9bb9e377a..5ffdc24d2e 100644
+index c9bb9e3..5ffdc24 100644
 --- a/crates/workspace/src/workspace_settings.rs
 +++ b/crates/workspace/src/workspace_settings.rs
 @@ -49,6 +49,7 @@ pub struct WorkspaceSettings {
@@ -1378,7 +1378,7 @@ index c9bb9e377a..5ffdc24d2e 100644
          assert!(!tab_settings.pinned_tab_chips);
          assert!(!tab_settings.unpinned_tab_chips);
 diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
-index 45feb28d6f..972b878705 100644
+index 7e94828..487d13a 100644
 --- a/docs/src/reference/all-settings.md
 +++ b/docs/src/reference/all-settings.md
 @@ -175,7 +175,7 @@ Open the Settings Editor and search for “Threads Sidebar Position”. Or add t
@@ -1451,7 +1451,7 @@ index 45feb28d6f..972b878705 100644
  
  ## Use System Tabs
  
-@@ -6451,6 +6488,48 @@ Where subpixel rendering is unavailable, Zed renders text in grayscale.
+@@ -6453,6 +6490,48 @@ Where subpixel rendering is unavailable, Zed renders text in grayscale.
  
  `boolean` values
  

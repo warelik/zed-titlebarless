@@ -5,7 +5,7 @@ Subject: [PATCH 01/11] Move the macOS title bar into the status bar
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index 42e347291d..aed99db41a 100644
+index e639389..81c797b 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
 @@ -616,6 +616,9 @@
@@ -19,7 +19,7 @@ index 42e347291d..aed99db41a 100644
    "title_bar": {
      // When to show the title bar: "always" | "never" | "hide_in_full_screen".
 diff --git a/crates/agent_ui/src/threads_archive_view.rs b/crates/agent_ui/src/threads_archive_view.rs
-index 1732ae50e1..76b86e3ece 100644
+index 1732ae5..76b86e3 100644
 --- a/crates/agent_ui/src/threads_archive_view.rs
 +++ b/crates/agent_ui/src/threads_archive_view.rs
 @@ -28,14 +28,16 @@ use picker::{
@@ -83,7 +83,7 @@ index 1732ae50e1..76b86e3ece 100644
              .gap_1()
              .justify_between()
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index ae10f6da44..f7e70eab9f 100644
+index 956dc7d..491f6b2 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -1439,6 +1439,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -98,10 +98,10 @@ index ae10f6da44..f7e70eab9f 100644
      fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
      fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 0ff98bb4a6..cfb946e081 100644
+index e53783d..4b74f4c 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -3465,6 +3465,12 @@ impl Window {
+@@ -3690,6 +3690,12 @@ impl Window {
          self.platform_window.set_native_titlebar_visibility(visible);
      }
  
@@ -115,10 +115,10 @@ index 0ff98bb4a6..cfb946e081 100644
      pub fn set_app_id(&mut self, app_id: &str) {
          self.platform_window.set_app_id(app_id);
 diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index 2601fc55ee..957b17b5a9 100644
+index 2052b3a..6db13b9 100644
 --- a/crates/gpui_macos/src/window.rs
 +++ b/crates/gpui_macos/src/window.rs
-@@ -1727,6 +1727,15 @@ impl PlatformWindow for MacWindow {
+@@ -1734,6 +1734,15 @@ impl PlatformWindow for MacWindow {
          state.move_traffic_light();
      }
  
@@ -135,7 +135,7 @@ index 2601fc55ee..957b17b5a9 100644
          self.0.as_ref().lock().scale_factor()
      }
 diff --git a/crates/platform_title_bar/src/platform_title_bar.rs b/crates/platform_title_bar/src/platform_title_bar.rs
-index 16203410e4..9c8c07ea2b 100644
+index 1620341..9c8c07e 100644
 --- a/crates/platform_title_bar/src/platform_title_bar.rs
 +++ b/crates/platform_title_bar/src/platform_title_bar.rs
 @@ -3,15 +3,16 @@ mod system_window_tabs;
@@ -189,7 +189,7 @@ index 16203410e4..9c8c07ea2b 100644
      id: ElementId,
      platform_style: PlatformStyle,
 diff --git a/crates/platform_title_bar/src/system_window_tabs.rs b/crates/platform_title_bar/src/system_window_tabs.rs
-index 55936ef682..4200718543 100644
+index 55936ef..4200718 100644
 --- a/crates/platform_title_bar/src/system_window_tabs.rs
 +++ b/crates/platform_title_bar/src/system_window_tabs.rs
 @@ -13,6 +13,7 @@ use ui::{
@@ -231,7 +231,7 @@ index 55936ef682..4200718543 100644
              .debug_selector(|| "system-window-tabs".into())
              .w_full()
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 60dece06bd..d79a5a4007 100644
+index 60dece0..d79a5a4 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
 @@ -1099,6 +1099,7 @@ impl VsCodeSettings {
@@ -243,7 +243,7 @@ index 60dece06bd..d79a5a4007 100644
              use_system_path_prompts: self.read_bool("files.simpleDialog.enable").map(|b| !b),
              use_system_prompts: None,
 diff --git a/crates/settings_content/src/workspace.rs b/crates/settings_content/src/workspace.rs
-index ff17532f57..ea9acd411f 100644
+index ff17532..ea9acd4 100644
 --- a/crates/settings_content/src/workspace.rs
 +++ b/crates/settings_content/src/workspace.rs
 @@ -173,6 +173,11 @@ pub struct WorkspaceSettingsContent {
@@ -259,7 +259,7 @@ index ff17532f57..ea9acd411f 100644
      /// Default: false
      pub focus_follows_mouse: Option<FocusFollowsMouse>,
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index 306122bc62..f33dcf43e6 100644
+index 306122b..f33dcf4 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
 @@ -39,12 +39,14 @@ use menu::{
@@ -321,7 +321,7 @@ index 306122bc62..f33dcf43e6 100644
              .gap_1()
              .when(!no_open_projects, |this| {
 diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
-index 4295f3ca06..77c01fd236 100644
+index 4295f3c..77c01fd 100644
 --- a/crates/title_bar/src/title_bar.rs
 +++ b/crates/title_bar/src/title_bar.rs
 @@ -57,6 +57,7 @@ use util::ResultExt;
@@ -422,7 +422,7 @@ index 4295f3ca06..77c01fd236 100644
  }
  
 diff --git a/crates/workspace/src/dock.rs b/crates/workspace/src/dock.rs
-index f6b96adad5..49a5acfba3 100644
+index aba52db..febd3cb 100644
 --- a/crates/workspace/src/dock.rs
 +++ b/crates/workspace/src/dock.rs
 @@ -1,7 +1,10 @@
@@ -474,7 +474,7 @@ index f6b96adad5..49a5acfba3 100644
                              Axis::Vertical => this.h_full().w_full(),
                          })
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 2f73cffb95..3ddd394d60 100644
+index 2f73cff..3ddd394 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -9,9 +9,11 @@ use crate::{
@@ -636,7 +636,7 @@ index 2f73cffb95..3ddd394d60 100644
                  let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
                  // main content
 diff --git a/crates/workspace/src/status_bar.rs b/crates/workspace/src/status_bar.rs
-index 3d95d1efe4..e849fa779e 100644
+index 3d95d1e..e849fa7 100644
 --- a/crates/workspace/src/status_bar.rs
 +++ b/crates/workspace/src/status_bar.rs
 @@ -1,6 +1,6 @@
@@ -701,10 +701,10 @@ index 3d95d1efe4..e849fa779e 100644
          &mut self,
          multi_workspace: WeakEntity<MultiWorkspace>,
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index d59891d3b3..132047c925 100644
+index 9b86cc5..4ce6a5a 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -324,6 +324,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
+@@ -325,6 +325,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
          .and_then(parse_pixel_position_env_var)
  });
  
@@ -918,7 +918,7 @@ index d59891d3b3..132047c925 100644
              if self.titlebar_focus_handle.contains_focused(window, cx) {
                  window.focus(&self.fallback_focus_handle(window, cx), cx);
              }
-@@ -9042,6 +9201,35 @@ impl Workspace {
+@@ -9041,6 +9200,35 @@ impl Workspace {
              )
      }
  
@@ -954,7 +954,7 @@ index d59891d3b3..132047c925 100644
      fn render_dock(
          &self,
          position: DockPosition,
-@@ -9160,7 +9348,7 @@ impl Workspace {
+@@ -9159,7 +9347,7 @@ impl Workspace {
          };
  
          let mut parts = Vec::new();
@@ -963,7 +963,7 @@ index d59891d3b3..132047c925 100644
              // The title bar is an ARIA toolbar, so region navigation lands on
              // its first control rather than the toolbar container.
              parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
-@@ -10101,11 +10289,19 @@ impl Render for Workspace {
+@@ -10117,11 +10305,19 @@ impl Render for Workspace {
              log::info!("Rendered first frame");
          }
  
@@ -988,7 +988,7 @@ index d59891d3b3..132047c925 100644
          let render_padding = |size| {
              (size > 0.0).then(|| {
                  div()
-@@ -10132,6 +10328,18 @@ impl Render for Workspace {
+@@ -10148,6 +10344,18 @@ impl Render for Workspace {
          };
          let centered_paddings = render_centered_paddings(pad_center_pane);
          let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
@@ -1007,7 +1007,7 @@ index d59891d3b3..132047c925 100644
          let ui_font = theme_settings::setup_ui_font(window, cx);
  
          let theme = cx.theme().clone();
-@@ -10169,7 +10377,7 @@ impl Render for Workspace {
+@@ -10185,7 +10393,7 @@ impl Render for Workspace {
              // a tab group: region navigation lands on the first control (per
              // the ARIA toolbar pattern), Tab steps through them, and arrow keys
              // move between them once focus is inside.
@@ -1016,7 +1016,7 @@ index d59891d3b3..132047c925 100644
                  this.child(
                      div()
                          .id("titlebar-region")
-@@ -10199,7 +10407,37 @@ impl Render for Workspace {
+@@ -10215,7 +10423,37 @@ impl Render for Workspace {
                          .child(item),
                  )
              })
@@ -1055,7 +1055,7 @@ index d59891d3b3..132047c925 100644
              .on_modifiers_changed(move |_, _, cx| {
                  for &id in &notification_entities {
                      cx.notify(id);
-@@ -10222,7 +10460,7 @@ impl Render for Workspace {
+@@ -10238,7 +10476,7 @@ impl Render for Workspace {
                              .flex()
                              .flex_col()
                              .overflow_hidden()
@@ -1064,7 +1064,7 @@ index d59891d3b3..132047c925 100644
                              .border_b_1()
                              .border_color(colors.border)
                              .child({
-@@ -10573,6 +10811,17 @@ impl Render for Workspace {
+@@ -10589,6 +10827,17 @@ impl Render for Workspace {
                                          })
                                          .into_any_element(),
                                  };
@@ -1082,7 +1082,7 @@ index d59891d3b3..132047c925 100644
                                  let overlay = div()
                                      .occlude()
                                      .absolute()
-@@ -10587,13 +10836,20 @@ impl Render for Workspace {
+@@ -10603,13 +10852,20 @@ impl Render for Workspace {
                                      return Some(overlay);
                                  }
  
@@ -1104,7 +1104,7 @@ index d59891d3b3..132047c925 100644
                                  })
                              }))
                              .children(self.render_notifications(window, cx)),
-@@ -13768,6 +14024,202 @@ mod tests {
+@@ -13827,6 +14083,202 @@ mod tests {
          );
      }
  
@@ -1308,7 +1308,7 @@ index d59891d3b3..132047c925 100644
      async fn test_window_title_format_empty_project(cx: &mut TestAppContext) {
          init_test(cx);
 diff --git a/crates/workspace/src/workspace_settings.rs b/crates/workspace/src/workspace_settings.rs
-index 7bb4189d99..8a0a0bf1f2 100644
+index 7bb4189..8a0a0bf 100644
 --- a/crates/workspace/src/workspace_settings.rs
 +++ b/crates/workspace/src/workspace_settings.rs
 @@ -46,6 +46,8 @@ pub struct WorkspaceSettings {
@@ -1330,7 +1330,7 @@ index 7bb4189d99..8a0a0bf1f2 100644
                  enabled: workspace
                      .focus_follows_mouse
 diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
-index 4d13f97def..68868b0055 100644
+index f763a8c..1784836 100644
 --- a/crates/zed/src/zed.rs
 +++ b/crates/zed/src/zed.rs
 @@ -390,7 +390,10 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
@@ -1346,10 +1346,10 @@ index 4d13f97def..68868b0055 100644
          window_bounds: None,
          focus: false,
 diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
-index 818ddaee97..745080047c 100644
+index 1a6f3d0..cea8c48 100644
 --- a/docs/src/reference/all-settings.md
 +++ b/docs/src/reference/all-settings.md
-@@ -6473,6 +6473,25 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a
+@@ -6475,6 +6475,25 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a
  - `open_menus_on_hover`: Whether to open title-bar menus on hover. Once a menu is open, hovering always switches between menus.
  - `button_layout`: The layout of window control buttons in the title bar (Linux only). Can be set to `"platform_default"` to follow the system setting, `"standard"` to use Zed's built-in layout, or a custom format like `"close:minimize,maximize"`
  
@@ -1376,7 +1376,7 @@ index 818ddaee97..745080047c 100644
  
  - Description: Template for the window title. Use `${separator}` to insert a
 diff --git a/docs/src/visual-customization.md b/docs/src/visual-customization.md
-index c6be9dd5c4..ded8a40e06 100644
+index c6be9dd..ded8a40 100644
 --- a/docs/src/visual-customization.md
 +++ b/docs/src/visual-customization.md
 @@ -139,7 +139,13 @@ To disable this behavior use:
