@@ -5975,7 +5975,7 @@ index 2a54c82..d84f27c 100644
          let serialized = SerializedSidebar {
              width: self.width_set_by_user.then(|| f32::from(self.width)),
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index e6b208e..57a024c 100644
+index 44e630e..9e78dc2 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -1955,6 +1955,31 @@ async fn test_restored_width_preserves_legacy_resizes(cx: &mut TestAppContext) {
@@ -6549,7 +6549,7 @@ index e6b208e..57a024c 100644
          else {
              panic!("the closing terminal must have a fallback terminal");
          };
-@@ -5843,6 +6317,20 @@ async fn test_thread_switcher_opens_closed_linked_worktree_thread_in_its_worktre
+@@ -5827,6 +6301,20 @@ async fn test_thread_switcher_opens_closed_linked_worktree_thread_in_its_worktre
  
  #[gpui::test]
  async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut TestAppContext) {
@@ -6570,7 +6570,7 @@ index e6b208e..57a024c 100644
      init_test(cx);
  
      let fs = FakeFs::new(cx.executor());
-@@ -5923,11 +6411,46 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5907,11 +6395,46 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
          remote_connection: None,
          working_directory: None,
      };
@@ -6617,7 +6617,7 @@ index e6b208e..57a024c 100644
      let empty_draft_id = save_draft_metadata_with_main_paths(
          None,
          worktree_folder_paths.clone(),
-@@ -5971,6 +6494,50 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5955,6 +6478,50 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
          sidebar.selection = Some(terminal_index);
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -6668,7 +6668,7 @@ index e6b208e..57a024c 100644
      for _ in 0..8 {
          cx.run_until_parked();
      }
-@@ -6017,6 +6584,299 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -6001,6 +6568,299 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
      );
  }
  
@@ -6968,7 +6968,7 @@ index e6b208e..57a024c 100644
  #[gpui::test]
  async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -12684,11 +13544,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -12668,11 +13528,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -6981,7 +6981,7 @@ index e6b208e..57a024c 100644
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -12700,6 +13557,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -12684,6 +13541,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          .unwrap();
  
      // Move the branch to a different SHA.
@@ -6989,7 +6989,7 @@ index e6b208e..57a024c 100644
      fs.with_git_state(Path::new("/project/.git"), false, |state| {
          state
              .refs
-@@ -12713,6 +13571,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -12697,6 +13555,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
                  &agent_ui::thread_metadata_store::ArchivedGitWorktree {
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-a"),
@@ -6997,7 +6997,7 @@ index e6b208e..57a024c 100644
                      main_repo_path: PathBuf::from("/project"),
                      branch_name: Some("feature-a".to_string()),
                      staged_commit_hash: staged_hash,
-@@ -12798,11 +13657,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -12782,11 +13641,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -7010,7 +7010,7 @@ index e6b208e..57a024c 100644
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -12815,6 +13671,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -12799,6 +13655,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
  
      // refs/heads/feature-b already points at "original-sha" (set by
      // add_linked_worktree_for_repo), matching original_commit_hash.
@@ -7018,7 +7018,7 @@ index e6b208e..57a024c 100644
  
      let result = cx
          .spawn(|mut cx| async move {
-@@ -12822,6 +13679,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -12806,6 +13663,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
                  &agent_ui::thread_metadata_store::ArchivedGitWorktree {
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-b"),
@@ -7026,7 +7026,7 @@ index e6b208e..57a024c 100644
                      main_repo_path: PathBuf::from("/project"),
                      branch_name: Some("feature-b".to_string()),
                      staged_commit_hash: staged_hash,
-@@ -12896,11 +13754,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12880,11 +13738,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
          .update(cx, |p, cx| p.git_scans_complete(cx))
          .await;
  
@@ -7039,7 +7039,7 @@ index e6b208e..57a024c 100644
  
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
-@@ -12912,6 +13767,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12896,6 +13751,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
          .unwrap();
  
      // Remove the branch ref so change_branch will fail.
@@ -7047,7 +7047,7 @@ index e6b208e..57a024c 100644
      fs.with_git_state(Path::new("/project/.git"), false, |state| {
          state.refs.remove("refs/heads/feature-d");
      })
-@@ -12923,6 +13779,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12907,6 +13763,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
                  &agent_ui::thread_metadata_store::ArchivedGitWorktree {
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-d"),
@@ -7055,7 +7055,7 @@ index e6b208e..57a024c 100644
                      main_repo_path: PathBuf::from("/project"),
                      branch_name: Some("feature-d".to_string()),
                      staged_commit_hash: staged_hash,
-@@ -12943,6 +13800,20 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -12927,6 +13784,20 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
      );
  }
  
@@ -7076,7 +7076,7 @@ index e6b208e..57a024c 100644
  #[gpui::test]
  async fn test_restore_worktree_thread_uses_main_repo_project_group_key(cx: &mut TestAppContext) {
      // Activating an archived linked worktree thread whose directory has
-@@ -19003,6 +19874,37 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -18987,6 +19858,37 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
              .any(|worktree| worktree.read(cx).id() == replacement_worktree_id)
      }));
  
@@ -7114,7 +7114,7 @@ index e6b208e..57a024c 100644
      let terminal_id = panel
          .update_in(cx, |panel, window, cx| {
              panel.insert_test_terminal("Feature Terminal", true, window, cx)
-@@ -19708,11 +20610,11 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19692,11 +20594,11 @@ async fn test_remote_archive_thread_with_active_connection(
  ) {
      // End-to-end test of archiving a remote thread tied to a linked git
      // worktree. Archival should:
@@ -7131,7 +7131,7 @@ index e6b208e..57a024c 100644
      //
      // The mock remote transport only supports one live `RemoteClient` per
      // connection at a time (each client's `start_proxy` replaces the
-@@ -19848,10 +20750,8 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19832,10 +20734,8 @@ async fn test_remote_archive_thread_with_active_connection(
          other
      });
  
@@ -7144,7 +7144,7 @@ index e6b208e..57a024c 100644
      let remote_connection = project.read_with(cx, |p, cx| p.remote_connection_options(cx).cloned());
  
      // Record the worktree as Zed-created on the client, keyed by the remote
-@@ -19914,9 +20814,10 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19898,9 +20798,10 @@ async fn test_remote_archive_thread_with_active_connection(
          .expect("should open the same-path item on the other remote");
  
      let wt_thread_id = acp::SessionId::new(Arc::from("worktree-thread"));
@@ -7156,7 +7156,7 @@ index e6b208e..57a024c 100644
              session_id: Some(wt_thread_id.clone()),
              agent_id: agent::ZED_AGENT_ID.clone(),
              title: Some("Worktree Thread".into()),
-@@ -19926,8 +20827,8 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19910,8 +20811,8 @@ async fn test_remote_archive_thread_with_active_connection(
              created_at: None,
              interacted_at: None,
              worktree_paths: WorktreePaths::from_path_lists(
@@ -7167,7 +7167,7 @@ index e6b208e..57a024c 100644
              )
              .unwrap(),
              archived: false,
-@@ -19975,13 +20876,14 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19959,13 +20860,14 @@ async fn test_remote_archive_thread_with_active_connection(
      );
  
      assert!(
@@ -7187,7 +7187,7 @@ index e6b208e..57a024c 100644
      );
  
      let entries = visible_entries_as_strings(&sidebar, cx);
-@@ -19989,6 +20891,165 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -19973,6 +20875,165 @@ async fn test_remote_archive_thread_with_active_connection(
          !entries.iter().any(|e| e.contains("Worktree Thread")),
          "archived worktree thread should be hidden from sidebar: {entries:?}"
      );
@@ -7353,7 +7353,7 @@ index e6b208e..57a024c 100644
  }
  
  #[gpui::test]
-@@ -20154,15 +21215,8 @@ async fn test_remote_archive_thread_with_disconnected_remote(
+@@ -20138,15 +21199,8 @@ async fn test_remote_archive_thread_with_disconnected_remote(
      cx: &mut TestAppContext,
      server_cx: &mut TestAppContext,
  ) {
@@ -7371,7 +7371,7 @@ index e6b208e..57a024c 100644
      init_test(cx);
  
      cx.update(|cx| {
-@@ -20609,6 +21663,84 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
+@@ -20593,6 +21647,84 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
      );
  }
  
@@ -7456,7 +7456,7 @@ index e6b208e..57a024c 100644
  fn set_sidebar_test_panel_alpha(alpha: f32, cx: &mut VisualTestContext) {
      cx.update(|window, cx| {
          let mut theme = cx.theme().as_ref().clone();
-@@ -20900,6 +22032,7 @@ fn save_terminal_metadata_with_main_paths(
+@@ -20884,6 +22016,7 @@ fn save_terminal_metadata_with_main_paths(
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
              store.save(
                  TerminalThreadMetadata {
@@ -7464,7 +7464,7 @@ index e6b208e..57a024c 100644
                      terminal_id: agent_ui::TerminalId::test_new(),
                      title: title.into(),
                      custom_title: None,
-@@ -20945,6 +22078,123 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext)
+@@ -20929,6 +22062,123 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext)
      visible_entries_as_strings(sidebar, cx)
  }
  
@@ -7588,7 +7588,7 @@ index e6b208e..57a024c 100644
  #[gpui::test]
  async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -20978,6 +22228,290 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
+@@ -20962,6 +22212,290 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
      });
  }
  
@@ -7879,7 +7879,7 @@ index e6b208e..57a024c 100644
  #[test]
  fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
      use remote::SshConnectionOptions;
-@@ -21011,6 +22545,75 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
+@@ -20995,6 +22529,75 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
  }
  
  
@@ -7955,7 +7955,7 @@ index e6b208e..57a024c 100644
  #[gpui::test]
  async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppContext) {
      let project = init_test_project_with_agent_panel("/project", cx).await;
-@@ -21049,9 +22652,10 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
+@@ -21033,9 +22636,10 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
  }
  
  #[gpui::test]
@@ -7969,7 +7969,7 @@ index e6b208e..57a024c 100644
          let current = recent_projects::RemoteSettings::get_global(cx);
          let configured = recent_projects::RemoteSettings {
              ssh_connections: settings::ExtendingVec(vec![settings::SshConnection {
-@@ -21072,7 +22676,627 @@ fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_matching
+@@ -21056,7 +22660,627 @@ fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_matching
              ..Default::default()
          });
          assert!(!same_terminal_remote_connection(Some(&restored), Some(&metadata)));
