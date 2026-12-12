@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import functools
 import maintenance
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -127,9 +128,21 @@ TEST_FUNCTION = re.compile(
     rf"[ \t]*(?:async[ \t]+)?fn[ \t]+({RUST_TEST_NAME})[ \t]*\("
 )
 CRATE_FILE = re.compile(r"^\+\+\+ b/crates/([A-Za-z0-9_-]+)/.+\.rs$")
+TOKEN = re.compile(r"//|/\*|r#*\"|\"|'")
+CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
+RAW_STRING_OPEN = re.compile(r'r(#*)"')
+API_GET_ATTEMPTS = 4
 
 def run(*args, cwd=None, env=None):
     return capture(args, cwd=cwd, env=env).strip()
+
+def _is_transient_api_failure(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return True
+    stderr = error.stderr if isinstance(error.stderr, str) else ""
+    # Client errors are definitive; 429 is rate limiting and may pass.
+    return not (_is_http_404(error) or re.search(r"HTTP 4(?!29)\d\d", stderr))
+
 
 def api(path, *, method="GET", data=None, token=None):
     command = ["gh", "api", "--method", method, path]
@@ -138,9 +151,19 @@ def api(path, *, method="GET", data=None, token=None):
         env["GH_TOKEN"] = token
     if data is not None:
         command += ["--input", "-"]
-    result = subprocess.run(command, input=json.dumps(data) if data is not None else None,
-                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            check=True, env=env, timeout=60)
+    for attempt in range(API_GET_ATTEMPTS):
+        try:
+            result = subprocess.run(
+                command, input=json.dumps(data) if data is not None else None,
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                check=True, env=env, timeout=60)
+            break
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            # Only idempotent reads repeat; writes could duplicate comments or releases.
+            if (method != "GET" or attempt == API_GET_ATTEMPTS - 1
+                    or not _is_transient_api_failure(error)):
+                raise
+            time.sleep(2 ** attempt)
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
@@ -376,6 +399,183 @@ def check_review(repo, pr, sha, upstream, *, allow_closed=False, published_at=No
         return cache[prefix]
 
     return review_gate(sha, requested_at, reviews, inline, comments, resolve)
+
+def local_manifest_problems(patches, manifest):
+    problems = []
+    regression_cases = manifest.get("regression_cases", [])
+    all_cases = manifest_cases(manifest)
+    if regression_cases != sorted(regression_cases):
+        problems.append("regression_cases is not sorted")
+    total_cases = manifest.get("test_cases", []) + regression_cases
+    if len(total_cases) != len({tuple(case) for case in total_cases}):
+        problems.append("regression manifest contains duplicate selectors")
+    missing = patch_regressions(patches) - all_cases
+    if missing:
+        problems.append("missing patch regressions: " + ", ".join(
+            f"{crate}::{test}" for crate, test in sorted(missing)))
+    return problems
+
+
+def assemble_application(app, upstream, patches):
+    if app.exists():
+        raise ValueError("Source destination must be fresh")
+    run("git", "init", str(app))
+    for key, value in (("user.name", "github-actions[bot]"),
+                       ("user.email", "41898282+github-actions[bot]@users.noreply.github.com"),
+                       ("core.hooksPath", "/dev/null"), ("commit.gpgSign", "false")):
+        run("git", "config", key, value, cwd=app)
+    run("git", "remote", "add", "upstream", f"https://github.com/{UPSTREAM}.git", cwd=app)
+    run("git", "fetch", "--filter=blob:none", "--depth=1", "upstream", upstream, cwd=app)
+    run("git", "checkout", "--detach", "FETCH_HEAD", cwd=app)
+    run("git", "am", "--committer-date-is-author-date", *(str(path) for path in patches), cwd=app)
+    return run("git", "rev-parse", "HEAD", cwd=app)
+
+
+def _blank_rust_segment(segment):
+    return "".join("\n" if char == "\n" else " " for char in segment)
+
+
+def rust_code_only(text):
+    parts = []
+    position = 0
+    while position < len(text):
+        match = TOKEN.search(text, position)
+        if match is None:
+            parts.append(text[position:])
+            break
+        start = match.start()
+        parts.append(text[position:start])
+        token = match.group()
+        if token == "//":
+            end = text.find("\n", start)
+            if end == -1:
+                end = len(text)
+            parts.append(_blank_rust_segment(text[start:end]))
+            position = end
+            continue
+        if token == "/*":
+            depth = 1
+            cursor = start + 2
+            while depth and cursor < len(text):
+                opening = text.find("/*", cursor)
+                closing = text.find("*/", cursor)
+                if closing == -1:
+                    cursor = len(text)
+                    break
+                if opening != -1 and opening < closing:
+                    depth += 1
+                    cursor = opening + 2
+                else:
+                    depth -= 1
+                    cursor = closing + 2
+            parts.append(_blank_rust_segment(text[start:cursor]))
+            position = cursor
+            continue
+        if token.startswith("r"):
+            raw = RAW_STRING_OPEN.match(text, start)
+            if raw is None:
+                parts.append(text[start])
+                position = start + 1
+                continue
+            hashes = raw.group(1)
+            opener_end = raw.end()
+            closing = "\"" + hashes
+            end = text.find(closing, opener_end)
+            end = len(text) if end == -1 else end + len(closing)
+            parts.append(_blank_rust_segment(text[start:end]))
+            position = end
+            continue
+        if token == "\"":
+            cursor = start + 1
+            while cursor < len(text):
+                if text[cursor] == "\\":
+                    cursor += 2
+                elif text[cursor] == "\"":
+                    cursor += 1
+                    break
+                else:
+                    cursor += 1
+            parts.append(_blank_rust_segment(text[start:cursor]))
+            position = cursor
+            continue
+        char = CHAR_LITERAL.match(text, start)
+        if char:
+            parts.append(_blank_rust_segment(char.group(0)))
+            position = char.end()
+        else:
+            parts.append("'")
+            position = start + 1
+    return "".join(parts)
+
+
+@functools.lru_cache(maxsize=None)
+def source_test_functions(app, crate):
+    root = Path(app) / "crates" / crate
+    if not root.is_dir():
+        return frozenset()
+    names = set()
+    for path in sorted(root.rglob("*.rs")):
+        source = rust_code_only(path.read_text(encoding="utf-8"))
+        names.update(match.group(1) for match in TEST_FUNCTION.finditer(source))
+    return frozenset(names)
+
+
+def source_has_test_function(app, crate, test):
+    return test in source_test_functions(Path(app), crate)
+
+
+def local_gate_cargo_selection(packages):
+    packages = sorted(set(packages) | {"zed"})
+    selection = ["--lib"] if any(package != "zed" for package in packages) else []
+    for package in packages:
+        if package == "zed":
+            selection.extend(("--bin", "zed"))
+        selection.extend(("-p", package))
+    return selection
+
+
+def local_gate(workdir):
+    """Reproduce the CI source assembly and the Linux compile gate before any push."""
+    upstream = os.environ.get("UPSTREAM_SHA", "")
+    if not SHA.fullmatch(upstream):
+        raise ValueError("UPSTREAM_SHA must be an exact commit")
+    patches, patchset = patch_identity(ROOT / "patches")
+    manifest = strict_json((ROOT / "patches/source.json").read_text(), "Regression manifest")
+    problems = local_manifest_problems(patches, manifest)
+    if problems:
+        raise ValueError("; ".join(problems))
+    workdir.mkdir(parents=True)
+    app = workdir / "app"
+    sha = assemble_application(app, upstream, patches)
+    tree = run("git", "rev-parse", "HEAD^{tree}", cwd=app)
+    misses = []
+    for crate, test in manifest_cases(manifest):
+        if not source_has_test_function(app, crate, test):
+            misses.append(f"{crate}::{test}")
+    if misses:
+        raise ValueError("Manifest selectors missing from assembled source: " + ", ".join(misses))
+    env = os.environ.copy()
+    diff = capture(["git", "diff", "--no-ext-diff", "--unified=3", upstream, "HEAD", "--", "crates"], cwd=app, env=env)
+    packages = {package for package, _ in manifest_cases(manifest) | added_cases(diff)}
+    selection = local_gate_cargo_selection(packages)
+    cargo_config = workdir / ".cargo"
+    cargo_config.mkdir()
+    shutil.copy2(app / ".cargo/ci-config.toml", cargo_config / "config.toml")
+    env = os.environ.copy()
+    env.update(CARGO_TERM_COLOR="never", CI="true")
+    if os.environ.get("LOCAL_GATE_LINUX_DEPS") == "1":
+        subprocess.run(["bash", "script/linux"], cwd=app, env=env, check=True)
+    for name, cargo_command in (("cargo-check", ["cargo", "check", "--locked", "--tests", *selection]),
+                                ("cargo-test-no-run", ["cargo", "test", "--locked", "--no-run", *selection])):
+        log = workdir / f"{name}.log"
+        with log.open("w") as stream:
+            result = subprocess.run(cargo_command, cwd=app, env=env, text=True,
+                                    stdout=stream, stderr=subprocess.STDOUT)
+        lines = log.read_text().splitlines()
+        if result.returncode or any(line.startswith("warning:") for line in lines):
+            raise ValueError(f"{name} failed; see {log}")
+    print(f"LOCAL GATE PASSED application={sha} tree={tree} patchset={patchset}")
+
 
 def patch_identity(directory):
     patches = sorted(directory.glob("*.patch"))
@@ -4545,18 +4745,7 @@ def prepare(app, *, shared=False):
            source_depth=len(patches) + 1,
            repair_pr=state["number"] if state else "",
            repair_head=state["head"] if state else "")
-    if app.exists():
-        raise ValueError("Source destination must be fresh")
-    run("git", "init", str(app))
-    for key, value in (("user.name", "github-actions[bot]"),
-                       ("user.email", "41898282+github-actions[bot]@users.noreply.github.com"),
-                       ("core.hooksPath", "/dev/null"), ("commit.gpgSign", "false")):
-        run("git", "config", key, value, cwd=app)
-    run("git", "remote", "add", "upstream", f"https://github.com/{UPSTREAM}.git", cwd=app)
-    run("git", "fetch", "--filter=blob:none", "--depth=1", "upstream", upstream, cwd=app)
-    run("git", "checkout", "--detach", "FETCH_HEAD", cwd=app)
-    run("git", "am", "--committer-date-is-author-date", *(str(path) for path in patches), cwd=app)
-    sha = run("git", "rev-parse", "HEAD", cwd=app)
+    sha = assemble_application(app, upstream, patches)
     if unfinished and sha != unfinished["candidate"]["application_sha"]:
         raise ValueError("Unfinished review application did not reproduce from the current patch series")
     if shared and (not state or not state.get("policy")):
@@ -5598,7 +5787,7 @@ def main():
     parser.add_argument("command", choices=(
         "prepare", "test", "build", "publish", "repair", "check-policy", "land",
         "check-upstream-recipe", "prepare-shared", "check-shared-execution",
-        "record-artifact-receipt"))
+        "record-artifact-receipt", "local-gate"))
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     commands = {"prepare": prepare, "test": test_patches, "build": build,
@@ -5607,6 +5796,7 @@ def main():
                 "prepare-shared": lambda app: prepare(app, shared=True),
                 "check-shared-execution": lambda _: check_shared_execution(),
                 "record-artifact-receipt": record_artifact_receipt,
+                "local-gate": local_gate,
                 "check-upstream-recipe": lambda app: verify_upstream_recipes(
                     app, os.environ["UPSTREAM_SHA"])}
     if args.command in {"test", "build"}:

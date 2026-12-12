@@ -6,10 +6,10 @@ Subject: [PATCH 06/11] Manage the persistent terminal lifecycle and shpool
 
 
 diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
-index 6927468e98..4125905355 100644
+index d2bf29b..f30c477 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
-@@ -12054,6 +12054,7 @@ mod tests {
+@@ -12069,6 +12069,7 @@ mod tests {
                      cx,
                      vec![],
                      PathStyle::local(),
@@ -18,7 +18,7 @@ index 6927468e98..4125905355 100644
              })
              .await
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 88b2d43583..403b20fb7f 100644
+index 988ef02..d2ab9b4 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -2560,6 +2560,7 @@ impl AgentPanel {
@@ -29,7 +29,7 @@ index 88b2d43583..403b20fb7f 100644
          })
      }
  
-@@ -7847,6 +7848,7 @@ mod tests {
+@@ -7807,6 +7808,7 @@ mod tests {
              worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
              remote_connection: None,
              working_directory: None,
@@ -37,7 +37,7 @@ index 88b2d43583..403b20fb7f 100644
          };
          assert_eq!(metadata.working_directory, None);
  
-@@ -7987,6 +7989,7 @@ mod tests {
+@@ -7947,6 +7949,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -45,7 +45,7 @@ index 88b2d43583..403b20fb7f 100644
          };
          let terminal_id = metadata.terminal_id;
          panel
-@@ -8160,6 +8163,7 @@ mod tests {
+@@ -8120,6 +8123,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -53,7 +53,7 @@ index 88b2d43583..403b20fb7f 100644
          };
          panel
              .update_in(&mut cx, |panel, window, cx| {
-@@ -10596,6 +10600,7 @@ mod tests {
+@@ -10556,6 +10560,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -61,7 +61,7 @@ index 88b2d43583..403b20fb7f 100644
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -10647,6 +10652,7 @@ mod tests {
+@@ -10607,6 +10612,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -70,7 +70,7 @@ index 88b2d43583..403b20fb7f 100644
  
          panel.update_in(&mut cx, |panel, window, cx| {
 diff --git a/crates/agent_ui/src/terminal_thread_metadata_store.rs b/crates/agent_ui/src/terminal_thread_metadata_store.rs
-index a6b11a0a73..db176fabbb 100644
+index a6b11a0..db176fa 100644
 --- a/crates/agent_ui/src/terminal_thread_metadata_store.rs
 +++ b/crates/agent_ui/src/terminal_thread_metadata_store.rs
 @@ -10,22 +10,52 @@ use db::{
@@ -3503,10 +3503,10 @@ index a6b11a0a73..db176fabbb 100644
 +    }
  }
 diff --git a/crates/db/src/db.rs b/crates/db/src/db.rs
-index 7cb4def94f..9be3833a9c 100644
+index 7622064..4a681cf 100644
 --- a/crates/db/src/db.rs
 +++ b/crates/db/src/db.rs
-@@ -32,6 +32,7 @@ pub struct DomainMigration {
+@@ -33,6 +33,7 @@ pub struct DomainMigration {
      pub migrations: &'static [&'static str],
      pub dependencies: &'static [&'static str],
      pub should_allow_migration_change: fn(usize, &str, &str) -> bool,
@@ -3514,7 +3514,7 @@ index 7cb4def94f..9be3833a9c 100644
  }
  
  inventory::collect!(DomainMigration);
-@@ -51,7 +52,13 @@ impl Migrator for AppMigrator {
+@@ -52,7 +53,13 @@ impl Migrator for AppMigrator {
          let sorted = topological_sort(&registrations);
          for reg in &sorted {
              let mut should_allow = reg.should_allow_migration_change;
@@ -3529,7 +3529,7 @@ index 7cb4def94f..9be3833a9c 100644
          }
          Ok(())
      }
-@@ -279,6 +286,7 @@ macro_rules! static_connection {
+@@ -316,6 +323,7 @@ macro_rules! static_connection {
                  migrations: <$t as $crate::sqlez::domain::Domain>::MIGRATIONS,
                  dependencies: &[$(<$d as $crate::sqlez::domain::Domain>::NAME),*],
                  should_allow_migration_change: <$t as $crate::sqlez::domain::Domain>::should_allow_migration_change,
@@ -3538,7 +3538,7 @@ index 7cb4def94f..9be3833a9c 100644
          }
      }
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index 277f81d66e..57ecd01d89 100644
+index d588f4a..e234082 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
 @@ -19,6 +19,8 @@ pub mod task_inventory;
@@ -3559,7 +3559,7 @@ index 277f81d66e..57ecd01d89 100644
      node: Option<NodeRuntime>,
      search_history: SearchHistory,
      search_included_history: SearchHistory,
-@@ -1472,9 +1476,9 @@ impl Project {
+@@ -1470,9 +1474,9 @@ impl Project {
  
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3572,7 +3572,7 @@ index 277f81d66e..57ecd01d89 100644
                  node: Some(node),
                  search_history: Self::new_search_history(),
                  environment,
-@@ -1715,9 +1719,9 @@ impl Project {
+@@ -1713,9 +1717,9 @@ impl Project {
                  remote_client: Some(remote.clone()),
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3585,7 +3585,7 @@ index 277f81d66e..57ecd01d89 100644
                  node: Some(node),
                  search_history: Self::new_search_history(),
                  environment,
-@@ -1732,6 +1736,8 @@ impl Project {
+@@ -1730,6 +1734,8 @@ impl Project {
                  last_worktree_paths: WorktreePaths::default(),
              };
  
@@ -3594,7 +3594,7 @@ index 277f81d66e..57ecd01d89 100644
              // remote server -> local machine handlers
              remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &cx.entity());
              remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.buffer_store);
-@@ -2010,9 +2016,9 @@ impl Project {
+@@ -2008,9 +2014,9 @@ impl Project {
                  agent_server_store,
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3607,7 +3607,7 @@ index 277f81d66e..57ecd01d89 100644
                  node: None,
                  search_history: Self::new_search_history(),
                  search_included_history: Self::new_search_history(),
-@@ -2190,6 +2196,49 @@ impl Project {
+@@ -2188,6 +2194,49 @@ impl Project {
          Self::test_project(fs, root_paths, true, cx).await
      }
  
@@ -3658,7 +3658,7 @@ index 277f81d66e..57ecd01d89 100644
      async fn test_project(
          fs: Arc<dyn Fs>,
 diff --git a/crates/project/src/terminals.rs b/crates/project/src/terminals.rs
-index 4c9d083284..f078eb75af 100644
+index 4c9d083..f078eb7 100644
 --- a/crates/project/src/terminals.rs
 +++ b/crates/project/src/terminals.rs
 @@ -5,19 +5,21 @@ use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
@@ -6955,7 +6955,7 @@ index 4c9d083284..f078eb75af 100644
 +    }
  }
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 86f9534168..144891b38b 100644
+index 86f9534..144891b 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -3540,6 +3540,7 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
@@ -6991,7 +6991,7 @@ index 86f9534168..144891b38b 100644
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
 diff --git a/crates/sqlez/src/domain.rs b/crates/sqlez/src/domain.rs
-index 437a13d7a8..811450eb5e 100644
+index 437a13d..811450e 100644
 --- a/crates/sqlez/src/domain.rs
 +++ b/crates/sqlez/src/domain.rs
 @@ -7,6 +7,13 @@ pub trait Domain: 'static {
@@ -7022,10 +7022,10 @@ index 437a13d7a8..811450eb5e 100644
      }
  }
 diff --git a/crates/sqlez/src/migrations.rs b/crates/sqlez/src/migrations.rs
-index 69dba7f0ad..d87646f38e 100644
+index 6f082db..2332801 100644
 --- a/crates/sqlez/src/migrations.rs
 +++ b/crates/sqlez/src/migrations.rs
-@@ -39,6 +39,26 @@ impl Connection {
+@@ -70,6 +70,26 @@ impl Connection {
          domain: &'static str,
          migrations: &[&'static str],
          should_allow_migration_change: &mut dyn FnMut(usize, &str, &str) -> bool,
@@ -7052,7 +7052,7 @@ index 69dba7f0ad..d87646f38e 100644
      ) -> Result<()> {
          self.with_savepoint("migrating", || {
              // Setup the migrations table unconditionally
-@@ -49,27 +69,81 @@ impl Connection {
+@@ -80,17 +100,70 @@ impl Connection {
                      migration TEXT
                  )"})?()?;
  
@@ -7120,6 +7120,15 @@ index 69dba7f0ad..d87646f38e 100644
 +                relocated = true;
 +            }
  
+             if completed_migrations
+                 .iter()
+-                .skip(migrations.len())
+-                .any(|(_, _, migration)| !is_additive_migration(migration))
++                .any(|(&step, migration)| step >= migrations.len() && !is_additive_migration(migration))
+             {
+                 anyhow::bail!(UnknownMigrationsError {
+                     domain,
+@@ -102,17 +175,17 @@ impl Connection {
              let mut store_completed_migration = self
                  .exec_bound("INSERT INTO migrations (domain, step, migration) VALUES (?, ?, ?)")?;
  
@@ -7141,7 +7150,7 @@ index 69dba7f0ad..d87646f38e 100644
                      // Reformat completed migrations with the current `sqlformat` version, so that past migrations stored
                      // conform to the new formatting rules.
                      let completed_migration = sqlformat::format(
-@@ -150,6 +224,24 @@ impl Connection {
+@@ -193,6 +266,24 @@ impl Connection {
      }
  }
  
@@ -7166,7 +7175,7 @@ index 69dba7f0ad..d87646f38e 100644
  #[cfg(test)]
  mod test {
      use indoc::indoc;
-@@ -393,4 +485,143 @@ mod test {
+@@ -471,4 +562,143 @@ mod test {
      fn disallow_migration_change(_: usize, _: &str, _: &str) -> bool {
          false
      }
@@ -7311,7 +7320,7 @@ index 69dba7f0ad..d87646f38e 100644
 +    }
  }
 diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
-index a2c7c3f840..26e2669e84 100644
+index a2c7c3f..26e2669 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
 @@ -43,7 +43,7 @@ use std::{
@@ -8451,7 +8460,7 @@ index a2c7c3f840..26e2669e84 100644
 +    }
  }
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index 96bb8773d7..1ff0cfea91 100644
+index 96bb877..1ff0cfe 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
 @@ -89,6 +89,13 @@ pub struct SendText(String);

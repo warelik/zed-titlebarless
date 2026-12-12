@@ -5,7 +5,7 @@ Subject: [PATCH 04/11] Handle SSH authentication, reconnect and feedback
 
 
 diff --git a/crates/askpass/src/askpass.rs b/crates/askpass/src/askpass.rs
-index 8559bba9be..1af3763212 100644
+index 8559bba..1af3763 100644
 --- a/crates/askpass/src/askpass.rs
 +++ b/crates/askpass/src/askpass.rs
 @@ -36,18 +36,59 @@ use util::{paths::PathExt, shell::ShellKind};
@@ -330,10 +330,10 @@ index 8559bba9be..1af3763212 100644
      }
  }
 diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
-index 7729da5084..cd3573d78d 100644
+index a6ccbaf..c295338 100644
 --- a/crates/git/src/repository.rs
 +++ b/crates/git/src/repository.rs
-@@ -4029,6 +4029,9 @@ async fn run_askpass_command(
+@@ -4070,6 +4070,9 @@ async fn run_askpass_command(
          // hooks), so completion is determined by the process itself.
          result = ask_pass.run(None).fuse() => {
              match result {
@@ -344,10 +344,10 @@ index 7729da5084..cd3573d78d 100644
                      Err(anyhow!(REMOTE_CANCELLED_BY_USER))?
                  }
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index d036d7c5b0..8d8a285176 100644
+index ecf1412..ea8d827 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
-@@ -3998,6 +3998,10 @@ impl Project {
+@@ -3996,6 +3996,10 @@ impl Project {
          }
      }
  
@@ -359,7 +359,7 @@ index d036d7c5b0..8d8a285176 100644
          &mut self,
          _: Entity<SettingsObserver>,
 diff --git a/crates/project_benchmarks/src/main.rs b/crates/project_benchmarks/src/main.rs
-index 60afe80659..dc9ff100dc 100644
+index 60afe80..dc9ff10 100644
 --- a/crates/project_benchmarks/src/main.rs
 +++ b/crates/project_benchmarks/src/main.rs
 @@ -48,7 +48,7 @@ impl RemoteClientDelegate for BenchmarkRemoteClient {
@@ -381,7 +381,7 @@ index 60afe80659..dc9ff100dc 100644
                      }
                  }
 diff --git a/crates/recent_projects/src/disconnected_overlay.rs b/crates/recent_projects/src/disconnected_overlay.rs
-index 14b5684ed3..7755fc476f 100644
+index 14b5684..7755fc4 100644
 --- a/crates/recent_projects/src/disconnected_overlay.rs
 +++ b/crates/recent_projects/src/disconnected_overlay.rs
 @@ -1,8 +1,12 @@
@@ -563,8 +563,6 @@ index 14b5684ed3..7755fc476f 100644
 -    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
 -        self.finished = true;
 -        cx.emit(DismissEvent)
--    }
--}
 +    fn finish_reconnect_attempt(
 +        result: anyhow::Result<WindowHandle<MultiWorkspace>>,
 +        window_handle: WindowHandle<MultiWorkspace>,
@@ -598,14 +596,16 @@ index 14b5684ed3..7755fc476f 100644
 +                    .log_err();
 +            }
 +        }
++
++        result?;
++        Ok(())
+     }
+-}
  
 -impl Render for DisconnectedOverlay {
 -    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 -        let can_reconnect = matches!(self.host, Host::RemoteServerProject(..));
-+        result?;
-+        Ok(())
-+    }
- 
+-
 -        let message = match &self.host {
 +    fn message_for_host(host: &Host, cx: &App) -> String {
 +        match host {
@@ -1007,7 +1007,7 @@ index 14b5684ed3..7755fc476f 100644
 +    }
 +}
 diff --git a/crates/recent_projects/src/recent_projects.rs b/crates/recent_projects/src/recent_projects.rs
-index fac31fc26f..e36b1e0c34 100644
+index fac31fc..e36b1e0 100644
 --- a/crates/recent_projects/src/recent_projects.rs
 +++ b/crates/recent_projects/src/recent_projects.rs
 @@ -2097,10 +2097,13 @@ impl RecentProjectsDelegate {
@@ -1029,7 +1029,7 @@ index fac31fc26f..e36b1e0c34 100644
                      cx.spawn_in(window, async move |_, cx| {
                          open_remote_project(connection.clone(), paths, app_state, open_options, cx)
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 627687a322..22adf7fcf9 100644
+index 627687a..22adf7f 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
@@ -1101,7 +1101,7 @@ index 627687a322..22adf7fcf9 100644
 +        options.ensure_route_available()?;
 +        if options.args.is_some() || options.port_forwards.is_some() {
 +            return Ok(());
-+        }
+         }
 +
 +        let profile = if let Some(nickname) = &options.nickname {
 +            Some(self.unique_ssh_profile(options).with_context(|| {
@@ -1115,7 +1115,7 @@ index 627687a322..22adf7fcf9 100644
 +        };
 +        if let Some(profile) = profile {
 +            Self::fill_ssh_connection_options(options, profile);
-         }
++        }
 +        Ok(())
 +    }
 +
@@ -1542,7 +1542,7 @@ index 627687a322..22adf7fcf9 100644
          cx.update(|cx| {
              let state = AppState::test(cx);
 diff --git a/crates/recent_projects/src/remote_servers.rs b/crates/recent_projects/src/remote_servers.rs
-index da25f9f558..115bce0fe9 100644
+index da25f9f..115bce0 100644
 --- a/crates/recent_projects/src/remote_servers.rs
 +++ b/crates/recent_projects/src/remote_servers.rs
 @@ -1606,15 +1606,18 @@ impl RemoteServerProjects {
@@ -1588,7 +1588,7 @@ index da25f9f558..115bce0fe9 100644
          let connection = connect(
              ConnectionIdentifier::setup(),
 diff --git a/crates/recent_projects/src/sidebar_recent_projects.rs b/crates/recent_projects/src/sidebar_recent_projects.rs
-index a190582a3f..fc4e768300 100644
+index a190582..fc4e768 100644
 --- a/crates/recent_projects/src/sidebar_recent_projects.rs
 +++ b/crates/recent_projects/src/sidebar_recent_projects.rs
 @@ -260,10 +260,13 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
@@ -1610,7 +1610,7 @@ index a190582a3f..fc4e768300 100644
                      cx.spawn_in(window, async move |_, cx| {
                          open_remote_project(connection.clone(), paths, app_state, open_options, cx)
 diff --git a/crates/remote/src/remote.rs b/crates/remote/src/remote.rs
-index 609da36ac2..3d86838374 100644
+index 609da36..3d86838 100644
 --- a/crates/remote/src/remote.rs
 +++ b/crates/remote/src/remote.rs
 @@ -9,9 +9,10 @@ mod transport;
@@ -1628,7 +1628,7 @@ index 609da36ac2..3d86838374 100644
  pub use remote_identity::RemoteConnectionIdentity;
  pub use transport::docker::DockerConnectionOptions;
 diff --git a/crates/remote/src/remote_client.rs b/crates/remote/src/remote_client.rs
-index d524cc56e8..26469cb6cd 100644
+index e66697e..48a464e 100644
 --- a/crates/remote/src/remote_client.rs
 +++ b/crates/remote/src/remote_client.rs
 @@ -27,7 +27,7 @@ use futures::{
@@ -1640,7 +1640,7 @@ index d524cc56e8..26469cb6cd 100644
  };
  use parking_lot::Mutex;
  
-@@ -133,11 +133,21 @@ pub enum Interactive {
+@@ -134,11 +134,21 @@ pub enum Interactive {
      No,
  }
  
@@ -1663,7 +1663,7 @@ index d524cc56e8..26469cb6cd 100644
          cancellation: oneshot::Receiver<()>,
          cx: &mut AsyncApp,
      );
-@@ -167,7 +177,11 @@ const RECONNECT_HANDSHAKE_TIMEOUT: Duration =
+@@ -168,7 +178,11 @@ const RECONNECT_HANDSHAKE_TIMEOUT: Duration =
      Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 15 });
  const RESYNC_TIMEOUT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 15 });
  
@@ -1676,7 +1676,7 @@ index d524cc56e8..26469cb6cd 100644
  
  enum State {
      Connecting,
-@@ -195,7 +209,9 @@ enum State {
+@@ -196,7 +210,9 @@ enum State {
          error: anyhow::Error,
          attempts: usize,
      },
@@ -1687,7 +1687,7 @@ index d524cc56e8..26469cb6cd 100644
      ServerNotRunning,
  }
  
-@@ -206,7 +222,7 @@ impl fmt::Display for State {
+@@ -207,7 +223,7 @@ impl fmt::Display for State {
              Self::Connected { .. } => write!(f, "connected"),
              Self::Reconnecting => write!(f, "reconnecting"),
              Self::ReconnectFailed { .. } => write!(f, "reconnect failed"),
@@ -1696,7 +1696,7 @@ index d524cc56e8..26469cb6cd 100644
              Self::HeartbeatMissed { .. } => write!(f, "heartbeat missed"),
              Self::ServerNotRunning { .. } => write!(f, "server not running"),
          }
-@@ -236,7 +252,7 @@ impl State {
+@@ -237,7 +253,7 @@ impl State {
              | Self::ReconnectFailed { .. } => true,
              State::Connecting
              | State::Reconnecting
@@ -1705,7 +1705,7 @@ index d524cc56e8..26469cb6cd 100644
              | State::ServerNotRunning => false,
          }
      }
-@@ -324,7 +340,7 @@ impl From<&State> for ConnectionState {
+@@ -325,7 +341,7 @@ impl From<&State> for ConnectionState {
              State::Connected { .. } => Self::Connected,
              State::Reconnecting | State::ReconnectFailed { .. } => Self::Reconnecting,
              State::HeartbeatMissed { .. } => Self::HeartbeatMissed,
@@ -1714,7 +1714,7 @@ index d524cc56e8..26469cb6cd 100644
              State::ServerNotRunning => Self::Disconnected,
          }
      }
-@@ -341,7 +357,7 @@ pub struct RemoteClient {
+@@ -342,7 +358,7 @@ pub struct RemoteClient {
      reconnect_task: Option<Task<()>>,
  }
  
@@ -1723,7 +1723,7 @@ index d524cc56e8..26469cb6cd 100644
  pub enum RemoteClientEvent {
      Disconnected { server_not_running: bool },
      Reconnected,
-@@ -625,7 +641,7 @@ impl RemoteClient {
+@@ -626,7 +642,7 @@ impl RemoteClient {
          }
  
          let state = self.state.take().unwrap();
@@ -1732,7 +1732,7 @@ index d524cc56e8..26469cb6cd 100644
              State::Connected {
                  remote_connection,
                  delegate,
-@@ -641,17 +657,22 @@ impl RemoteClient {
+@@ -642,17 +658,22 @@ impl RemoteClient {
              } => {
                  drop(multiplex_task);
                  drop(heartbeat_task);
@@ -1759,7 +1759,7 @@ index d524cc56e8..26469cb6cd 100644
              | State::ServerNotRunning => unreachable!(),
          };
  
-@@ -661,7 +682,7 @@ impl RemoteClient {
+@@ -662,7 +683,7 @@ impl RemoteClient {
                  "Failed to reconnect to after {} attempts, giving up",
                  MAX_RECONNECT_ATTEMPTS
              );
@@ -1768,7 +1768,7 @@ index d524cc56e8..26469cb6cd 100644
              return Ok(());
          }
  
-@@ -675,11 +696,31 @@ impl RemoteClient {
+@@ -676,11 +697,31 @@ impl RemoteClient {
          let unique_identifier = self.unique_identifier.clone();
          let client = self.client.clone();
          let reconnect_task = cx.spawn(async move |this, cx| {
@@ -1802,7 +1802,7 @@ index d524cc56e8..26469cb6cd 100644
                          attempts: $attempts,
                          remote_connection: $remote_connection,
                          delegate: $delegate,
-@@ -687,6 +728,12 @@ impl RemoteClient {
+@@ -688,6 +729,12 @@ impl RemoteClient {
                  };
              }
  
@@ -1815,7 +1815,7 @@ index d524cc56e8..26469cb6cd 100644
              if let Err(error) = remote_connection
                  .kill()
                  .await
-@@ -712,7 +759,22 @@ impl RemoteClient {
+@@ -713,7 +760,22 @@ impl RemoteClient {
                          )
                      })
                      .await
@@ -1839,7 +1839,7 @@ index d524cc56e8..26469cb6cd 100644
  
                  let io_task = remote_connection.start_proxy(
                      unique_identifier,
-@@ -783,7 +845,7 @@ impl RemoteClient {
+@@ -784,7 +846,7 @@ impl RemoteClient {
                                      error
                                  );
                              }
@@ -1848,7 +1848,7 @@ index d524cc56e8..26469cb6cd 100644
                                  log::error!("Reconnect attempt failed and all attempts exhausted");
                              }
                          }
-@@ -973,8 +1035,7 @@ impl RemoteClient {
+@@ -974,8 +1036,7 @@ impl RemoteClient {
      fn try_set_state(&mut self, cx: &mut Context<Self>, map: impl FnOnce(&State) -> Option<State>) {
          let new_state = self.state.as_ref().and_then(map);
          if let Some(new_state) = new_state {
@@ -1858,7 +1858,7 @@ index d524cc56e8..26469cb6cd 100644
          }
      }
  
-@@ -1088,6 +1149,14 @@ impl RemoteClient {
+@@ -1100,6 +1161,14 @@ impl RemoteClient {
          self.connection_state() == ConnectionState::Disconnected
      }
  
@@ -1873,7 +1873,7 @@ index d524cc56e8..26469cb6cd 100644
      pub fn path_style(&self) -> PathStyle {
          self.path_style
      }
-@@ -1480,6 +1549,431 @@ impl RemoteConnectionOptions {
+@@ -1492,6 +1561,431 @@ impl RemoteConnectionOptions {
      }
  }
  
@@ -2306,10 +2306,10 @@ index d524cc56e8..26469cb6cd 100644
      fn from(opts: SshConnectionOptions) -> Self {
          RemoteConnectionOptions::Ssh(opts)
 diff --git a/crates/remote/src/transport/mock.rs b/crates/remote/src/transport/mock.rs
-index 5705960c69..926ba79083 100644
+index bd0e0b9..bcba773 100644
 --- a/crates/remote/src/transport/mock.rs
 +++ b/crates/remote/src/transport/mock.rs
-@@ -526,7 +526,9 @@ impl RemoteClientDelegate for MockDelegate {
+@@ -576,7 +576,9 @@ impl RemoteClientDelegate for MockDelegate {
      fn ask_password(
          &self,
          _prompt: String,
@@ -2321,7 +2321,7 @@ index 5705960c69..926ba79083 100644
          _cx: &mut AsyncApp,
      ) {
 diff --git a/crates/remote/src/transport/ssh.rs b/crates/remote/src/transport/ssh.rs
-index 1693f5ebae..85798c73f8 100644
+index 1693f5e..85798c7 100644
 --- a/crates/remote/src/transport/ssh.rs
 +++ b/crates/remote/src/transport/ssh.rs
 @@ -34,6 +34,7 @@ use std::{
@@ -2798,7 +2798,7 @@ index 1693f5ebae..85798c73f8 100644
 +    }
  }
 diff --git a/crates/remote_connection/src/remote_connection.rs b/crates/remote_connection/src/remote_connection.rs
-index c87ba6c533..0c1bacff26 100644
+index c87ba6c..0c1bacf 100644
 --- a/crates/remote_connection/src/remote_connection.rs
 +++ b/crates/remote_connection/src/remote_connection.rs
 @@ -5,8 +5,8 @@ use askpass::EncryptedPassword;
@@ -2926,6 +2926,8 @@ index c87ba6c533..0c1bacff26 100644
 -                .update(cx, |_, window, cx| {
 -                    self.ui.update(cx, |modal, cx| {
 -                        modal.set_prompt(prompt, tx, cancellation, window, cx);
+-                    })
+-                })
 +            tx.send(Ok(password)).ok();
 +            return;
 +        }
@@ -2935,7 +2937,7 @@ index c87ba6c533..0c1bacff26 100644
 +                "SSH password requested during background reconnect, but interactive prompt is unavailable"
 +            );
 +            tx.send(Err(askpass::AskPassCancelReason::PromptUnavailable))
-+                .ok();
+                 .ok();
 +            return;
 +        };
 +
@@ -2947,7 +2949,7 @@ index c87ba6c533..0c1bacff26 100644
 +                    .flatten()
 +                    .is_some_and(|multi_workspace| {
 +                        multi_workspace.read(cx).workspace().entity_id() != origin
-                     })
++                    })
 +            });
 +            if switched_workspace {
 +                return false;
@@ -2965,8 +2967,7 @@ index c87ba6c533..0c1bacff26 100644
 +                        .await
 +                        .map_err(|_| askpass::AskPassCancelReason::CancelledByUser);
 +                    tx.send(result).ok();
-                 })
--                .ok();
++                })
 +                .detach();
 +            }
 +            Ok(false) => {
@@ -3079,7 +3080,7 @@ index c87ba6c533..0c1bacff26 100644
          cx.update(|cx| {
              let settings_store = SettingsStore::test(cx);
 diff --git a/crates/workspace/src/modal_layer.rs b/crates/workspace/src/modal_layer.rs
-index a0f8373b06..cfa034a1e2 100644
+index a0f8373..cfa034a 100644
 --- a/crates/workspace/src/modal_layer.rs
 +++ b/crates/workspace/src/modal_layer.rs
 @@ -1,5 +1,5 @@
@@ -3103,10 +3104,10 @@ index a0f8373b06..cfa034a1e2 100644
          self.active_modal.is_some()
      }
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index a699b3d992..d5251df49f 100644
+index 056441b..66618e9 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -9098,6 +9098,10 @@ impl Workspace {
+@@ -9097,6 +9097,10 @@ impl Workspace {
          self.modal_layer.read(cx).active_modal()
      }
  
@@ -3118,10 +3119,10 @@ index a699b3d992..d5251df49f 100644
      /// it will be hidden. If a different modal is active, it will be replaced with the new one.
      /// If no modal is active, the new modal will be shown.
 diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
-index b9eb541d87..cc669e50d4 100644
+index ff6fa55..9fbf74b 100644
 --- a/crates/zed/src/main.rs
 +++ b/crates/zed/src/main.rs
-@@ -1919,6 +1919,7 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1921,6 +1921,7 @@ pub(crate) async fn restore_or_create_workspace(
      let kvp = cx.update(|cx| KeyValueStore::global(cx));
      if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
          let mut error_count = 0;
@@ -3129,7 +3130,7 @@ index b9eb541d87..cc669e50d4 100644
          for multi_workspace in multi_workspaces {
              let result = match &multi_workspace.active_workspace.location {
                  SerializedWorkspaceLocation::Local => {
-@@ -1928,12 +1929,6 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1930,12 +1931,6 @@ pub(crate) async fn restore_or_create_workspace(
                  }
                  SerializedWorkspaceLocation::Remote(connection_options) => {
                      let mut connection_options = connection_options.clone();
@@ -3142,7 +3143,7 @@ index b9eb541d87..cc669e50d4 100644
  
                      let paths = multi_workspace
                          .active_workspace
-@@ -1944,6 +1939,15 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1946,6 +1941,15 @@ pub(crate) async fn restore_or_create_workspace(
                          .collect::<Vec<_>>();
                      let state = multi_workspace.state.clone();
                      async {
@@ -3158,7 +3159,7 @@ index b9eb541d87..cc669e50d4 100644
                          let window = open_remote_project(
                              connection_options,
                              paths,
-@@ -1977,7 +1981,11 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1979,7 +1983,11 @@ pub(crate) async fn restore_or_create_workspace(
          }
  
          if error_count > 0 {
@@ -3172,7 +3173,7 @@ index b9eb541d87..cc669e50d4 100644
              // Try to find an active workspace to show the toast
              let toast_shown = cx.update(|cx| show_toast_in_active_workspace(&message, cx));
 diff --git a/crates/zed/src/zed/open_listener.rs b/crates/zed/src/zed/open_listener.rs
-index 5bd23af02d..1f113b3b6b 100644
+index 5bd23af..1f113b3 100644
 --- a/crates/zed/src/zed/open_listener.rs
 +++ b/crates/zed/src/zed/open_listener.rs
 @@ -949,11 +949,18 @@ async fn open_workspaces(

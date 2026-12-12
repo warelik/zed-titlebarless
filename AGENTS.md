@@ -21,6 +21,10 @@ release maintenance.
   the number of patch files. Before freezing candidate identities, replay the
   complete filename-sorted series with the workflow Git options and record the
   resulting commit SHA. Equal trees do not make commit identities interchangeable.
+  Export logical patches with `git format-patch --zero-commit --no-stat
+  --no-signature --filename-max-length=100 --diff-algorithm=patience`; the default
+  algorithm can present moved upstream tests as added lines, which CI then
+  requires in the regression manifest.
 - Preserve the requested downstream behavior, necessary fixes, compatibility, and
   regression tests. Do not add unsolicited features or develop the fork for its
   own sake.
@@ -57,6 +61,12 @@ release maintenance.
   freeze the new exact commit and repeat the gate before sending it to GitHub.
   Compilation of another commit, tree or package selection is not evidence.
   Repeat the gate if a later repair changes the application source.
+  Run the gate as `UPSTREAM_SHA=<selected upstream> python3 scripts/release.py
+  local-gate <new directory>` inside a disposable Linux container with the
+  snapshot's Rust toolchain; `LOCAL_GATE_LINUX_DEPS=1` installs `script/linux`
+  dependencies there. It assembles the series as CI does and rejects an unsorted
+  or incomplete regression manifest and selectors without a test function. Only
+  `LOCAL GATE PASSED` with the expected application commit counts.
 - Finish source selection, patch application, all review findings and ordinary
   repairs before starting other tests, compilation, packaging or expensive
   validation. During preparation use source inspection, bounded mechanical checks
@@ -107,6 +117,8 @@ release maintenance.
   Missing or incomplete native history blocks the attempt. An older trusted pin
   without this guard must use the existing reviewed read-only bootstrap before
   preparing any draft or final-attempt reservation.
+  Re-running failed jobs of a final run never satisfies the frozen final-attempt
+  guard; diagnose and use the documented path instead.
 - Use the compiler parameters and Cargo configuration of the exact selected
   upstream snapshot for each stage: upstream CI test parameters for regressions,
   upstream macOS bundle parameters for the shipped application. Do not invent

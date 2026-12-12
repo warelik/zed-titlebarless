@@ -5,7 +5,7 @@ Subject: [PATCH 05/11] Preserve workspace groups and close consent
 
 
 diff --git a/crates/component_preview/src/component_preview.rs b/crates/component_preview/src/component_preview.rs
-index 0b36e6ef97..7783722fad 100644
+index 0b36e6e..7783722 100644
 --- a/crates/component_preview/src/component_preview.rs
 +++ b/crates/component_preview/src/component_preview.rs
 @@ -11,7 +11,7 @@ use language::LanguageRegistry;
@@ -77,10 +77,10 @@ index 0b36e6ef97..7783722fad 100644
          Some(cx.background_spawn(async move {
              db.save_active_page(item_id, workspace_id, active_page.0)
 diff --git a/crates/editor/src/display_map.rs b/crates/editor/src/display_map.rs
-index 53ca35f3ea..5786906f5b 100644
+index fd54ba0..2028ac4 100644
 --- a/crates/editor/src/display_map.rs
 +++ b/crates/editor/src/display_map.rs
-@@ -688,6 +688,13 @@ impl DisplayMap {
+@@ -687,6 +687,13 @@ impl DisplayMap {
          self.crease_map.snapshot()
      }
  
@@ -95,7 +95,7 @@ index 53ca35f3ea..5786906f5b 100644
      pub fn set_state(&mut self, other: &DisplaySnapshot, cx: &mut Context<Self>) {
          self.fold(
 diff --git a/crates/editor/src/display_map/fold_map.rs b/crates/editor/src/display_map/fold_map.rs
-index ec0158bf10..a662f07f5d 100644
+index ec0158b..a662f07 100644
 --- a/crates/editor/src/display_map/fold_map.rs
 +++ b/crates/editor/src/display_map/fold_map.rs
 @@ -387,6 +387,18 @@ impl FoldMap {
@@ -118,7 +118,7 @@ index ec0158bf10..a662f07f5d 100644
      pub fn read(
          &mut self,
 diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
-index afaa96392b..f259696b95 100644
+index 205568d..5c5ceee 100644
 --- a/crates/editor/src/editor.rs
 +++ b/crates/editor/src/editor.rs
 @@ -245,7 +245,7 @@ use snippet::Snippet;
@@ -130,7 +130,7 @@ index afaa96392b..f259696b95 100644
      cmp::{self, Ordering, Reverse},
      collections::hash_map,
      iter::{self, Peekable},
-@@ -1088,7 +1088,7 @@ pub struct Editor {
+@@ -1085,7 +1085,7 @@ pub struct Editor {
      /// without selecting the matched text.
      collapse_matches: bool,
      autoindent_mode: Option<AutoindentMode>,
@@ -139,7 +139,7 @@ index afaa96392b..f259696b95 100644
      input_enabled: bool,
      expects_character_input: bool,
      use_modal_editing: bool,
-@@ -1350,7 +1350,7 @@ struct SelectionHistoryEntry {
+@@ -1347,7 +1347,7 @@ struct SelectionHistoryEntry {
  }
  
  #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
@@ -148,7 +148,7 @@ index afaa96392b..f259696b95 100644
      #[default]
      Normal,
      Undoing,
-@@ -3132,7 +3132,7 @@ impl Editor {
+@@ -3129,7 +3129,7 @@ impl Editor {
          self.workspace
              .as_ref()
              .filter(|_| self.should_serialize_buffer())
@@ -182,7 +182,7 @@ index afaa96392b..f259696b95 100644
      pub fn reload_file(&mut self, _: &ReloadFile, window: &mut Window, cx: &mut Context<Self>) {
          let Some(project) = self.project.clone() else {
              return;
-@@ -11239,6 +11234,7 @@ impl Editor {
+@@ -11258,6 +11253,7 @@ impl Editor {
          &mut self,
          item_id: u64,
          workspace_id: WorkspaceId,
@@ -190,7 +190,7 @@ index afaa96392b..f259696b95 100644
          window: &mut Window,
          cx: &mut Context<Editor>,
      ) {
-@@ -11369,7 +11365,7 @@ impl Editor {
+@@ -11388,7 +11384,7 @@ impl Editor {
                      self.fold_ranges(valid_folds, false, window, cx);
  
                      // Migrate from editor_folds to file_folds if we loaded from old table
@@ -200,7 +200,7 @@ index afaa96392b..f259696b95 100644
                              let path = path.clone();
                              let db = EditorDb::global(cx);
 diff --git a/crates/editor/src/items.rs b/crates/editor/src/items.rs
-index f5f2bb66b7..cd0a232ac1 100644
+index 3ec78a4..a4354df 100644
 --- a/crates/editor/src/items.rs
 +++ b/crates/editor/src/items.rs
 @@ -1,7 +1,7 @@
@@ -225,7 +225,7 @@ index f5f2bb66b7..cd0a232ac1 100644
  use git::status::GitSummary;
  use gpui::{
      AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font,
-@@ -24,7 +28,7 @@ use language::{
+@@ -25,7 +29,7 @@ use language::{
      proto::serialize_anchor as serialize_text_anchor,
  };
  use lsp::DiagnosticSeverity;
@@ -234,7 +234,7 @@ index f5f2bb66b7..cd0a232ac1 100644
  use project::{
      File, Project, ProjectItem as _, ProjectPath,
      git_store::GitStore,
-@@ -39,6 +43,7 @@ use std::{
+@@ -40,6 +44,7 @@ use std::{
      any::{Any, TypeId},
      borrow::Cow,
      cmp::{self, Ordering},
@@ -242,7 +242,7 @@ index f5f2bb66b7..cd0a232ac1 100644
      num::NonZeroU32,
      ops::Range,
      path::{Path, PathBuf},
-@@ -51,7 +56,10 @@ use util::{
+@@ -52,7 +57,10 @@ use util::{
      paths::{PathExt, UrlExt as _},
      rel_path::RelPath,
  };
@@ -254,7 +254,7 @@ index f5f2bb66b7..cd0a232ac1 100644
  use workspace::{
      CollaboratorId, ItemId, ItemNavHistory, OpenOptions, OpenVisible, ToolbarItemLocation, ViewId,
      Workspace, WorkspaceId,
-@@ -63,7 +71,7 @@ use workspace::{
+@@ -64,7 +72,7 @@ use workspace::{
      },
  };
  use workspace::{
@@ -263,7 +263,7 @@ index f5f2bb66b7..cd0a232ac1 100644
      item::{FollowEvent, ProjectItemKind},
      searchable::SearchOptions,
  };
-@@ -632,6 +640,31 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
+@@ -633,6 +641,31 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
      }
  }
  
@@ -295,7 +295,7 @@ index f5f2bb66b7..cd0a232ac1 100644
  impl Item for Editor {
      type Event = EditorEvent;
  
-@@ -915,6 +948,201 @@ impl Item for Editor {
+@@ -916,6 +949,201 @@ impl Item for Editor {
          self.buffer().read(cx).read(cx).is_dirty()
      }
  
@@ -497,7 +497,7 @@ index f5f2bb66b7..cd0a232ac1 100644
      fn capability(&self, cx: &App) -> Capability {
          self.capability(cx)
      }
-@@ -1119,7 +1347,7 @@ impl Item for Editor {
+@@ -1120,7 +1348,7 @@ impl Item for Editor {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -506,7 +506,7 @@ index f5f2bb66b7..cd0a232ac1 100644
          if let Some(workspace_entity) = &workspace.weak_handle().upgrade() {
              cx.subscribe(
                  workspace_entity,
-@@ -1250,6 +1478,293 @@ impl Item for Editor {
+@@ -1251,6 +1479,293 @@ impl Item for Editor {
      }
  }
  
@@ -800,7 +800,7 @@ index f5f2bb66b7..cd0a232ac1 100644
  impl SerializableItem for Editor {
      fn serialized_item_kind() -> &'static str {
          "Editor"
-@@ -1272,12 +1787,15 @@ impl SerializableItem for Editor {
+@@ -1273,12 +1788,15 @@ impl SerializableItem for Editor {
  
      fn deserialize(
          project: Entity<Project>,
@@ -817,7 +817,7 @@ index f5f2bb66b7..cd0a232ac1 100644
          let serialized_editor = match EditorDb::global(cx)
              .get_serialized_editor(item_id, workspace_id)
              .context("Failed to query editor state")
-@@ -1356,7 +1874,9 @@ impl SerializableItem for Editor {
+@@ -1357,7 +1875,9 @@ impl SerializableItem for Editor {
                          cx.new(|cx| {
                              let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
  
@@ -828,7 +828,7 @@ index f5f2bb66b7..cd0a232ac1 100644
                              editor
                          })
                      })
-@@ -1394,7 +1914,9 @@ impl SerializableItem for Editor {
+@@ -1395,7 +1915,9 @@ impl SerializableItem for Editor {
                                  let mut editor =
                                      Editor::for_buffer(buffer, Some(project), window, cx);
  
@@ -839,7 +839,7 @@ index f5f2bb66b7..cd0a232ac1 100644
                                  editor
                              })
                          })
-@@ -1423,7 +1945,9 @@ impl SerializableItem for Editor {
+@@ -1424,7 +1946,9 @@ impl SerializableItem for Editor {
                                  cx.new(|cx| {
                                      let mut editor =
                                          Editor::for_buffer(buffer, Some(project), window, cx);
@@ -850,7 +850,7 @@ index f5f2bb66b7..cd0a232ac1 100644
                                      editor
                                  })
                              })
-@@ -1451,7 +1975,9 @@ impl SerializableItem for Editor {
+@@ -1452,7 +1976,9 @@ impl SerializableItem for Editor {
                      cx.new(|cx| {
                          let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
  
@@ -861,7 +861,7 @@ index f5f2bb66b7..cd0a232ac1 100644
                          editor
                      })
                  })
-@@ -2870,22 +3396,12 @@ mod tests {
+@@ -2889,22 +3415,12 @@ mod tests {
          project: Entity<Project>,
          cx: &mut VisualTestContext,
      ) -> Entity<Editor> {
@@ -891,7 +891,7 @@ index f5f2bb66b7..cd0a232ac1 100644
  
      #[gpui::test]
 diff --git a/crates/editor/src/scroll.rs b/crates/editor/src/scroll.rs
-index 7277aa1e19..fec9ef4201 100644
+index 7277aa1..fec9ef4 100644
 --- a/crates/editor/src/scroll.rs
 +++ b/crates/editor/src/scroll.rs
 @@ -712,7 +712,7 @@ impl Editor {
@@ -922,7 +922,7 @@ index 7277aa1e19..fec9ef4201 100644
          if !scroll_anchor.anchor.is_valid(&buffer_snapshot) {
              log::warn!("Invalid scroll anchor: {:?}", scroll_anchor);
 diff --git a/crates/git_ui/src/branch_diff.rs b/crates/git_ui/src/branch_diff.rs
-index 03e09e507f..d424085c51 100644
+index 03e09e5..d424085 100644
 --- a/crates/git_ui/src/branch_diff.rs
 +++ b/crates/git_ui/src/branch_diff.rs
 @@ -29,6 +29,7 @@ use project::{
@@ -951,19 +951,24 @@ index 03e09e507f..d424085c51 100644
          Some(Icon::new(IconName::GitBranch).color(Color::Muted))
      }
 diff --git a/crates/image_viewer/src/image_viewer.rs b/crates/image_viewer/src/image_viewer.rs
-index b757c46aa1..530c4e0468 100644
+index c81814b..fe8d795 100644
 --- a/crates/image_viewer/src/image_viewer.rs
 +++ b/crates/image_viewer/src/image_viewer.rs
-@@ -1,7 +1,7 @@
+@@ -1,7 +1,12 @@
  mod image_info;
  mod image_viewer_settings;
  
--use std::{path::Path, sync::Arc};
-+use std::{hash::{Hash, Hasher}, path::Path, sync::Arc};
+-use std::{collections::HashMap, path::Path, sync::Arc};
++use std::{
++    collections::HashMap,
++    hash::{Hash, Hasher},
++    path::Path,
++    sync::Arc,
++};
  
  use anyhow::Context as _;
  use editor::{
-@@ -532,6 +532,16 @@ impl EventEmitter<ImageViewEvent> for ImageView {}
+@@ -593,6 +598,16 @@ impl EventEmitter<ImageViewEvent> for ImageView {}
  impl Item for ImageView {
      type Event = ImageViewEvent;
  
@@ -981,7 +986,7 @@ index b757c46aa1..530c4e0468 100644
          match event {
              ImageViewEvent::TitleChanged => {
 diff --git a/crates/language/src/buffer.rs b/crates/language/src/buffer.rs
-index cd6a9fdaa0..aabf788e85 100644
+index 61990dd..aa683e5 100644
 --- a/crates/language/src/buffer.rs
 +++ b/crates/language/src/buffer.rs
 @@ -134,6 +134,7 @@ pub struct Buffer {
@@ -1051,7 +1056,7 @@ index cd6a9fdaa0..aabf788e85 100644
      pub fn did_save(
          &mut self,
 diff --git a/crates/markdown_preview/src/markdown_preview_view.rs b/crates/markdown_preview/src/markdown_preview_view.rs
-index 48aef3c7d9..c675120f8b 100644
+index 48aef3c..c675120 100644
 --- a/crates/markdown_preview/src/markdown_preview_view.rs
 +++ b/crates/markdown_preview/src/markdown_preview_view.rs
 @@ -2,6 +2,7 @@ use std::any::TypeId;
@@ -1093,10 +1098,10 @@ index 48aef3c7d9..c675120f8b 100644
          &'a self,
          type_id: TypeId,
 diff --git a/crates/project/src/buffer_store.rs b/crates/project/src/buffer_store.rs
-index b8a5e277d9..c39f5f2523 100644
+index 5d9bafa..0a0d4d9 100644
 --- a/crates/project/src/buffer_store.rs
 +++ b/crates/project/src/buffer_store.rs
-@@ -1164,9 +1164,7 @@ impl BufferStore {
+@@ -1147,9 +1147,7 @@ impl BufferStore {
          }
  
          for buffer in self.buffers() {
@@ -1108,10 +1113,10 @@ index b8a5e277d9..c39f5f2523 100644
  
          if let Some(remote) = self.as_remote_mut() {
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index 8d8a285176..277f81d66e 100644
+index ea8d827..d588f4a 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
-@@ -6887,6 +6887,7 @@ pub struct ProjectGroupKey {
+@@ -6885,6 +6885,7 @@ pub struct ProjectGroupKey {
      /// The paths of the main worktrees for this project group.
      paths: PathList,
      host: Option<RemoteConnectionOptions>,
@@ -1119,7 +1124,7 @@ index 8d8a285176..277f81d66e 100644
  }
  
  impl ProjectGroupKey {
-@@ -6894,32 +6895,43 @@ impl ProjectGroupKey {
+@@ -6892,32 +6893,43 @@ impl ProjectGroupKey {
      ///
      /// The path list should point to the git main worktree paths for a project.
      pub fn new(host: Option<RemoteConnectionOptions>, paths: PathList) -> Self {
@@ -1172,7 +1177,7 @@ index 8d8a285176..277f81d66e 100644
      pub fn display_name(
          &self,
          path_detail_map: &std::collections::HashMap<PathBuf, usize>,
-@@ -6940,7 +6952,18 @@ impl ProjectGroupKey {
+@@ -6938,7 +6950,18 @@ impl ProjectGroupKey {
              }
          }
          if names.is_empty() {
@@ -1192,7 +1197,7 @@ index 8d8a285176..277f81d66e 100644
          } else {
              names.join(", ").into()
          }
-@@ -6954,6 +6977,84 @@ impl ProjectGroupKey {
+@@ -6952,6 +6975,84 @@ impl ProjectGroupKey {
          self.paths == other.paths
              && self.host.as_ref().map(|o| o.identity()) == other.host.as_ref().map(|o| o.identity())
      }
@@ -1278,7 +1283,7 @@ index 8d8a285176..277f81d66e 100644
  
  pub fn path_suffix(path: &Path, detail: usize) -> String {
 diff --git a/crates/recent_projects/src/recent_projects.rs b/crates/recent_projects/src/recent_projects.rs
-index e36b1e0c34..e606f6fd15 100644
+index e36b1e0..e606f6f 100644
 --- a/crates/recent_projects/src/recent_projects.rs
 +++ b/crates/recent_projects/src/recent_projects.rs
 @@ -17,7 +17,9 @@ mod wsl_picker;
@@ -1681,7 +1686,7 @@ index e36b1e0c34..e606f6fd15 100644
 +    }
  }
 diff --git a/crates/recent_projects/src/sidebar_recent_projects.rs b/crates/recent_projects/src/sidebar_recent_projects.rs
-index fc4e768300..a5a010a076 100644
+index fc4e768..a5a010a 100644
 --- a/crates/recent_projects/src/sidebar_recent_projects.rs
 +++ b/crates/recent_projects/src/sidebar_recent_projects.rs
 @@ -185,7 +185,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
@@ -1694,7 +1699,7 @@ index fc4e768300..a5a010a076 100644
              .map(|(id, workspace)| {
                  let combined_string = workspace
 diff --git a/crates/search/src/text_finder.rs b/crates/search/src/text_finder.rs
-index cb8e980844..803a3a2164 100644
+index cb8e980..803a3a2 100644
 --- a/crates/search/src/text_finder.rs
 +++ b/crates/search/src/text_finder.rs
 @@ -1,4 +1,4 @@
@@ -1749,7 +1754,7 @@ index cb8e980844..803a3a2164 100644
      }
  }
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index 73d87f40c0..96bb8773d7 100644
+index 73d87f4..96bb877 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
 @@ -24,6 +24,7 @@ use settings::{
@@ -1888,7 +1893,7 @@ index 73d87f40c0..96bb8773d7 100644
      async fn test_tab_content_uses_custom_title(cx: &mut TestAppContext) {
          cx.executor().allow_parking();
 diff --git a/crates/workspace/src/dock.rs b/crates/workspace/src/dock.rs
-index 49a5acfba3..8cf8cdacd0 100644
+index febd3cb..e19a16f 100644
 --- a/crates/workspace/src/dock.rs
 +++ b/crates/workspace/src/dock.rs
 @@ -881,6 +881,10 @@ impl Dock {
@@ -1903,7 +1908,7 @@ index 49a5acfba3..8cf8cdacd0 100644
          self.restoration = DockRestoreState::Finished;
      }
 diff --git a/crates/workspace/src/item.rs b/crates/workspace/src/item.rs
-index 37f2304e6f..0e764ac59a 100644
+index 37f2304..0e764ac 100644
 --- a/crates/workspace/src/item.rs
 +++ b/crates/workspace/src/item.rs
 @@ -9,11 +9,16 @@ use crate::{
@@ -2161,7 +2166,7 @@ index 37f2304e6f..0e764ac59a 100644
      }
  
 diff --git a/crates/workspace/src/modal_layer.rs b/crates/workspace/src/modal_layer.rs
-index cfa034a1e2..84dfa9c103 100644
+index cfa034a..84dfa9c 100644
 --- a/crates/workspace/src/modal_layer.rs
 +++ b/crates/workspace/src/modal_layer.rs
 @@ -280,6 +280,10 @@ impl ModalLayer {
@@ -2176,7 +2181,7 @@ index cfa034a1e2..84dfa9c103 100644
  
  impl Render for ModalLayer {
 diff --git a/crates/workspace/src/multi_workspace.rs b/crates/workspace/src/multi_workspace.rs
-index 8b9afecd3c..e7cdf4ae42 100644
+index 8b9afec..e7cdf4a 100644
 --- a/crates/workspace/src/multi_workspace.rs
 +++ b/crates/workspace/src/multi_workspace.rs
 @@ -1,5 +1,7 @@
@@ -2352,10 +2357,6 @@ index 8b9afecd3c..e7cdf4ae42 100644
 +        mut groups: Vec<SerializedProjectGroupState>,
 +        cx: &mut Context<Self>,
      ) {
--        let mut restored: Vec<ProjectGroupState> = Vec::new();
--        for SerializedProjectGroupState { key, expanded } in groups {
--            if key.path_list().paths().is_empty() {
--                continue;
 +        assign_redacted_route_slots(&mut groups);
 +        let mut saved: Vec<SerializedProjectGroupState> = Vec::new();
 +        for group in groups {
@@ -2363,9 +2364,7 @@ index 8b9afecd3c..e7cdf4ae42 100644
 +                && !saved.iter().any(|other| matches_restored_project_group(&other.key, &group.key))
 +            {
 +                saved.push(group);
-             }
--            if restored.iter().any(|group| group.key == key) {
--                continue;
++            }
 +        }
 +
 +        let mut candidates: Vec<ProjectGroupKey> = Vec::new();
@@ -2377,12 +2376,19 @@ index 8b9afecd3c..e7cdf4ae42 100644
 +        {
 +            if !candidates.iter().any(|candidate| matches_restored_project_group(candidate, &key)) {
 +                candidates.push(key);
-             }
--            restored.push(ProjectGroupState { key, expanded });
++            }
 +        }
 +
 +        let mut claimed = vec![false; candidates.len()];
-+        let mut restored: Vec<ProjectGroupState> = Vec::new();
+         let mut restored: Vec<ProjectGroupState> = Vec::new();
+-        for SerializedProjectGroupState { key, expanded } in groups {
+-            if key.path_list().paths().is_empty() {
+-                continue;
+-            }
+-            if restored.iter().any(|group| group.key == key) {
+-                continue;
+-            }
+-            restored.push(ProjectGroupState { key, expanded });
 +        for group in &saved {
 +            let candidate_index = candidates
 +                .iter()
@@ -2443,23 +2449,24 @@ index 8b9afecd3c..e7cdf4ae42 100644
 +        // Include the displayed workspace without changing retention before
 +        // consent. A cancelled close must not turn a transient view persistent.
          let active_workspace = self.workspace().clone();
-+        let mut workspaces = self
-+            .workspaces_for_project_group(group_key, cx)
-+            .cloned()
-+            .collect::<Vec<_>>();
-         if active_workspace.read(cx).project_group_key(cx) == *group_key
+-        if active_workspace.read(cx).project_group_key(cx) == *group_key
 -            && !self.is_workspace_retained(&active_workspace)
-+            && !workspaces.contains(&active_workspace)
-         {
+-        {
 -            let index = self.hold(active_workspace, window, cx);
 -            self.pin(index, group_key.clone(), cx);
-+            workspaces.push(active_workspace);
-         }
- 
+-        }
+-
 -        let workspaces = self
--            .workspaces_for_project_group(group_key, cx)
--            .cloned()
--            .collect::<Vec<_>>();
++        let mut workspaces = self
+             .workspaces_for_project_group(group_key, cx)
+             .cloned()
+             .collect::<Vec<_>>();
++        if active_workspace.read(cx).project_group_key(cx) == *group_key
++            && !workspaces.contains(&active_workspace)
++        {
++            workspaces.push(active_workspace);
++        }
++
          if workspaces.is_empty() {
              let previous_group_count = self.project_groups.len();
              self.project_groups.retain(|group| group.key != *group_key);
@@ -3029,15 +3036,6 @@ index 8b9afecd3c..e7cdf4ae42 100644
  
 -                (removed_any, reopen_key)
 -            })?;
--
--            if let Some(key) = reopen_key {
--                this.update_in(cx, |this, window, cx| {
--                    this.find_or_create_local_workspace(
--                        key.path_list().clone(),
--                        Some(key),
--                        None,
--                        OpenMode::Activate,
--                        None,
 +                let active_after_detach = reopen_key.as_ref().map(|_| active_selection(this));
 +                (removed_any, reopen_key, snapshots, active_after_detach)
 +            };
@@ -3056,7 +3054,15 @@ index 8b9afecd3c..e7cdf4ae42 100644
 +                    }
 +                    anyhow::Ok((removed, reopen_key, snapshots, active))
 +                })??;
-+
+ 
+-            if let Some(key) = reopen_key {
+-                this.update_in(cx, |this, window, cx| {
+-                    this.find_or_create_local_workspace(
+-                        key.path_list().clone(),
+-                        Some(key),
+-                        None,
+-                        OpenMode::Activate,
+-                        None,
 +            futures::future::join_all(snapshots).await;
 +            if let (Some(key), Some(selection)) = (reopen_key, active_after_detach)
 +                && let Some((paths, app_state, window)) =
@@ -3118,7 +3124,7 @@ index 8b9afecd3c..e7cdf4ae42 100644
                  Some(self.workspace().clone())
              } else {
 diff --git a/crates/workspace/src/multi_workspace_tests.rs b/crates/workspace/src/multi_workspace_tests.rs
-index 48a31d39f6..61e644cd0f 100644
+index 48a31d3..61e644c 100644
 --- a/crates/workspace/src/multi_workspace_tests.rs
 +++ b/crates/workspace/src/multi_workspace_tests.rs
 @@ -1,7 +1,7 @@
@@ -3998,7 +4004,7 @@ index 48a31d39f6..61e644cd0f 100644
 +        .unwrap();
 +}
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 84b3c0cbdb..9e2945630d 100644
+index 84b3c0c..9e29456 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -5,7 +5,8 @@ use crate::{
@@ -4192,7 +4198,7 @@ index 84b3c0cbdb..9e2945630d 100644
                      pane.update_in(cx, |pane, window, cx| {
                          pane.unpreview_item_if_preview(item.item_id());
 diff --git a/crates/workspace/src/persistence.rs b/crates/workspace/src/persistence.rs
-index cf678f2f62..97f3ddc6bc 100644
+index cf678f2..97f3ddc 100644
 --- a/crates/workspace/src/persistence.rs
 +++ b/crates/workspace/src/persistence.rs
 @@ -54,7 +54,9 @@ use model::{
@@ -4365,13 +4371,13 @@ index cf678f2f62..97f3ddc6bc 100644
          })
 -        .await;
 +        .await
-+    }
-+
-+    pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
-+        self.save_workspace_fallible(workspace).await.log_err();
      }
  
 -    pub(crate) async fn get_or_create_remote_connection(
++    pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
++        self.save_workspace_fallible(workspace).await.log_err();
++    }
++
 +    #[cfg(any(test, feature = "test-support"))]
 +    pub async fn set_test_table_write_failure(
 +        &self,
@@ -5035,7 +5041,7 @@ index cf678f2f62..97f3ddc6bc 100644
              .unwrap();
          let restored_ids: Vec<WorkspaceId> = session_workspaces
 diff --git a/crates/workspace/src/persistence/model.rs b/crates/workspace/src/persistence/model.rs
-index bce7d4341c..d7f1004c40 100644
+index bce7d43..d7f1004 100644
 --- a/crates/workspace/src/persistence/model.rs
 +++ b/crates/workspace/src/persistence/model.rs
 @@ -1,6 +1,7 @@
@@ -5373,7 +5379,7 @@ index bce7d4341c..d7f1004c40 100644
          }
  
 diff --git a/crates/workspace/src/tasks.rs b/crates/workspace/src/tasks.rs
-index c53629406e..8043a38491 100644
+index c536294..8043a38 100644
 --- a/crates/workspace/src/tasks.rs
 +++ b/crates/workspace/src/tasks.rs
 @@ -186,7 +186,7 @@ impl Workspace {
@@ -5386,7 +5392,7 @@ index c53629406e..8043a38491 100644
                  });
                  save_all.ok()
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index d5251df49f..f24f154c3a 100644
+index 66618e9..be648d1 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -70,8 +70,10 @@ use gpui::{
@@ -5416,7 +5422,7 @@ index d5251df49f..f24f154c3a 100644
      git_store::{GitStoreEvent, RepositoryEvent},
      project_settings::ProjectSettings,
      toolchain_store::ToolchainStoreEvent,
-@@ -176,6 +183,82 @@ use crate::{
+@@ -177,6 +184,82 @@ use crate::{
  pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
  pub const MAX_RECENT_SELECTIONS: usize = 20;
  
@@ -5832,7 +5838,17 @@ index d5251df49f..f24f154c3a 100644
 -            .active_panel()
 -            .map(|panel| panel.persistent_name().to_string());
 -        let bottom_dock_zoom = self.zoomed_position == Some(DockPosition::Bottom);
--
++        let bottom = bottom_dock
++            .pending_serialized_state()
++            .cloned()
++            .unwrap_or_else(|| DockData {
++                visible: bottom_dock.is_open(),
++                active_panel: bottom_dock
++                    .active_panel()
++                    .map(|panel| panel.persistent_name().to_string()),
++                zoom: self.zoomed_position == Some(DockPosition::Bottom),
++            });
+ 
 -        DockStructure {
 -            left: DockData {
 -                visible: left_visible,
@@ -5850,17 +5866,6 @@ index d5251df49f..f24f154c3a 100644
 -                zoom: bottom_dock_zoom,
 -            },
 -        }
-+        let bottom = bottom_dock
-+            .pending_serialized_state()
-+            .cloned()
-+            .unwrap_or_else(|| DockData {
-+                visible: bottom_dock.is_open(),
-+                active_panel: bottom_dock
-+                    .active_panel()
-+                    .map(|panel| panel.persistent_name().to_string()),
-+                zoom: self.zoomed_position == Some(DockPosition::Bottom),
-+            });
-+
 +        DockStructure { left, right, bottom }
      }
  
@@ -6042,7 +6047,7 @@ index d5251df49f..f24f154c3a 100644
                          pane.update(cx, |pane, cx| {
                              pane.open_item(
                                  entry_id, path, focus_item, true, true, None, window, cx,
-@@ -7115,17 +7421,12 @@ impl Workspace {
+@@ -7114,17 +7420,12 @@ impl Workspace {
          self.update_window_title(window, cx);
      }
  
@@ -6066,7 +6071,7 @@ index d5251df49f..f24f154c3a 100644
          match &self.active_workspace_id {
              Some(active_workspace_id) => active_workspace_id.get() == self.weak_self.entity_id(),
              None => true,
-@@ -7133,7 +7434,7 @@ impl Workspace {
+@@ -7132,7 +7433,7 @@ impl Workspace {
      }
  
      fn update_window_title(&mut self, window: &mut Window, cx: &mut App) {
@@ -6075,7 +6080,7 @@ index d5251df49f..f24f154c3a 100644
              return;
          }
          self.apply_window_title(window, cx);
-@@ -7291,7 +7592,7 @@ impl Workspace {
+@@ -7290,7 +7591,7 @@ impl Workspace {
      }
  
      fn update_window_edited(&mut self, window: &mut Window, cx: &mut App) {
@@ -6084,7 +6089,7 @@ index d5251df49f..f24f154c3a 100644
              return;
          }
          let is_edited = self.is_window_edited(cx);
-@@ -7976,6 +8277,10 @@ impl Workspace {
+@@ -7975,6 +8276,10 @@ impl Workspace {
          self.database_id
      }
  
@@ -6095,7 +6100,7 @@ index d5251df49f..f24f154c3a 100644
      #[cfg(any(test, feature = "test-support"))]
      pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
          self.database_id = Some(id);
-@@ -7986,6 +8291,9 @@ impl Workspace {
+@@ -7985,6 +8290,9 @@ impl Workspace {
      }
  
      fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -6105,7 +6110,7 @@ index d5251df49f..f24f154c3a 100644
          let Some(display) = window.display(cx) else {
              return Task::ready(());
          };
-@@ -8031,10 +8339,29 @@ impl Workspace {
+@@ -8030,10 +8338,29 @@ impl Workspace {
      /// to the DB immediately. Returns a task the caller can await to ensure the
      /// writes complete before the process exits.
      pub fn flush_serialization(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -6135,7 +6140,7 @@ index d5251df49f..f24f154c3a 100644
          let serializable_items = self
              .panes
              .iter()
-@@ -8044,7 +8371,7 @@ impl Workspace {
+@@ -8043,7 +8370,7 @@ impl Workspace {
                  items.entry(item.item_id()).or_insert(item);
                  items
              });
@@ -6144,7 +6149,7 @@ index d5251df49f..f24f154c3a 100644
              .into_values()
              .filter_map(|item| {
                  let item_id = item.item_id();
-@@ -8054,15 +8381,48 @@ impl Workspace {
+@@ -8053,15 +8380,48 @@ impl Workspace {
                          .with_context(|| format!("flushing serialization of item {item_id:?}"))
                  })
              })
@@ -6199,7 +6204,7 @@ index d5251df49f..f24f154c3a 100644
          })
      }
  
-@@ -8133,7 +8493,7 @@ impl Workspace {
+@@ -8132,7 +8492,7 @@ impl Workspace {
          } else if removing_active_pane {
              let fallback_pane = self.panes.last().unwrap().clone();
              self.set_active_pane(&fallback_pane, window, cx);
@@ -6208,7 +6213,7 @@ index d5251df49f..f24f154c3a 100644
                  fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
              }
          }
-@@ -8144,6 +8504,9 @@ impl Workspace {
+@@ -8143,6 +8503,9 @@ impl Workspace {
      }
  
      fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6218,7 +6223,7 @@ index d5251df49f..f24f154c3a 100644
          if self._schedule_serialize_workspace.is_none() {
              self._schedule_serialize_workspace =
                  Some(cx.spawn_in(window, async move |this, cx| {
-@@ -8161,11 +8524,87 @@ impl Workspace {
+@@ -8160,11 +8523,87 @@ impl Workspace {
      }
  
      fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -6306,7 +6311,7 @@ index d5251df49f..f24f154c3a 100644
              window: &mut Window,
              cx: &mut App,
          ) -> SerializedPaneGroup {
-@@ -8179,110 +8618,177 @@ impl Workspace {
+@@ -8178,110 +8617,177 @@ impl Workspace {
                      axis: SerializedAxis(*axis),
                      children: members
                          .iter()
@@ -6335,7 +6340,33 @@ index d5251df49f..f24f154c3a 100644
 -            cx: &mut App,
 -        ) -> DockStructure {
 -            this.capture_dock_state(window, cx)
--        }
++        let mut bookmarks = self.project.update(cx, |project, cx| {
++            project.bookmark_store().read(cx).all_serialized_bookmarks(cx)
++        });
++        let mut breakpoints = self.project.update(cx, |project, cx| {
++            project.breakpoint_store().read(cx).all_source_breakpoints(cx)
++        });
++        let user_toolchains = self.project.read(cx).user_toolchains(cx).unwrap_or_default();
++        let fallback_active_pane = (!self
++            .center
++            .panes()
++            .into_iter()
++            .any(|pane| pane.read(cx).has_focus(window, cx)))
++        .then_some(&self.active_pane);
++        let mut center_group = build_serialized_pane_group(
++            &self.center.root, fallback_active_pane, reconnect_kinds, window, cx,
++        );
++        let mut docks = self.capture_dock_state(window, cx);
++        if let Some(restoring_from) = self.restoring_from.borrow().clone() {
++            if self.restoring_workspace.get() {
++                center_group = restoring_from
++                    .center_group
++                    .with_panes_opened_while_restoring(center_group);
++                docks = restoring_from.docks;
++                add_saved_rows(&mut bookmarks, restoring_from.bookmarks, |bookmark| bookmark.row);
++            }
++            add_saved_rows(&mut breakpoints, restoring_from.breakpoints, |breakpoint| breakpoint.row);
+         }
 -
 -        match self.workspace_location(cx) {
 -            WorkspaceLocation::Location(location, paths) => {
@@ -6369,33 +6400,6 @@ index d5251df49f..f24f154c3a 100644
 -                        add_saved_rows(&mut bookmarks, restoring_from.bookmarks, |bookmark| {
 -                            bookmark.row
 -                        });
-+        let mut bookmarks = self.project.update(cx, |project, cx| {
-+            project.bookmark_store().read(cx).all_serialized_bookmarks(cx)
-+        });
-+        let mut breakpoints = self.project.update(cx, |project, cx| {
-+            project.breakpoint_store().read(cx).all_source_breakpoints(cx)
-+        });
-+        let user_toolchains = self.project.read(cx).user_toolchains(cx).unwrap_or_default();
-+        let fallback_active_pane = (!self
-+            .center
-+            .panes()
-+            .into_iter()
-+            .any(|pane| pane.read(cx).has_focus(window, cx)))
-+        .then_some(&self.active_pane);
-+        let mut center_group = build_serialized_pane_group(
-+            &self.center.root, fallback_active_pane, reconnect_kinds, window, cx,
-+        );
-+        let mut docks = self.capture_dock_state(window, cx);
-+        if let Some(restoring_from) = self.restoring_from.borrow().clone() {
-+            if self.restoring_workspace.get() {
-+                center_group = restoring_from
-+                    .center_group
-+                    .with_panes_opened_while_restoring(center_group);
-+                docks = restoring_from.docks;
-+                add_saved_rows(&mut bookmarks, restoring_from.bookmarks, |bookmark| bookmark.row);
-+            }
-+            add_saved_rows(&mut breakpoints, restoring_from.breakpoints, |breakpoint| breakpoint.row);
-+        }
 +        if let Some(preserved) = &self.preserved_remote_breakpoints {
 +            for (path, saved) in preserved {
 +                let rows = breakpoints.entry(path.clone()).or_default();
@@ -6418,25 +6422,6 @@ index d5251df49f..f24f154c3a 100644
 -                let identity_paths_hint = self.project_group_key(cx).path_list().clone();
 -                let recent_navigation_history = self.persisted_recent_navigation_history.clone();
 -                let path_style = self.path_style(cx);
--
--                let serialized_workspace = SerializedWorkspace {
--                    id: database_id,
--                    location,
--                    paths,
--                    identity_paths: Some(identity_paths_hint),
--                    center_group,
--                    window_bounds,
--                    display: Default::default(),
--                    docks,
--                    centered_layout: self.centered_layout,
--                    session_id: self.session_id.clone(),
--                    bookmarks,
--                    breakpoints,
--                    window_id: Some(window.window_handle().window_id().as_u64()),
--                    user_toolchains,
--                    recent_navigation_history,
--                    path_style,
--                };
 +            }
 +        }
 +        SerializedWorkspace {
@@ -6458,7 +6443,25 @@ index d5251df49f..f24f154c3a 100644
 +            path_style: self.path_style(cx),
 +        }
 +    }
-+
+ 
+-                let serialized_workspace = SerializedWorkspace {
+-                    id: database_id,
+-                    location,
+-                    paths,
+-                    identity_paths: Some(identity_paths_hint),
+-                    center_group,
+-                    window_bounds,
+-                    display: Default::default(),
+-                    docks,
+-                    centered_layout: self.centered_layout,
+-                    session_id: self.session_id.clone(),
+-                    bookmarks,
+-                    breakpoints,
+-                    window_id: Some(window.window_handle().window_id().as_u64()),
+-                    user_toolchains,
+-                    recent_navigation_history,
+-                    path_style,
+-                };
 +    fn reconnect_pane_items(&self, cx: &App) -> Vec<ReconnectPaneState> {
 +        self.panes
 +            .iter()
@@ -6577,7 +6580,7 @@ index d5251df49f..f24f154c3a 100644
      }
  
      fn workspace_location(&self, cx: &App) -> WorkspaceLocation {
-@@ -8352,6 +8858,9 @@ impl Workspace {
+@@ -8351,6 +8857,9 @@ impl Workspace {
          &mut self,
          item: Box<dyn SerializableItemHandle>,
      ) -> Result<()> {
@@ -6587,7 +6590,7 @@ index d5251df49f..f24f154c3a 100644
          self.serializable_items_tx
              .unbounded_send(item)
              .map_err(|err| anyhow!("failed to send serializable item over channel: {err}"))
-@@ -8362,6 +8871,18 @@ impl Workspace {
+@@ -8361,6 +8870,18 @@ impl Workspace {
          paths_to_open: Vec<Option<ProjectPath>>,
          window: &mut Window,
          cx: &mut Context<Workspace>,
@@ -6606,7 +6609,7 @@ index d5251df49f..f24f154c3a 100644
      ) -> Task<Result<Vec<Option<Box<dyn ItemHandle>>>>> {
          cx.spawn_in(window, async move |workspace, cx| {
              let recent_navigation_history = serialized_workspace.recent_navigation_history.clone();
-@@ -8377,8 +8898,15 @@ impl Workspace {
+@@ -8376,8 +8897,15 @@ impl Workspace {
              // Traverse the splits tree and add to things
              if let Some((group, active_pane, items)) = serialized_workspace
                  .center_group
@@ -6624,7 +6627,7 @@ index d5251df49f..f24f154c3a 100644
              {
                  center_items = Some(items);
                  center_group = Some((group, active_pane))
-@@ -8447,7 +8975,11 @@ impl Workspace {
+@@ -8446,7 +8974,11 @@ impl Workspace {
  
                      if let Some(active_pane) = active_pane {
                          workspace.set_active_pane(&active_pane, window, cx);
@@ -6637,7 +6640,7 @@ index d5251df49f..f24f154c3a 100644
                      } else {
                          workspace.set_active_pane(&workspace.center.first_pane(), window, cx);
                      }
-@@ -8493,7 +9025,8 @@ impl Workspace {
+@@ -8492,7 +9024,8 @@ impl Workspace {
                          }
                      }
                      if let Some(item) = kept_item_in_use {
@@ -6647,7 +6650,7 @@ index d5251df49f..f24f154c3a 100644
                      }
                  }
  
-@@ -8538,12 +9071,20 @@ impl Workspace {
+@@ -8537,12 +9070,20 @@ impl Workspace {
                  workspace.restoring_from.borrow_mut().take();
              })?;
  
@@ -6669,7 +6672,7 @@ index d5251df49f..f24f154c3a 100644
                  item_ids_by_kind
                      .into_iter()
                      .map(|(item_kind, loaded_items)| {
-@@ -9983,9 +10524,31 @@ impl Drop for StopRestoringOnDrop {
+@@ -9982,9 +10523,31 @@ impl Drop for StopRestoringOnDrop {
  }
  
  fn open_items(
@@ -6701,7 +6704,7 @@ index d5251df49f..f24f154c3a 100644
      window: &mut Window,
      cx: &mut Context<Workspace>,
  ) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
-@@ -10003,16 +10566,24 @@ fn open_items(
+@@ -10002,16 +10565,24 @@ fn open_items(
              }
          });
      let restored_items = serialized_workspace.map(|serialized_workspace| {
@@ -6736,7 +6739,7 @@ index d5251df49f..f24f154c3a 100644
      });
  
      cx.spawn_in(window, async move |workspace, cx| {
-@@ -10095,6 +10666,11 @@ fn open_items(
+@@ -10094,6 +10665,11 @@ fn open_items(
  
          let tasks = futures::future::join_all(tasks);
          for (ix, path_open_result) in tasks.await.into_iter().flatten() {
@@ -6748,7 +6751,7 @@ index d5251df49f..f24f154c3a 100644
              opened_items[ix] = Some(path_open_result);
          }
  
-@@ -11176,10 +11752,15 @@ pub async fn apply_restored_multiworkspace_state(
+@@ -11192,10 +11768,15 @@ pub async fn apply_restored_multiworkspace_state(
      if !project_groups.is_empty() {
          // Resolve linked worktree paths to their main repo paths so
          // stale keys from previous sessions get normalized and deduped.
@@ -6767,7 +6770,7 @@ index d5251df49f..f24f154c3a 100644
                  continue;
              }
              let mut resolved_paths = Vec::new();
-@@ -11195,9 +11776,15 @@ pub async fn apply_restored_multiworkspace_state(
+@@ -11211,9 +11792,15 @@ pub async fn apply_restored_multiworkspace_state(
                      resolved_paths.push(path.to_path_buf());
                  }
              }
@@ -6785,7 +6788,7 @@ index d5251df49f..f24f154c3a 100644
                  resolved_groups.push(SerializedProjectGroupState {
                      key: resolved,
                      expanded,
-@@ -11451,6 +12038,8 @@ async fn join_channel_internal(
+@@ -11467,6 +12054,8 @@ async fn join_channel_internal(
  
  fn serialize_pane_handle(
      pane_handle: &Entity<Pane>,
@@ -6794,7 +6797,7 @@ index d5251df49f..f24f154c3a 100644
      window: &mut Window,
      cx: &mut App,
  ) -> SerializedPane {
-@@ -11467,7 +12056,13 @@ fn serialize_pane_handle(
+@@ -11483,7 +12072,13 @@ fn serialize_pane_handle(
              .items()
              .enumerate()
              .filter_map(|(index, handle)| {
@@ -6809,7 +6812,7 @@ index d5251df49f..f24f154c3a 100644
                      if pinned_region.contains(&index) {
                          pinned_count -= 1;
                      }
-@@ -11475,15 +12070,19 @@ fn serialize_pane_handle(
+@@ -11491,15 +12086,19 @@ fn serialize_pane_handle(
                  };
  
                  Some(SerializedItem {
@@ -6834,7 +6837,7 @@ index d5251df49f..f24f154c3a 100644
      };
  
      SerializedPane::new(items, active, pinned_count)
-@@ -11649,8 +12248,13 @@ fn matches_remote_location(
+@@ -11665,8 +12264,13 @@ fn matches_remote_location(
      requested: &RemoteConnectionOptions,
  ) -> bool {
      match (connection, requested) {
@@ -6850,7 +6853,7 @@ index d5251df49f..f24f154c3a 100644
          }
          (RemoteConnectionOptions::Wsl(connection), RemoteConnectionOptions::Wsl(requested)) => {
              // The WSL username is not consistently populated in the workspace location, so ignore it for now.
-@@ -11659,7 +12263,10 @@ fn matches_remote_location(
+@@ -11675,7 +12279,10 @@ fn matches_remote_location(
          (
              RemoteConnectionOptions::Docker(connection),
              RemoteConnectionOptions::Docker(requested),
@@ -6862,17 +6865,10 @@ index d5251df49f..f24f154c3a 100644
          #[cfg(any(test, feature = "test-support"))]
          (RemoteConnectionOptions::Mock(connection), RemoteConnectionOptions::Mock(requested)) => {
              connection.id == requested.id
-@@ -11668,35 +12275,48 @@ fn matches_remote_location(
+@@ -11684,35 +12291,48 @@ fn matches_remote_location(
      }
  }
  
--fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &App) -> bool {
--    match requested {
--        ProjectHost::Local => project.is_local(),
--        ProjectHost::Remote(requested) => {
--            let Some(connection) = project.remote_connection_options(cx) else {
--                return false;
--            };
 +/// Compares the routing options of SSH connections to the same endpoint.
 +pub fn matches_ssh_route(
 +    connection: &remote::SshConnectionOptions,
@@ -6885,10 +6881,7 @@ index d5251df49f..f24f154c3a 100644
 +        && connection.port_forwards.as_deref().unwrap_or_default()
 +            == requested.port_forwards.as_deref().unwrap_or_default()
 +}
- 
--            if !matches_remote_location(connection, requested) {
--                return false;
--            }
++
 +fn matches_requested_remote_connection(
 +    connection: &RemoteConnectionOptions,
 +    requested: &RemoteConnectionOptions,
@@ -6896,7 +6889,34 @@ index d5251df49f..f24f154c3a 100644
 +    if !matches_remote_location(connection, requested) {
 +        return false;
 +    }
- 
++
++    match (connection, requested) {
++        (RemoteConnectionOptions::Ssh(options), RemoteConnectionOptions::Ssh(requested_options)) => {
++            matches_ssh_route(options, requested_options)
++        }
++        (
++            RemoteConnectionOptions::Docker(options),
++            RemoteConnectionOptions::Docker(requested_options),
++        ) => {
++            options.remote_user == requested_options.remote_user
++                && options.use_podman == requested_options.use_podman
++        }
++        _ => true,
++    }
++}
++
+ fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &App) -> bool {
+     match requested {
+         ProjectHost::Local => project.is_local(),
+-        ProjectHost::Remote(requested) => {
+-            let Some(connection) = project.remote_connection_options(cx) else {
+-                return false;
+-            };
+-
+-            if !matches_remote_location(connection, requested) {
+-                return false;
+-            }
+-
 -            match (connection, *requested) {
 -                (
 -                    RemoteConnectionOptions::Ssh(options),
@@ -6913,31 +6933,14 @@ index d5251df49f..f24f154c3a 100644
 -                ) => options.remote_user == requested_options.remote_user,
 -                _ => true,
 -            }
-+    match (connection, requested) {
-+        (RemoteConnectionOptions::Ssh(options), RemoteConnectionOptions::Ssh(requested_options)) => {
-+            matches_ssh_route(options, requested_options)
-+        }
-+        (
-+            RemoteConnectionOptions::Docker(options),
-+            RemoteConnectionOptions::Docker(requested_options),
-+        ) => {
-+            options.remote_user == requested_options.remote_user
-+                && options.use_podman == requested_options.use_podman
-         }
-+        _ => true,
-+    }
-+}
-+
-+fn matches_requested_host(project: &Project, requested: &ProjectHost<'_>, cx: &App) -> bool {
-+    match requested {
-+        ProjectHost::Local => project.is_local(),
+-        }
 +        ProjectHost::Remote(requested) => project
 +            .remote_connection_options(cx)
 +            .is_some_and(|connection| matches_requested_remote_connection(connection, requested)),
      }
  }
  
-@@ -11821,16 +12441,23 @@ pub fn find_existing_workspace(
+@@ -11837,16 +12457,23 @@ pub fn find_existing_workspace(
                          }
  
                          let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
@@ -6971,7 +6974,7 @@ index d5251df49f..f24f154c3a 100644
                              }
                          };
  
-@@ -12321,6 +12948,28 @@ pub fn create_and_open_local_file(
+@@ -12337,6 +12964,28 @@ pub fn create_and_open_local_file(
      })
  }
  
@@ -7000,7 +7003,7 @@ index d5251df49f..f24f154c3a 100644
  pub fn open_remote_project_with_new_connection(
      window: WindowHandle<MultiWorkspace>,
      remote_connection: Arc<dyn RemoteConnection>,
-@@ -12328,27 +12977,51 @@ pub fn open_remote_project_with_new_connection(
+@@ -12344,27 +12993,51 @@ pub fn open_remote_project_with_new_connection(
      delegate: Arc<dyn RemoteClientDelegate>,
      app_state: Arc<AppState>,
      paths: Vec<PathBuf>,
@@ -7062,7 +7065,7 @@ index d5251df49f..f24f154c3a 100644
          };
  
          let project = cx.update(|cx| {
-@@ -12364,7 +13037,7 @@ pub fn open_remote_project_with_new_connection(
+@@ -12380,7 +13053,7 @@ pub fn open_remote_project_with_new_connection(
              )
          });
  
@@ -7071,7 +7074,7 @@ index d5251df49f..f24f154c3a 100644
              project,
              paths,
              workspace_id,
-@@ -12373,9 +13046,16 @@ pub fn open_remote_project_with_new_connection(
+@@ -12389,9 +13062,16 @@ pub fn open_remote_project_with_new_connection(
              window,
              None,
              None,
@@ -7088,7 +7091,7 @@ index d5251df49f..f24f154c3a 100644
          Ok((Some(workspace), items))
      })
  }
-@@ -12403,12 +13083,63 @@ pub fn open_remote_project_with_existing_connection(
+@@ -12419,12 +13099,63 @@ pub fn open_remote_project_with_existing_connection(
              window,
              provisional_project_group_key,
              source_workspace,
@@ -7153,7 +7156,7 @@ index d5251df49f..f24f154c3a 100644
  async fn open_remote_project_inner(
      project: Entity<Project>,
      paths: Vec<PathBuf>,
-@@ -12418,17 +13149,32 @@ async fn open_remote_project_inner(
+@@ -12434,17 +13165,32 @@ async fn open_remote_project_inner(
      window: WindowHandle<MultiWorkspace>,
      provisional_project_group_key: Option<ProjectGroupKey>,
      source_workspace: Option<WeakEntity<Workspace>>,
@@ -7192,7 +7195,7 @@ index d5251df49f..f24f154c3a 100644
          match result {
              Ok((_, project_path)) => {
                  project_paths_to_open.push((path, Some(project_path)));
-@@ -12439,80 +13185,247 @@ async fn open_remote_project_inner(
+@@ -12455,80 +13201,247 @@ async fn open_remote_project_inner(
          };
      }
  
@@ -7267,10 +7270,6 @@ index d5251df49f..f24f154c3a 100644
 -                new_workspace.clone(),
 -                project_group_key,
 -                window,
--                cx,
--            );
--        } else {
--            multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
 +        if reconnect_origin.is_none() {
 +            revoke_remote_workspace_writers(&app_state, workspace_id, &new_workspace, cx);
 +            if let Some(project_group_key) = provisional_project_group_key.clone() {
@@ -7283,35 +7282,13 @@ index d5251df49f..f24f154c3a 100644
 +            } else {
 +                multi_workspace.activate(new_workspace.clone(), source_workspace.clone(), window, cx);
 +            }
-         }
--        new_workspace
--    })?;
--
--    let db = cx.update(|cx| WorkspaceDb::global(cx));
--    let toolchains = db.toolchains(workspace_id).await?;
--    for (toolchain, worktree_path, path) in toolchains {
--        project
--            .update(cx, |this, cx| {
--                let Some(worktree_id) =
--                    this.find_worktree(&worktree_path, cx)
--                        .and_then(|(worktree, rel_path)| {
--                            if rel_path.is_empty() {
--                                Some(worktree.read(cx).id())
--                            } else {
--                                None
--                            }
--                        })
--                else {
--                    return Task::ready(None);
--                };
++        }
 +        Ok(Some((new_workspace, reconnect)))
 +    })??;
 +    let Some((workspace, reconnect)) = staged else {
 +        return Ok(None);
 +    };
- 
--                this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
--            })
++
 +    let (serialized_workspace, reconnect_items, origin_guard) = if let Some(reconnect) = reconnect {
 +        let writes = futures::future::join_all(
 +            reconnect.fallback_writes.into_iter().map(|(id, task)| async move { (id, task.await) }),
@@ -7322,33 +7299,24 @@ index d5251df49f..f24f154c3a 100644
 +                workspace.clone(),
 +                reconnect_origin,
 +                window.clone(),
-+                cx,
+                 cx,
+-            );
+-        } else {
+-            multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
 +            )
-             .await;
--    }
--
--    let items = window
--        .update(cx, |_, window, cx| {
--            window.activate_window();
--            workspace.update(cx, |workspace, cx| {
--                open_items(
--                    workspace,
--                    serialized_workspace,
--                    project_paths_to_open,
--                    window,
++            .await;
 +            return Ok(None);
-+        }
+         }
+-        new_workspace
+-    })?;
 +        for (id, result) in written {
 +            if let Err(error) = result.with_context(|| format!("serializing reconnect item {id:?}")) {
 +                abort_staged_reconnect(
 +                    workspace.clone(),
 +                    reconnect_origin,
 +                    window.clone(),
-                     cx,
-                 )
--            })
--        })?
--        .await?;
++                    cx,
++                )
 +                .await;
 +                return Err(error);
 +            }
@@ -7371,8 +7339,9 @@ index d5251df49f..f24f154c3a 100644
 +    } else {
 +        (serialized_workspace, None, None)
 +    };
-+
-+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+ 
+     let db = cx.update(|cx| WorkspaceDb::global(cx));
+-    let toolchains = db.toolchains(workspace_id).await?;
 +    let toolchains = futures::select_biased! {
 +        _ = wait_cancelled(reconnecting).fuse() => {
 +            abort_staged_reconnect(
@@ -7398,7 +7367,21 @@ index d5251df49f..f24f154c3a 100644
 +            }
 +        },
 +    };
-+    for (toolchain, worktree_path, path) in toolchains {
+     for (toolchain, worktree_path, path) in toolchains {
+-        project
+-            .update(cx, |this, cx| {
+-                let Some(worktree_id) =
+-                    this.find_worktree(&worktree_path, cx)
+-                        .and_then(|(worktree, rel_path)| {
+-                            if rel_path.is_empty() {
+-                                Some(worktree.read(cx).id())
+-                            } else {
+-                                None
+-                            }
+-                        })
+-                else {
+-                    return Task::ready(None);
+-                };
 +        let activation = project.update(cx, |this, cx| {
 +            let Some(worktree_id) =
 +                this.find_worktree(&worktree_path, cx)
@@ -7412,7 +7395,21 @@ index d5251df49f..f24f154c3a 100644
 +            else {
 +                return Task::ready(None);
 +            };
-+
+ 
+-                this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
+-            })
+-            .await;
+-    }
+-
+-    let items = window
+-        .update(cx, |_, window, cx| {
+-            window.activate_window();
+-            workspace.update(cx, |workspace, cx| {
+-                open_items(
+-                    workspace,
+-                    serialized_workspace,
+-                    project_paths_to_open,
+-                    window,
 +            this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
 +        });
 +        futures::select_biased! {
@@ -7421,8 +7418,11 @@ index d5251df49f..f24f154c3a 100644
 +                    workspace.clone(),
 +                    reconnect_origin,
 +                    window.clone(),
-+                    cx,
-+                )
+                     cx,
+                 )
+-            })
+-        })?
+-        .await?;
 +                .await;
 +                return Ok(None);
 +            },
@@ -7492,7 +7492,7 @@ index d5251df49f..f24f154c3a 100644
          && items.iter().all(Option::is_none)
          && let Ok(task) = window.update(cx, |_, window, cx| {
              workspace.update(cx, |workspace, cx| workspace.open_readme(window, cx))
-@@ -12521,6 +13434,138 @@ async fn open_remote_project_inner(
+@@ -12537,6 +13450,138 @@ async fn open_remote_project_inner(
          task.await;
      }
  
@@ -7631,7 +7631,7 @@ index d5251df49f..f24f154c3a 100644
      workspace.update(cx, |workspace, cx| {
          for error in project_path_errors {
              if error.error_code() == proto::ErrorCode::DevServerProjectPathDoesNotExist {
-@@ -12533,10 +13578,10 @@ async fn open_remote_project_inner(
+@@ -12549,10 +13594,10 @@ async fn open_remote_project_inner(
          }
      });
  
@@ -7644,7 +7644,7 @@ index d5251df49f..f24f154c3a 100644
  }
  
  fn deserialize_remote_project(
-@@ -12546,12 +13591,10 @@ fn deserialize_remote_project(
+@@ -12562,12 +13607,10 @@ fn deserialize_remote_project(
  ) -> Task<Result<(WorkspaceId, Option<SerializedWorkspace>)>> {
      let db = cx.update(|cx| WorkspaceDb::global(cx));
      cx.background_spawn(async move {
@@ -7673,9 +7673,9 @@ index d5251df49f..f24f154c3a 100644
  
          let (window_bounds, display) = if let Some(bounds) = window_bounds_env_override() {
              (Some(WindowBounds::Windowed(bounds)), None)
-@@ -13448,6 +14490,602 @@ mod tests {
-     use util::path;
-     use util::rel_path::rel_path;
+@@ -13507,6 +14549,602 @@ mod tests {
+         );
+     }
  
 +    struct TestFileOpenGate {
 +        started: oneshot::Sender<()>,
@@ -8276,7 +8276,7 @@ index d5251df49f..f24f154c3a 100644
      #[test]
      fn test_render_window_title_format_omits_empty_segments() {
          let context = WindowTitleContext {
-@@ -19812,7 +21450,7 @@ mod tests {
+@@ -19871,7 +21509,7 @@ mod tests {
                  }
                  pane.set_pinned_count(pinned_count);
              });
@@ -8285,7 +8285,7 @@ index d5251df49f..f24f154c3a 100644
          })
      }
  
-@@ -19833,6 +21471,8 @@ mod tests {
+@@ -19892,6 +21530,8 @@ mod tests {
                          &weak_pane,
                          WorkspaceId::from_i64(1),
                          workspace,
@@ -8295,7 +8295,7 @@ index d5251df49f..f24f154c3a 100644
                      )
                      .await
 diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
-index 68868b0055..0621874b2e 100644
+index 1784836..cccbb2f 100644
 --- a/crates/zed/src/zed.rs
 +++ b/crates/zed/src/zed.rs
 @@ -655,7 +655,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {

@@ -949,6 +949,14 @@
     ],
     [
       "sidebar",
+      "test_clicking_dormant_terminal_in_other_workspace_without_loaded_panel_activates_on_first_click"
+    ],
+    [
+      "sidebar",
+      "test_clicking_dormant_terminal_tab_activates_on_first_click_with_open_editor"
+    ],
+    [
+      "sidebar",
       "test_close_local_saved_terminal_from_remote_workspace_without_opening_workspace"
     ],
     [

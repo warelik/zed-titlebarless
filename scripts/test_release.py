@@ -265,6 +265,101 @@ class ApplicationRegressionExtractorTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, "Invalid preserved"):
                 release.manifest_cases({"test_cases": [case]})
 
+
+    def test_api_retries_transient_get(self):
+        failure = subprocess.CalledProcessError(
+            1, ["gh"], output="", stderr="gh: Server Error (HTTP 502)")
+        success = subprocess.CompletedProcess([], 0, stdout='{"ok": true}', stderr="")
+        with patch.object(subprocess, "run", side_effect=[failure, success]) as run, \
+                patch.object(release.time, "sleep") as sleep:
+            self.assertEqual(release.api("repos/o/r"), {"ok": True})
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_api_does_not_retry_404(self):
+        failure = subprocess.CalledProcessError(
+            1, ["gh"], output='{"status": "404"}', stderr="gh: Not Found (HTTP 404)")
+        with patch.object(subprocess, "run", side_effect=failure) as run, \
+                patch.object(release.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.api("repos/o/r")
+        run.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_api_does_not_retry_writes(self):
+        failure = subprocess.CalledProcessError(
+            1, ["gh"], output="", stderr="gh: Server Error (HTTP 502)")
+        with patch.object(subprocess, "run", side_effect=failure) as run, \
+                patch.object(release.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.api("repos/o/r", method="POST", data={"body": "x"})
+        run.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_local_manifest_problems(self):
+        patch_text = """diff --git a/crates/demo/src/lib.rs b/crates/demo/src/lib.rs
+--- a/crates/demo/src/lib.rs
++++ b/crates/demo/src/lib.rs
+@@ -1,1 +1,4 @@
+ fn a() {}
++#[test]
++fn test_new() {
++}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            patch_path = Path(directory) / "0001.patch"
+            patch_path.write_text(patch_text)
+            manifest = {"test_cases": [["demo", "test_old"]],
+                        "regression_cases": [["b", "x"], ["a", "y"]]}
+            problems = release.local_manifest_problems([patch_path], manifest)
+            self.assertTrue(any("not sorted" in problem for problem in problems))
+            self.assertTrue(any("demo::test_new" in problem for problem in problems))
+            manifest["regression_cases"] = [["a", "y"], ["b", "x"], ["demo", "test_new"]]
+            self.assertEqual(release.local_manifest_problems([patch_path], manifest), [])
+
+    def test_local_gate_always_selects_zed_binary(self):
+        self.assertEqual(
+            release.local_gate_cargo_selection({"workspace"}),
+            ["--lib", "-p", "workspace", "--bin", "zed", "-p", "zed"],
+        )
+
+    def test_local_gate_selector_requires_test_attribute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory)
+            cases = [
+                ("block", "test_block", "/* #[test]\nfn test_block() {} */\n"),
+                ("nested", "test_nested", "/* /* */ #[test]\nfn test_nested() {} */\n"),
+                ("string", "test_in_string", '"#[test]\nfn test_in_string() {}"\n'),
+                ("raw", "test_in_raw", 'let s = r"#[test]\nfn test_in_raw() {}";\n'),
+            ]
+            for crate, test, text in cases:
+                root = app / f"crates/{crate}/src"
+                root.mkdir(parents=True)
+                (root / "lib.rs").write_text(text)
+                release.source_test_functions.cache_clear()
+                self.assertFalse(release.source_has_test_function(app, crate, test))
+            root = app / "crates/real/src"
+            root.mkdir(parents=True)
+            (root / "lib.rs").write_text(
+                'let g = "src/**/*.rs";\n'
+                "let q = '\"';\n"
+                'let r = r#"/* x"#;\n'
+                'let p = r"/* y";\n'
+                "fn f<'a>(x: &'a str) {}\n"
+                "#[test]\nfn test_after_literals() {}\n"
+            )
+            release.source_test_functions.cache_clear()
+            self.assertTrue(release.source_has_test_function(app, "real", "test_after_literals"))
+            root = app / "crates/basic/src"
+            root.mkdir(parents=True)
+            (root / "lib.rs").write_text("fn test_helper() {}\n// fn test_commented() {}\n")
+            release.source_test_functions.cache_clear()
+            self.assertFalse(release.source_has_test_function(app, "basic", "test_helper"))
+            self.assertFalse(release.source_has_test_function(app, "basic", "test_commented"))
+            (root / "lib.rs").write_text("#[test]\nfn test_real() {}\n")
+            release.source_test_functions.cache_clear()
+            self.assertTrue(release.source_has_test_function(app, "basic", "test_real"))
+
     def test_baseline_manifest_preserves_nonprefixed_cases_and_metadata(self):
         manifest = json.loads((Path(__file__).parents[1] / "patches/source.json").read_text())
         self.assertEqual(manifest["baseline_tag"], "v1.24.2")
