@@ -185,7 +185,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                     && !self
                         .window_project_groups
                         .iter()
-                        .any(|key| key.matches_identity(&workspace.project_group_key()))
+                        .any(|key| key.matches_persisted_route(&workspace.project_group_key()))
             })
             .map(|(id, workspace)| {
                 let combined_string = workspace
@@ -260,10 +260,13 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                         requesting_window: replace_window,
                         ..Default::default()
                     };
-                    if let RemoteConnectionOptions::Ssh(connection) = &mut connection {
-                        crate::RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(connection);
-                    };
+                    if let RemoteConnectionOptions::Ssh(connection) = &mut connection
+                        && let Err(error) = crate::RemoteSettings::get_global(cx)
+                            .fill_persisted_workspace_ssh_options(connection)
+                    {
+                        workspace.show_error(error.to_string(), cx);
+                        return;
+                    }
                     let paths = recent_workspace.paths.paths().to_vec();
                     cx.spawn_in(window, async move |_, cx| {
                         open_remote_project(connection.clone(), paths, app_state, open_options, cx)

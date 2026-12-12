@@ -33,6 +33,7 @@ pub struct DomainMigration {
     pub migrations: &'static [&'static str],
     pub dependencies: &'static [&'static str],
     pub should_allow_migration_change: fn(usize, &str, &str) -> bool,
+    pub relocate_migration: fn(usize, &str, &str) -> Option<usize>,
 }
 
 inventory::collect!(DomainMigration);
@@ -52,7 +53,13 @@ impl Migrator for AppMigrator {
         let sorted = topological_sort(&registrations);
         for reg in &sorted {
             let mut should_allow = reg.should_allow_migration_change;
-            connection.migrate(reg.name, reg.migrations, &mut should_allow)?;
+            let mut relocate = reg.relocate_migration;
+            connection.migrate_with_relocation(
+                reg.name,
+                reg.migrations,
+                &mut should_allow,
+                &mut relocate,
+            )?;
         }
         Ok(())
     }
@@ -316,6 +323,7 @@ macro_rules! static_connection {
                 migrations: <$t as $crate::sqlez::domain::Domain>::MIGRATIONS,
                 dependencies: &[$(<$d as $crate::sqlez::domain::Domain>::NAME),*],
                 should_allow_migration_change: <$t as $crate::sqlez::domain::Domain>::should_allow_migration_change,
+                relocate_migration: <$t as $crate::sqlez::domain::Domain>::relocate_migration,
             }
         }
     }

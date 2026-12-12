@@ -12,11 +12,12 @@ use git::{
     Oid, RunHook,
     blame::Blame,
     repository::{
-        AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
-        CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        ArchiveCheckpoint, AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails,
+        CommitOptions, CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets,
+        GRAPH_CHUNK_SIZE, GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
+        PushOptions, RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree,
+        commit_hash_search_query, original_repo_path_from_common_dir,
+        with_archive_git_read_deadline,
     },
     stash::GitStash,
     status::{
@@ -28,19 +29,29 @@ use gpui::{AsyncApp, BackgroundExecutor, SharedString, Task};
 use ignore::gitignore::GitignoreBuilder;
 use parking_lot::Mutex;
 use rope::Rope;
-use std::{path::PathBuf, sync::Arc, sync::atomic::AtomicBool, time::SystemTime};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    sync::atomic::AtomicBool,
+    time::{Instant, SystemTime},
+};
 use text::LineEnding;
 use util::{paths::PathStyle, rel_path::RelPath};
 
 #[derive(Clone)]
 pub struct FakeGitRepository {
     pub(crate) fs: Arc<FakeFs>,
-    pub(crate) checkpoints: Arc<Mutex<HashMap<Oid, FakeFsEntry>>>,
     pub(crate) executor: BackgroundExecutor,
     pub(crate) dot_git_path: PathBuf,
     pub(crate) repository_dir_path: PathBuf,
     pub(crate) common_dir_path: PathBuf,
     pub(crate) is_trusted: Arc<AtomicBool>,
+}
+
+pub(crate) struct FakeArchiveCheckpoint {
+    checkpoint: ArchiveCheckpoint,
+    checkout: FakeFsEntry,
+    index_contents: HashMap<RepoPath, Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +258,19 @@ impl FakeGitRepository {
                 RefEdit::Delete { ref_name } => {
                     state.refs.remove(&ref_name);
                 }
+                RefEdit::DeleteIfMatches {
+                    ref_name,
+                    expected_commit,
+                } => match state.refs.get(&ref_name) {
+                    None => {}
+                    Some(actual) => {
+                        anyhow::ensure!(
+                            actual == &expected_commit,
+                            "reference {ref_name} no longer points to {expected_commit}"
+                        );
+                        state.refs.remove(&ref_name);
+                    }
+                },
             }
             Ok(())
         })
@@ -843,6 +867,14 @@ impl GitRepository for FakeGitRepository {
         .boxed()
     }
 
+    fn create_archive_worktree_detached(
+        &self,
+        path: PathBuf,
+        commit: String,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.create_worktree(CreateWorktreeTarget::Detached { base_sha: Some(commit) }, path)
+    }
+
     fn create_worktree(
         &self,
         target: CreateWorktreeTarget,
@@ -955,6 +987,24 @@ impl GitRepository for FakeGitRepository {
                 format!("gitdir: {}", worktrees_entry_dir.display()).into_bytes(),
                 false,
             )?;
+            fs.with_git_state(&worktree_dot_git, false, |state| {
+                state.refs.insert("HEAD".into(), sha.clone());
+                state.current_branch_name = branch_name.clone();
+            })?;
+
+            let saved_checkout = sha.parse::<Oid>().ok().and_then(|oid| {
+                fs.archive_checkpoints
+                    .lock()
+                    .get(&(common_dir_path.clone(), oid))
+                    .map(|saved| saved.checkout.clone())
+            });
+            if let Some(mut checkout) = saved_checkout {
+                let FakeFsEntry::Dir { entries, .. } = &mut checkout else {
+                    bail!("archive checkpoint requires a checkout directory");
+                };
+                entries.insert(".git".into(), fs.entry(&worktree_dot_git)?);
+                fs.insert_entry(&path, checkout)?;
+            }
 
             // Update git state for newly created branches.
             if create_branch_ref {
@@ -1516,19 +1566,109 @@ impl GitRepository for FakeGitRepository {
         .boxed()
     }
 
-    fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
+    fn archive_worktrees(
+        &self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<Vec<Worktree>>> {
+        with_archive_git_read_deadline(&self.executor, deadline, cancel, self.worktrees()).boxed()
+    }
+
+    fn archive_head_sha(
+        &self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+    ) -> BoxFuture<'_, Result<String>> {
+        with_archive_git_read_deadline(&self.executor, deadline, cancel, async {
+            self.revparse_batch(vec!["HEAD".into()])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .context("HEAD did not resolve")
+        })
+        .boxed()
+    }
+
+    fn archive_worktree_created_at(
+        &self,
+        deadline: Instant,
+        worktree_path: PathBuf,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        with_archive_git_read_deadline(
+            &self.executor,
+            deadline,
+            None,
+            self.worktree_created_at(worktree_path),
+        )
+        .boxed()
+    }
+
+    fn capture_archive_checkpoint(&self) -> BoxFuture<'_, Result<ArchiveCheckpoint>> {
         let executor = self.executor.clone();
         let fs = self.fs.clone();
-        let checkpoints = self.checkpoints.clone();
-        let repository_dir_path = self.repository_dir_path.parent().unwrap().to_path_buf();
+        let common_dir = self.common_dir_path.clone();
+        let dot_git = self.dot_git_path.clone();
         async move {
             executor.simulate_random_delay().await;
             let staged_oid = git::Oid::random(&mut *executor.rng().lock());
             let unstaged_oid = git::Oid::random(&mut *executor.rng().lock());
-            let entry = fs.entry(&repository_dir_path)?;
-            checkpoints.lock().insert(staged_oid, entry.clone());
-            checkpoints.lock().insert(unstaged_oid, entry);
-            Ok((staged_oid.to_string(), unstaged_oid.to_string()))
+            let (head_sha, index_contents) = fs.with_git_state(&dot_git, false, |state| {
+                (
+                    state.refs.get("HEAD").cloned(),
+                    state.index_contents.clone(),
+                )
+            })?;
+            let head_sha = head_sha.context("HEAD is unavailable")?;
+            let mut checkout = fs.entry(dot_git.parent().unwrap())?;
+            let FakeFsEntry::Dir { entries, .. } = &mut checkout else {
+                bail!("archive checkpoint requires a checkout directory");
+            };
+            entries.remove(".git");
+            let checkpoint = ArchiveCheckpoint {
+                head_sha,
+                staged_sha: staged_oid.to_string(),
+                unstaged_sha: unstaged_oid.to_string(),
+            };
+            fs.archive_checkpoints.lock().insert(
+                (common_dir, unstaged_oid),
+                FakeArchiveCheckpoint {
+                    checkpoint: checkpoint.clone(),
+                    checkout,
+                    index_contents,
+                },
+            );
+            Ok(checkpoint)
+        }
+        .boxed()
+    }
+
+    fn worktree_matches_archive_checkpoint(
+        &self,
+        path: PathBuf,
+        checkpoint: ArchiveCheckpoint,
+    ) -> BoxFuture<'_, Result<bool>> {
+        async move {
+            let unstaged_oid = checkpoint.unstaged_sha.parse()?;
+            let dot_git = path.join(".git");
+            let (head_sha, index_contents) = self.fs.with_git_state(&dot_git, false, |state| {
+                (
+                    state.refs.get("HEAD").cloned(),
+                    state.index_contents.clone(),
+                )
+            })?;
+            let mut checkout = self.fs.entry(&path)?;
+            let FakeFsEntry::Dir { entries, .. } = &mut checkout else {
+                return Ok(false);
+            };
+            entries.remove(".git");
+            let checkpoints = self.fs.archive_checkpoints.lock();
+            let saved = checkpoints
+                .get(&(self.common_dir_path.clone(), unstaged_oid))
+                .context("archive checkpoint not found")?;
+            Ok(head_sha.as_ref() == Some(&checkpoint.head_sha)
+                && index_contents == saved.index_contents
+                && checkout == saved.checkout)
         }
         .boxed()
     }
@@ -1542,19 +1682,96 @@ impl GitRepository for FakeGitRepository {
     ) -> BoxFuture<'_, Result<()>> {
         let executor = self.executor.clone();
         let fs = self.fs.clone();
-        let checkpoints = self.checkpoints.clone();
-        let repository_dir_path = self.repository_dir_path.parent().unwrap().to_path_buf();
+        let common_dir = self.common_dir_path.clone();
+        let dot_git_path = self.dot_git_path.clone();
         async move {
             let commit_sha: Oid = unstaged_sha
                 .parse()
                 .context("failed to parse unstaged SHA as Oid")?;
             executor.simulate_random_delay().await;
-            let checkpoints = checkpoints.lock();
-            let entry = checkpoints
-                .get(&commit_sha)
-                .context(format!("invalid checkpoint: {commit_sha}"))?;
-            fs.insert_entry(&repository_dir_path, entry.clone())?;
+            let mut entry = fs
+                .archive_checkpoints
+                .lock()
+                .get(&(common_dir, commit_sha))
+                .map(|checkpoint| checkpoint.checkout.clone())
+                .with_context(|| format!("invalid checkpoint: {commit_sha}"))?;
+            let FakeFsEntry::Dir { entries, .. } = &mut entry else {
+                bail!("archive checkpoint requires a checkout directory");
+            };
+            entries.insert(".git".into(), fs.entry(&dot_git_path)?);
+            fs.insert_entry(dot_git_path.parent().unwrap(), entry)?;
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn finish_local_archive_restore(
+        &self,
+        checkpoint: ArchiveCheckpoint,
+        branch_name: Option<String>,
+        cancel: async_channel::Receiver<()>,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
+        async move {
+            anyhow::ensure!(!cancel.is_closed(), "worktree restoration was canceled");
+            let original = &checkpoint.head_sha;
+            let staged_index = {
+                let checkpoints = self.fs.archive_checkpoints.lock();
+                let saved = checkpoints
+                    .get(&(
+                        self.common_dir_path.clone(),
+                        checkpoint.unstaged_sha.parse()?,
+                    ))
+                    .context("archive checkpoint not found")?;
+                anyhow::ensure!(
+                    saved.checkpoint.head_sha == *original
+                        && saved.checkpoint.staged_sha == checkpoint.staged_sha,
+                    "archive checkpoint history has changed"
+                );
+                saved.index_contents.clone()
+            };
+            let mut attached = None;
+            if let Some(branch_name) = branch_name {
+                let branch = format!("refs/heads/{branch_name}");
+                let in_use = self
+                    .worktrees()
+                    .await?
+                    .iter()
+                    .any(|worktree| worktree.ref_name.as_deref() == Some(branch.as_str()));
+                self.fs
+                    .with_git_state(&self.common_dir_path, true, |state| {
+                        match state.refs.get(&branch) {
+                            Some(current) if current == original && !in_use => {
+                                attached = Some((branch_name.clone(), branch.clone()));
+                            }
+                            None => {
+                                state.refs.insert(branch.clone(), original.clone());
+                                state.branches.insert(branch_name.clone());
+                                attached = Some((branch_name, branch));
+                            }
+                            _ => {}
+                        }
+                    })?;
+            }
+            self.fs.with_git_state(&self.dot_git_path, true, |state| {
+                anyhow::ensure!(
+                    state.refs.get("HEAD") == Some(&checkpoint.unstaged_sha)
+                        && state.current_branch_name.is_none(),
+                    "archive checkout HEAD changed during restore"
+                );
+                state.index_contents = staged_index;
+                state.refs.insert("HEAD".into(), original.clone());
+                state.current_branch_name = attached.as_ref().map(|(name, _)| name.clone());
+                Ok::<_, anyhow::Error>(())
+            })??;
+            let head = attached
+                .map(|(_, branch)| format!("ref: {branch}"))
+                .unwrap_or_else(|| original.clone());
+            self.fs.write_file_internal(
+                self.repository_dir_path.join("HEAD"),
+                head.into_bytes(),
+                false,
+            )?;
+            Ok(None)
         }
         .boxed()
     }
@@ -1717,6 +1934,17 @@ impl GitRepository for FakeGitRepository {
 
     fn delete_ref(&self, ref_name: String) -> BoxFuture<'_, Result<()>> {
         self.edit_ref(RefEdit::Delete { ref_name })
+    }
+
+    fn delete_ref_if_matches(
+        &self,
+        ref_name: String,
+        expected_commit: String,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.edit_ref(RefEdit::DeleteIfMatches {
+            ref_name,
+            expected_commit,
+        })
     }
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>> {

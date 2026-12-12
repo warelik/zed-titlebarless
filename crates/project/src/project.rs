@@ -19,6 +19,8 @@ pub mod task_inventory;
 pub mod task_store;
 pub mod telemetry_snapshot;
 pub mod terminals;
+#[cfg(any(test, feature = "test-support"))]
+pub use terminals::{FakeShpool, FakeShpoolState, FakeShpoolStore};
 pub mod toolchain_store;
 pub mod trusted_worktrees;
 pub mod worktree_store;
@@ -243,6 +245,8 @@ pub struct Project {
     git_diff_debouncer: DebouncedDelay<Self>,
     remotely_created_models: Arc<Mutex<RemotelyCreatedModels>>,
     terminals: Terminals,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fake_shpool: Option<terminals::FakeShpoolStore>,
     node: Option<NodeRuntime>,
     search_history: SearchHistory,
     search_included_history: SearchHistory,
@@ -1470,9 +1474,9 @@ impl Project {
 
                 buffers_needing_diff: Default::default(),
                 git_diff_debouncer: DebouncedDelay::new(),
-                terminals: Terminals {
-                    local_handles: Vec::new(),
-                },
+                terminals: Terminals::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                fake_shpool: None,
                 node: Some(node),
                 search_history: Self::new_search_history(),
                 environment,
@@ -1713,9 +1717,9 @@ impl Project {
                 remote_client: Some(remote.clone()),
                 buffers_needing_diff: Default::default(),
                 git_diff_debouncer: DebouncedDelay::new(),
-                terminals: Terminals {
-                    local_handles: Vec::new(),
-                },
+                terminals: Terminals::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                fake_shpool: None,
                 node: Some(node),
                 search_history: Self::new_search_history(),
                 environment,
@@ -1729,6 +1733,8 @@ impl Project {
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
             };
+
+            cx.observe(&remote, |_, _, cx| cx.notify()).detach();
 
             // remote server -> local machine handlers
             remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &cx.entity());
@@ -2008,9 +2014,9 @@ impl Project {
                 agent_server_store,
                 buffers_needing_diff: Default::default(),
                 git_diff_debouncer: DebouncedDelay::new(),
-                terminals: Terminals {
-                    local_handles: Vec::new(),
-                },
+                terminals: Terminals::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                fake_shpool: None,
                 node: None,
                 search_history: Self::new_search_history(),
                 search_included_history: Self::new_search_history(),
@@ -2186,6 +2192,49 @@ impl Project {
         cx: &mut gpui::TestAppContext,
     ) -> Entity<Project> {
         Self::test_project(fs, root_paths, true, cx).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_fake_shpool(&mut self, store: terminals::FakeShpoolStore) {
+        self.fake_shpool = Some(store);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn enable_fake_shpool(&mut self, sessions: &[&str]) -> terminals::FakeShpoolStore {
+        let store = terminals::FakeShpoolStore::with_sessions(
+            sessions.iter().map(|session| session.to_string()),
+        );
+        self.fake_shpool = Some(store.clone());
+        store
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake_shpool(&self) -> Option<terminals::FakeShpoolStore> {
+        self.fake_shpool.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake_shpool_killed_sessions(&self) -> Vec<String> {
+        self.fake_shpool
+            .as_ref()
+            .map(|fake| fake.kill_history())
+            .unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake_shpool_attached_sessions(&self) -> Vec<String> {
+        self.fake_shpool
+            .as_ref()
+            .map(|fake| fake.attach_history())
+            .unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake_shpool_attached_args(&self) -> Vec<(String, Vec<String>)> {
+        self.fake_shpool
+            .as_ref()
+            .map(|f| f.attach_args_history())
+            .unwrap_or_default()
     }
 
     #[cfg(feature = "test-support")]
@@ -2522,6 +2571,21 @@ impl Project {
         cx: &'a App,
     ) -> impl 'a + DoubleEndedIterator<Item = Entity<Worktree>> {
         self.worktree_store.read(cx).visible_worktrees(cx)
+    }
+
+    pub fn has_worktree_at_or_below(
+        &self,
+        root: &Path,
+        ignore: impl Fn(WorktreeId) -> bool,
+        cx: &App,
+    ) -> bool {
+        let style = self.path_style(cx);
+        let store = self.worktree_store.read(cx);
+        store.is_loading_worktree_at_or_below(root, style)
+            || store.worktrees().any(|worktree| {
+                let worktree = worktree.read(cx);
+                !ignore(worktree.id()) && style.starts_with(worktree.abs_path().as_ref(), root)
+            })
     }
 
     pub(crate) fn default_visible_worktree_paths(
@@ -3994,6 +4058,10 @@ impl Project {
             }
             &remote::RemoteClientEvent::Reconnected => {}
         }
+    }
+
+    pub fn disconnected_from_remote(&mut self, server_not_running: bool, cx: &mut Context<Self>) {
+        cx.emit(Event::DisconnectedFromRemote { server_not_running });
     }
 
     fn on_settings_observer_event(
@@ -6881,6 +6949,7 @@ pub struct ProjectGroupKey {
     /// The paths of the main worktrees for this project group.
     paths: PathList,
     host: Option<RemoteConnectionOptions>,
+    redacted_route_slot: Option<usize>,
 }
 
 impl ProjectGroupKey {
@@ -6888,30 +6957,41 @@ impl ProjectGroupKey {
     ///
     /// The path list should point to the git main worktree paths for a project.
     pub fn new(host: Option<RemoteConnectionOptions>, paths: PathList) -> Self {
-        Self { paths, host }
+        Self {
+            paths,
+            host,
+            redacted_route_slot: None,
+        }
     }
 
     pub fn from_project(project: &Project, cx: &App) -> Self {
         let paths = project.worktree_paths(cx);
         let host = project.remote_connection_options(cx).cloned();
-        Self {
-            paths: paths.main_worktree_path_list().clone(),
-            host,
-        }
+        Self::new(host, paths.main_worktree_path_list().clone())
     }
 
     pub fn from_worktree_paths(
         paths: &WorktreePaths,
         host: Option<RemoteConnectionOptions>,
     ) -> Self {
-        Self {
-            paths: paths.main_worktree_path_list().clone(),
-            host,
-        }
+        Self::new(host, paths.main_worktree_path_list().clone())
+    }
+
+    pub fn redacted_route_slot(&self) -> Option<usize> {
+        self.redacted_route_slot
+    }
+
+    pub fn with_redacted_route_slot(mut self, slot: usize) -> Self {
+        self.redacted_route_slot = Some(slot);
+        self
     }
 
     pub fn path_list(&self) -> &PathList {
         &self.paths
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.host.is_none()
     }
 
     pub fn display_name(
@@ -6934,7 +7014,18 @@ impl ProjectGroupKey {
             }
         }
         if names.is_empty() {
-            "Empty Workspace".into()
+            self.host.as_ref()
+                .map(|host| {
+                    let identity = host.identity();
+                    match &identity {
+                        remote::RemoteConnectionIdentity::Ssh { username: None, port: None, .. }
+                        | remote::RemoteConnectionIdentity::Wsl { user: None, .. } => {
+                            host.display_name().into()
+                        }
+                        _ => format!("{} ({})", host.display_name(), host.host_key()).into(),
+                    }
+                })
+                .unwrap_or_else(|| "Empty Workspace".into())
         } else {
             names.join(", ").into()
         }
@@ -6948,6 +7039,84 @@ impl ProjectGroupKey {
         self.paths == other.paths
             && self.host.as_ref().map(|o| o.identity()) == other.host.as_ref().map(|o| o.identity())
     }
+
+    pub fn matches_identity_and_engine(&self, other: &Self) -> bool {
+        self.paths == other.paths
+            && same_remote_identity_and_engine(self.host.as_ref(), other.host.as_ref())
+    }
+
+    pub fn matches_persisted_route(&self, other: &Self) -> bool {
+        self.paths == other.paths
+            && same_persisted_remote_route(self.host.as_ref(), other.host.as_ref())
+    }
+}
+
+fn ssh_direct_marker(options: &remote::SshConnectionOptions) -> Option<bool> {
+    if options.nickname.is_some() {
+        None
+    } else if options.unresolved_custom_route
+        || options.args.as_ref().is_some_and(|args| !args.is_empty())
+        || options
+            .port_forwards
+            .as_ref()
+            .is_some_and(|forwards| !forwards.is_empty())
+    {
+        Some(false)
+    } else {
+        (options.args.is_some() || options.port_forwards.is_some()).then_some(true)
+    }
+}
+
+pub fn same_persisted_remote_route(
+    left: Option<&RemoteConnectionOptions>,
+    right: Option<&RemoteConnectionOptions>,
+) -> bool {
+    if !same_remote_identity_and_engine(left, right) {
+        return false;
+    }
+    match (left, right) {
+        (Some(RemoteConnectionOptions::Ssh(left)), Some(RemoteConnectionOptions::Ssh(right))) => {
+            if left.unresolved_custom_route || right.unresolved_custom_route {
+                return false;
+            }
+            if left.nickname.is_some() || right.nickname.is_some() {
+                let both_resolved = (left.args.is_some() || left.port_forwards.is_some())
+                    && (right.args.is_some() || right.port_forwards.is_some());
+                left.nickname == right.nickname
+                    && (!both_resolved
+                        || (left.args.as_deref().unwrap_or_default()
+                            == right.args.as_deref().unwrap_or_default()
+                            && left.port_forwards.as_deref().unwrap_or_default()
+                                == right.port_forwards.as_deref().unwrap_or_default()))
+            } else {
+                let left_marker = ssh_direct_marker(left);
+                left_marker == ssh_direct_marker(right)
+                    && if left_marker == Some(false) {
+                        left.args.as_deref().unwrap_or_default()
+                            == right.args.as_deref().unwrap_or_default()
+                            && left.port_forwards.as_deref().unwrap_or_default()
+                                == right.port_forwards.as_deref().unwrap_or_default()
+                    } else {
+                        true
+                    }
+            }
+        }
+        _ => true,
+    }
+}
+
+pub fn same_remote_identity_and_engine(
+    left: Option<&RemoteConnectionOptions>,
+    right: Option<&RemoteConnectionOptions>,
+) -> bool {
+    left.map(RemoteConnectionOptions::identity) == right.map(RemoteConnectionOptions::identity)
+        && match (left, right) {
+            (
+                Some(RemoteConnectionOptions::Docker(left)),
+                Some(RemoteConnectionOptions::Docker(right)),
+            ) => left.use_podman == right.use_podman,
+            _ => true,
+        }
 }
 
 pub fn path_suffix(path: &Path, detail: usize) -> String {

@@ -38,11 +38,12 @@ use git::{
     blame::Blame,
     parse_git_remote_url,
     repository::{
-        Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
-        CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
-        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        ArchiveCheckpoint, ArchiveJobStartGate, Branch, BranchesScanResult, CommitData,
+        CommitDetails, CommitFileStatus, CommitOptions, CreateWorktreeTarget, DiffStatType,
+        DiffType, FetchOptions, FileHistoryChangedFileSets, GitAccess, GitCommitTemplate,
+        GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote,
+        RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
+        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -64,7 +65,7 @@ use pending_op::{PendingOp, PendingOpId, PendingOps, PendingOpsSummary};
 use postage::stream::Stream as _;
 use rpc::{
     AnyProtoClient, TypedEnvelope,
-    proto::{self, git_reset, split_repository_update},
+    proto::{self, ErrorCodeExt, ErrorExt, git_reset, split_repository_update},
 };
 use serde::Deserialize;
 use settings::{GitDiffBaseSetting, Settings, SettingsLocation, SettingsStore, WorktreeId};
@@ -859,6 +860,49 @@ pub struct Repository {
     commit_data_handler: CommitDataHandlerState,
     commit_data: HashMap<Oid, CommitDataState>,
     auto_fetch: AutoFetchState,
+}
+
+#[derive(Debug)]
+pub struct WorktreeRemovalVetoed;
+
+impl std::fmt::Display for WorktreeRemovalVetoed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("worktree removal was vetoed")
+    }
+}
+
+impl std::error::Error for WorktreeRemovalVetoed {}
+
+#[derive(Debug)]
+pub enum WorktreeRemovalUncertain {
+    Directory(anyhow::Error),
+    GitCleanup,
+    Unknown,
+}
+
+impl std::fmt::Display for WorktreeRemovalUncertain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Directory(_) => "worktree directory removal may have changed files",
+            Self::GitCleanup => "Git cleanup failed after deleting the worktree directory",
+            Self::Unknown => "worktree removal may have changed files",
+        })
+    }
+}
+
+impl std::error::Error for WorktreeRemovalUncertain {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Directory(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+struct WorktreeRemovalCheck {
+    created_at: SystemTime,
+    checkpoint: ArchiveCheckpoint,
+    can_remove: Box<dyn FnOnce(&App) -> bool>,
 }
 
 struct AutoFetchState {
@@ -4098,15 +4142,17 @@ impl GitStore {
         envelope: TypedEnvelope<proto::GitWorktreeCreatedAt>,
         mut cx: AsyncApp,
     ) -> Result<proto::GitWorktreeCreatedAtResponse> {
+        let deadline = Instant::now() + git::repository::archive_git_command_timeout();
         let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
         let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
         let worktree_path = PathBuf::from(envelope.payload.worktree_path);
 
         let created_at = repository_handle
-            .update(&mut cx, |repository_handle, _| {
-                repository_handle.worktree_created_at(worktree_path)
+            .read_with(&cx, |repository, cx| {
+                repository.archive_worktree_created_at(deadline, worktree_path, cx)
             })
-            .await??;
+            .await
+            .map_err(tag_worktree_created_at_rpc_error)?;
 
         Ok(proto::GitWorktreeCreatedAtResponse {
             created_at: created_at.map(Into::into),
@@ -6085,6 +6131,30 @@ impl BufferGitState {
 
             Ok(())
         }));
+    }
+}
+
+const WORKTREE_CREATED_AT_ERROR_TAG: &str = "git_worktree_created_at_error";
+
+fn tag_worktree_created_at_rpc_error(error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    {
+        proto::ErrorCode::Internal
+            .message(format!("{error:#}"))
+            .with_tag(WORKTREE_CREATED_AT_ERROR_TAG, "timed_out")
+            .anyhow()
+    } else {
+        error
+    }
+}
+
+fn decode_worktree_created_at_rpc_error(error: anyhow::Error) -> anyhow::Error {
+    if error.error_tag(WORKTREE_CREATED_AT_ERROR_TAG) == Some("timed_out") {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, error.to_string()).into()
+    } else {
+        error
     }
 }
 
@@ -9499,6 +9569,21 @@ impl Repository {
         })
     }
 
+    pub fn archive_local_worktrees(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+        gate: ArchiveJobStartGate,
+    ) -> oneshot::Receiver<Result<Vec<GitWorktree>>> {
+        self.send_job("archive_local_worktrees", None, move |repo, _| async move {
+            Self::start_archive_read(gate, deadline, cancel.as_ref())?;
+            let RepositoryState::Local(LocalRepositoryState { backend, .. }) = repo else {
+                bail!("listing archive worktrees requires a local repository");
+            };
+            backend.archive_worktrees(deadline, cancel).await
+        })
+    }
+
     pub fn create_worktree(
         &mut self,
         target: CreateWorktreeTarget,
@@ -9575,17 +9660,70 @@ impl Repository {
         })
     }
 
+    pub fn archive_worktree_created_at(
+        &self,
+        deadline: Instant,
+        worktree_path: PathBuf,
+        cx: &App,
+    ) -> Task<Result<Option<SystemTime>>> {
+        let id = self.id;
+        let repository_state = self.repository_state.clone();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Self::archive_read_timeout());
+            }
+            let timeout = executor.timer(remaining).fuse();
+            let read = async move {
+                let state = repository_state.await.map_err(|err| anyhow!(err))?;
+                if Instant::now() >= deadline {
+                    return Err(Self::archive_read_timeout());
+                }
+                match state {
+                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                        backend.archive_worktree_created_at(deadline, worktree_path).await
+                    }
+                    RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                        let response = client
+                            .request(proto::GitWorktreeCreatedAt {
+                                project_id: project_id.0,
+                                repository_id: id.to_proto(),
+                                worktree_path: worktree_path.to_string_lossy().to_string(),
+                            })
+                            .await
+                            .map_err(decode_worktree_created_at_rpc_error)?;
+                        Ok(response.created_at.map(SystemTime::from))
+                    }
+                }
+            }
+            .fuse();
+            futures::pin_mut!(timeout, read);
+            futures::select_biased! {
+                _ = timeout => Err(Self::archive_read_timeout()),
+                result = read => {
+                    if Instant::now() >= deadline {
+                        return Err(Self::archive_read_timeout());
+                    }
+                    result
+                }
+            }
+        })
+    }
+
     pub fn create_worktree_detached(
         &mut self,
         path: PathBuf,
         commit: String,
+        gate: ArchiveJobStartGate,
     ) -> oneshot::Receiver<Result<()>> {
-        self.create_worktree(
-            CreateWorktreeTarget::Detached {
-                base_sha: Some(commit),
-            },
-            path,
-        )
+        self.send_job("create_archive_worktree_detached", None, move |repo, _| async move {
+            anyhow::ensure!(gate.try_start(), "archive git operation expired before starting");
+            let RepositoryState::Local(LocalRepositoryState { backend, .. }) = repo else {
+                anyhow::bail!("a local archive restore requires a local repository");
+            };
+            backend.create_archive_worktree_detached(path, commit).await
+        })
     }
 
     pub fn checkout_branch_in_worktree(
@@ -9639,6 +9777,42 @@ impl Repository {
                 }
             }
         })
+    }
+
+    pub fn archive_local_head_sha(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<async_channel::Receiver<()>>,
+        gate: ArchiveJobStartGate,
+    ) -> oneshot::Receiver<Result<String>> {
+        self.send_job("archive_local_head_sha", None, move |repo, _| async move {
+            Self::start_archive_read(gate, deadline, cancel.as_ref())?;
+            let RepositoryState::Local(LocalRepositoryState { backend, .. }) = repo else {
+                bail!("reading an archive worktree HEAD requires a local repository");
+            };
+            backend.archive_head_sha(deadline, cancel).await
+        })
+    }
+
+    fn start_archive_read(
+        gate: ArchiveJobStartGate,
+        deadline: Instant,
+        cancel: Option<&async_channel::Receiver<()>>,
+    ) -> Result<()> {
+        anyhow::ensure!(gate.try_start(), "archive git operation expired before starting");
+        if Instant::now() >= deadline {
+            return Err(Self::archive_read_timeout());
+        }
+        // Closing the channel notifies both the waiting caller and the Git job.
+        anyhow::ensure!(
+            cancel.is_none_or(|cancel| !cancel.is_closed()),
+            "archive Git read was canceled",
+        );
+        Ok(())
+    }
+
+    fn archive_read_timeout() -> anyhow::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "archive Git read timed out").into()
     }
 
     fn create_ref(&mut self, ref_name: String, commit: String) -> oneshot::Receiver<Result<()>> {
@@ -9725,6 +9899,23 @@ impl Repository {
         self.edit_ref(ref_name, None)
     }
 
+    pub fn delete_local_ref_if_matches(
+        &mut self,
+        ref_name: String,
+        expected_commit: String,
+        gate: ArchiveJobStartGate,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.send_job("delete_ref_if_matches", None, move |repo, _| async move {
+            anyhow::ensure!(gate.try_start(), "archive git operation expired before starting");
+            let RepositoryState::Local(LocalRepositoryState { backend, .. }) = repo else {
+                anyhow::bail!("deleting an archive ref by commit requires a local repository");
+            };
+            backend
+                .delete_ref_if_matches(ref_name, expected_commit)
+                .await
+        })
+    }
+
     pub fn repair_worktrees(&mut self) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         self.send_job("repair_worktrees", None, move |repo, _cx| async move {
@@ -9769,6 +9960,25 @@ impl Repository {
         )
     }
 
+    pub fn create_local_archive_checkpoint(
+        &mut self,
+    ) -> oneshot::Receiver<Result<ArchiveCheckpoint>> {
+        self.send_job(
+            "create_archive_checkpoint",
+            None,
+            move |repo, _cx| async move {
+                match repo {
+                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                        backend.capture_archive_checkpoint().await
+                    }
+                    RepositoryState::Remote(_) => {
+                        anyhow::bail!("a local archive checkpoint requires a local worktree")
+                    }
+                }
+            },
+        )
+    }
+
     pub fn restore_archive_checkpoint(
         &mut self,
         staged_sha: String,
@@ -9801,7 +10011,68 @@ impl Repository {
         )
     }
 
+    pub fn finish_local_archive_restore(
+        &mut self,
+        checkpoint: ArchiveCheckpoint,
+        branch_name: Option<String>,
+        cancel: async_channel::Receiver<()>,
+        gate: ArchiveJobStartGate,
+    ) -> oneshot::Receiver<Result<Option<String>>> {
+        self.send_job(
+            "finish_local_archive_restore",
+            None,
+            move |repo, _| async move {
+                anyhow::ensure!(gate.try_start(), "archive git operation expired before starting");
+                let RepositoryState::Local(LocalRepositoryState { backend, .. }) = repo else {
+                    anyhow::bail!("a local archive restore requires a local worktree");
+                };
+                backend
+                    .finish_local_archive_restore(checkpoint, branch_name, cancel)
+                    .await
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_job_queue_for_test(
+        &mut self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        let _ = self.send_job("hold_job_queue_for_test", None, move |_, _| async move {
+            entered.send(()).ok();
+            release.await.ok();
+        });
+    }
+
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
+        self.remove_worktree_with_check(path, force, None)
+    }
+
+    pub fn remove_worktree_guarded(
+        &mut self,
+        path: PathBuf,
+        created_at: SystemTime,
+        checkpoint: ArchiveCheckpoint,
+        can_remove: impl FnOnce(&App) -> bool + 'static,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.remove_worktree_with_check(
+            path,
+            true,
+            Some(WorktreeRemovalCheck {
+                created_at,
+                checkpoint,
+                can_remove: Box::new(can_remove),
+            }),
+        )
+    }
+
+    fn remove_worktree_with_check(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        check: Option<WorktreeRemovalCheck>,
+    ) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();
         self.send_job(
@@ -9810,6 +10081,32 @@ impl Repository {
             move |repo, cx| async move {
                 match repo {
                     RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
+                        let guarded = check.is_some();
+                        if let Some(check) = check {
+                            let WorktreeRemovalCheck {
+                                created_at: expected_created_at,
+                                checkpoint,
+                                can_remove,
+                            } = check;
+                            let created_at = backend.worktree_created_at(path.clone()).await?;
+                            if created_at
+                                .is_some_and(|created_at| created_at != expected_created_at)
+                                || (created_at.is_some()
+                                    && !backend
+                                        .worktree_matches_archive_checkpoint(
+                                            path.clone(),
+                                            checkpoint,
+                                        )
+                                        .await
+                                        .context(
+                                            "failed to verify the archived worktree contents",
+                                        )?)
+                                || backend.worktree_created_at(path.clone()).await? != created_at
+                                || !cx.update(|cx| can_remove(cx))
+                            {
+                                return Err(WorktreeRemovalVetoed.into());
+                            }
+                        }
                         // When forcing, delete the worktree directory ourselves before
                         // invoking git. `git worktree remove` can remove the admin
                         // metadata in `.git/worktrees/<name>` but fail to delete the
@@ -9830,20 +10127,34 @@ impl Repository {
                         // `git worktree remove` must see the dirty working tree to
                         // refuse the operation.
                         if force {
-                            fs.remove_dir(
-                                &path,
-                                RemoveOptions {
-                                    recursive: true,
-                                    ignore_if_not_exists: true,
-                                },
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("failed to delete worktree directory '{}'", path.display())
-                            })?;
+                            let result = fs
+                                .remove_dir(
+                                    &path,
+                                    RemoveOptions {
+                                        recursive: true,
+                                        ignore_if_not_exists: true,
+                                    },
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "failed to delete worktree directory '{}'",
+                                        path.display()
+                                    )
+                                });
+                            if let Err(error) = result {
+                                if guarded {
+                                    return Err(WorktreeRemovalUncertain::Directory(error).into());
+                                }
+                                return Err(error);
+                            }
                         }
-
-                        backend.remove_worktree(path.clone(), force).await?;
+                        let removal = backend.remove_worktree(path.clone(), force).await;
+                        if guarded {
+                            removal.context(WorktreeRemovalUncertain::GitCleanup)?;
+                        } else {
+                            removal?;
+                        }
 
                         let managed_worktree_base = cx.update(|cx| {
                             let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
@@ -9867,6 +10178,9 @@ impl Repository {
                         Ok(())
                     }
                     RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                        if check.is_some() {
+                            return Err(WorktreeRemovalVetoed.into());
+                        }
                         client
                             .request(proto::GitRemoveWorktree {
                                 project_id: project_id.0,
@@ -11888,6 +12202,27 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    #[test]
+    fn test_worktree_created_at_rpc_timeout_round_trip() {
+        let request = <proto::GitWorktreeCreatedAt as proto::EnvelopedMessage>::NAME;
+        let timeout = Repository::archive_read_timeout().context("reading worktree creation time");
+        let untyped = anyhow!("{timeout:#}");
+        for (error, expected_kind) in [(timeout, Some(std::io::ErrorKind::TimedOut)), (untyped, None)]
+        {
+            let response = tag_worktree_created_at_rpc_error(error).to_proto();
+            let error = proto::RpcError::from_proto(&response, request);
+            assert_eq!(error.error_code(), proto::ErrorCode::Internal);
+
+            let decoded = decode_worktree_created_at_rpc_error(error);
+            assert_eq!(
+                decoded
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                expected_kind,
+            );
+        }
     }
 
     #[gpui::test]
