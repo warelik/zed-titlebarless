@@ -6,10 +6,10 @@ Subject: [PATCH 06/11] Manage the persistent terminal lifecycle and shpool
 
 
 diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
-index d2bf29b..f30c477 100644
+index 9e6cec6..d1a1c3e 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
-@@ -12069,6 +12069,7 @@ mod tests {
+@@ -12203,6 +12203,7 @@ mod tests {
                      cx,
                      vec![],
                      PathStyle::local(),
@@ -18,7 +18,7 @@ index d2bf29b..f30c477 100644
              })
              .await
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index 988ef02..d2ab9b4 100644
+index c56961e..db5896b 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -2560,6 +2560,7 @@ impl AgentPanel {
@@ -29,7 +29,7 @@ index 988ef02..d2ab9b4 100644
          })
      }
  
-@@ -7807,6 +7808,7 @@ mod tests {
+@@ -7818,6 +7819,7 @@ mod tests {
              worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
              remote_connection: None,
              working_directory: None,
@@ -37,7 +37,7 @@ index 988ef02..d2ab9b4 100644
          };
          assert_eq!(metadata.working_directory, None);
  
-@@ -7947,6 +7949,7 @@ mod tests {
+@@ -7958,6 +7960,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -45,7 +45,7 @@ index 988ef02..d2ab9b4 100644
          };
          let terminal_id = metadata.terminal_id;
          panel
-@@ -8120,6 +8123,7 @@ mod tests {
+@@ -8131,6 +8134,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -53,7 +53,7 @@ index 988ef02..d2ab9b4 100644
          };
          panel
              .update_in(&mut cx, |panel, window, cx| {
-@@ -10556,6 +10560,7 @@ mod tests {
+@@ -10581,6 +10585,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -61,7 +61,7 @@ index 988ef02..d2ab9b4 100644
          };
  
          panel.update_in(&mut cx, |panel, window, cx| {
-@@ -10607,6 +10612,7 @@ mod tests {
+@@ -10632,6 +10637,7 @@ mod tests {
              )])),
              remote_connection: None,
              working_directory: None,
@@ -3538,7 +3538,7 @@ index 7622064..4a681cf 100644
          }
      }
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index d588f4a..e234082 100644
+index d2b491f..767d03b 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
 @@ -19,6 +19,8 @@ pub mod task_inventory;
@@ -3556,10 +3556,10 @@ index d588f4a..e234082 100644
      terminals: Terminals,
 +    #[cfg(any(test, feature = "test-support"))]
 +    pub(crate) fake_shpool: Option<terminals::FakeShpoolStore>,
-     node: Option<NodeRuntime>,
+     node: Option<Entity<ManagedResourceStore>>,
      search_history: SearchHistory,
      search_included_history: SearchHistory,
-@@ -1470,9 +1474,9 @@ impl Project {
+@@ -1483,9 +1487,9 @@ impl Project {
  
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3572,7 +3572,7 @@ index d588f4a..e234082 100644
                  node: Some(node),
                  search_history: Self::new_search_history(),
                  environment,
-@@ -1713,9 +1717,9 @@ impl Project {
+@@ -1726,9 +1730,9 @@ impl Project {
                  remote_client: Some(remote.clone()),
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3585,7 +3585,7 @@ index d588f4a..e234082 100644
                  node: Some(node),
                  search_history: Self::new_search_history(),
                  environment,
-@@ -1730,6 +1734,8 @@ impl Project {
+@@ -1743,6 +1747,8 @@ impl Project {
                  last_worktree_paths: WorktreePaths::default(),
              };
  
@@ -3594,7 +3594,7 @@ index d588f4a..e234082 100644
              // remote server -> local machine handlers
              remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &cx.entity());
              remote_proto.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &this.buffer_store);
-@@ -2008,9 +2014,9 @@ impl Project {
+@@ -2022,9 +2028,9 @@ impl Project {
                  agent_server_store,
                  buffers_needing_diff: Default::default(),
                  git_diff_debouncer: DebouncedDelay::new(),
@@ -3607,7 +3607,7 @@ index d588f4a..e234082 100644
                  node: None,
                  search_history: Self::new_search_history(),
                  search_included_history: Self::new_search_history(),
-@@ -2188,6 +2194,49 @@ impl Project {
+@@ -2202,6 +2208,49 @@ impl Project {
          Self::test_project(fs, root_paths, true, cx).await
      }
  
@@ -3658,7 +3658,7 @@ index d588f4a..e234082 100644
      async fn test_project(
          fs: Arc<dyn Fs>,
 diff --git a/crates/project/src/terminals.rs b/crates/project/src/terminals.rs
-index 4c9d083..f078eb7 100644
+index e8b3e14..0e35245 100644
 --- a/crates/project/src/terminals.rs
 +++ b/crates/project/src/terminals.rs
 @@ -5,19 +5,21 @@ use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
@@ -6955,10 +6955,10 @@ index 4c9d083..f078eb7 100644
 +    }
  }
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 86f9534..144891b 100644
+index bee900d..489db00 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
-@@ -3540,6 +3540,7 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
+@@ -3641,6 +3641,7 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -6966,7 +6966,7 @@ index 86f9534..144891b 100644
      };
  
      cx.update(|_, cx| {
-@@ -4771,6 +4772,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
+@@ -4871,6 +4872,7 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -6974,7 +6974,7 @@ index 86f9534..144891b 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -4878,6 +4880,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
+@@ -4978,6 +4980,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -6982,7 +6982,7 @@ index 86f9534..144891b 100644
      };
      cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -5154,6 +5157,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
+@@ -5254,6 +5257,7 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
          .unwrap(),
          remote_connection: None,
          working_directory: None,
@@ -7320,10 +7320,10 @@ index 6f082db..2332801 100644
 +    }
  }
 diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
-index a2c7c3f..26e2669 100644
+index 9d62f87..0dc69ac 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
-@@ -43,7 +43,7 @@ use std::{
+@@ -44,7 +44,7 @@ use std::{
      process::ExitStatus,
      sync::{
          Arc,
@@ -7332,7 +7332,7 @@ index a2c7c3f..26e2669 100644
      },
      time::{Duration, Instant},
  };
-@@ -663,6 +663,8 @@ pub enum Event {
+@@ -664,6 +664,8 @@ pub enum Event {
      TitleChanged,
      BreadcrumbsChanged,
      OutputReplaced,
@@ -7341,7 +7341,7 @@ index a2c7c3f..26e2669 100644
      CloseTerminal,
      Bell,
      Wakeup,
-@@ -823,6 +825,91 @@ fn normalize_terminal_bounds(mut bounds: TerminalBounds) -> TerminalBounds {
+@@ -824,6 +826,91 @@ fn normalize_terminal_bounds(mut bounds: TerminalBounds) -> TerminalBounds {
      bounds
  }
  
@@ -7433,7 +7433,7 @@ index a2c7c3f..26e2669 100644
  #[derive(Error, Debug)]
  pub struct TerminalError {
      pub directory: Option<PathBuf>,
-@@ -1034,6 +1121,7 @@ impl TerminalBuilder {
+@@ -1035,6 +1122,7 @@ impl TerminalBuilder {
                  terminal_bounds,
                  ..Default::default()
              },
@@ -7441,7 +7441,7 @@ index a2c7c3f..26e2669 100644
              last_mouse: None,
              mouse_down_position: None,
              matches: Vec::new(),
-@@ -1046,6 +1134,7 @@ impl TerminalBuilder {
+@@ -1047,6 +1135,7 @@ impl TerminalBuilder {
              hyperlink_regex_searches: RegexSearches::default(),
              vi_mode_enabled: false,
              is_remote_terminal: false,
@@ -7449,7 +7449,7 @@ index a2c7c3f..26e2669 100644
              last_mouse_move_time: Instant::now(),
              last_hyperlink_search_position: None,
              mouse_down_hyperlink: None,
-@@ -1063,6 +1152,8 @@ impl TerminalBuilder {
+@@ -1064,6 +1153,8 @@ impl TerminalBuilder {
                  window_id,
              },
              child_exited: None,
@@ -7458,7 +7458,7 @@ index a2c7c3f..26e2669 100644
              keyboard_input_sent: false,
              init_command_startup_marker: None,
              init_command_startup_tx: None,
-@@ -1085,6 +1176,17 @@ impl TerminalBuilder {
+@@ -1086,6 +1177,17 @@ impl TerminalBuilder {
          }
      }
  
@@ -7476,7 +7476,7 @@ index a2c7c3f..26e2669 100644
      pub fn new(
          working_directory: Option<PathBuf>,
          mode: TerminalMode,
-@@ -1100,6 +1202,7 @@ impl TerminalBuilder {
+@@ -1101,6 +1203,7 @@ impl TerminalBuilder {
          cx: &App,
          activation_script: Vec<String>,
          path_style: PathStyle,
@@ -7484,7 +7484,7 @@ index a2c7c3f..26e2669 100644
      ) -> Task<Result<TerminalBuilder>> {
          let version = release_channel::AppVersion::global(cx);
          let background_executor = cx.background_executor().clone();
-@@ -1107,6 +1210,15 @@ impl TerminalBuilder {
+@@ -1108,6 +1211,15 @@ impl TerminalBuilder {
          // allocation / acquiring a controlling terminal fails with `ENOTTY`.
          // When set, run the command as a plain subprocess instead.
          let no_pty = HeadlessTerminal::is_enabled(cx);
@@ -7500,7 +7500,7 @@ index a2c7c3f..26e2669 100644
          #[cfg(not(windows))]
          let child_signal_mask = match current_child_signal_mask()
              .context("failed to capture terminal child signal mask")
-@@ -1213,13 +1325,17 @@ impl TerminalBuilder {
+@@ -1214,13 +1326,17 @@ impl TerminalBuilder {
              };
              let config = pty_term_config(scrolling_history, cursor_shape);
  
@@ -7519,7 +7519,7 @@ index a2c7c3f..26e2669 100644
                  events_tx.clone(),
                  alternate_scroll,
                  0,
-@@ -1236,6 +1352,9 @@ impl TerminalBuilder {
+@@ -1237,6 +1353,9 @@ impl TerminalBuilder {
                      ),
                      None => (util::shell::get_system_shell(), Vec::new()),
                  };
@@ -7529,7 +7529,7 @@ index a2c7c3f..26e2669 100644
                  let subprocess = match spawn_task_subprocess(
                      program,
                      args,
-@@ -1245,8 +1364,16 @@ impl TerminalBuilder {
+@@ -1246,8 +1365,16 @@ impl TerminalBuilder {
                      events_tx,
                      &background_executor,
                  ) {
@@ -7547,7 +7547,7 @@ index a2c7c3f..26e2669 100644
                          bail!(TerminalError {
                              directory: working_directory,
                              program: shell_params.as_ref().map(|params| params.program.clone()),
-@@ -1278,10 +1405,40 @@ impl TerminalBuilder {
+@@ -1279,10 +1406,40 @@ impl TerminalBuilder {
                      shell_kind.tty_escape_args(),
                  );
  
@@ -7590,7 +7590,7 @@ index a2c7c3f..26e2669 100644
                          bail!(TerminalError {
                              directory: working_directory,
                              program: shell_params.as_ref().map(|params| params.program.clone()),
-@@ -1308,6 +1465,16 @@ impl TerminalBuilder {
+@@ -1309,6 +1466,16 @@ impl TerminalBuilder {
              };
  
              let no_task = task.is_none();
@@ -7607,7 +7607,7 @@ index a2c7c3f..26e2669 100644
              let terminal = Terminal {
                  task,
                  terminal_type,
-@@ -1320,7 +1487,11 @@ impl TerminalBuilder {
+@@ -1321,7 +1488,11 @@ impl TerminalBuilder {
                  output_generation: 0,
                  title_override: terminal_title_override,
                  events: VecDeque::with_capacity(10), //Should never get this high.
@@ -7620,7 +7620,7 @@ index a2c7c3f..26e2669 100644
                  last_mouse: None,
                  mouse_down_position: None,
                  matches: Vec::new(),
-@@ -1336,6 +1507,7 @@ impl TerminalBuilder {
+@@ -1337,6 +1508,7 @@ impl TerminalBuilder {
                  ),
                  vi_mode_enabled: false,
                  is_remote_terminal,
@@ -7628,7 +7628,7 @@ index a2c7c3f..26e2669 100644
                  last_mouse_move_time: Instant::now(),
                  last_hyperlink_search_position: None,
                  mouse_down_hyperlink: None,
-@@ -1353,13 +1525,15 @@ impl TerminalBuilder {
+@@ -1354,13 +1526,15 @@ impl TerminalBuilder {
                      window_id,
                  },
                  child_exited: None,
@@ -7645,7 +7645,7 @@ index a2c7c3f..26e2669 100644
                      Vec::new()
                  } else {
                      working_directory
-@@ -1411,6 +1585,18 @@ impl TerminalBuilder {
+@@ -1412,6 +1586,18 @@ impl TerminalBuilder {
      }
  
      pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
@@ -7664,7 +7664,7 @@ index a2c7c3f..26e2669 100644
          //Event loop
          self.terminal.event_loop_task = cx.spawn(async move |terminal, cx| {
              while let Some(event) = self.events_rx.next().await {
-@@ -1531,6 +1717,7 @@ pub struct Terminal {
+@@ -1532,6 +1718,7 @@ pub struct Terminal {
      mouse_down_position: Option<GpuiPoint<Pixels>>,
      pub matches: Vec<Range>,
      pub last_content: Content,
@@ -7672,7 +7672,7 @@ index a2c7c3f..26e2669 100644
      pub selection_head: Option<Point>,
  
      pub breadcrumb_text: String,
-@@ -1542,6 +1729,7 @@ pub struct Terminal {
+@@ -1543,6 +1730,7 @@ pub struct Terminal {
      task: Option<TaskState>,
      vi_mode_enabled: bool,
      is_remote_terminal: bool,
@@ -7680,7 +7680,7 @@ index a2c7c3f..26e2669 100644
      last_mouse_move_time: Instant,
      last_hyperlink_search_position: Option<GpuiPoint<Pixels>>,
      mouse_down_hyperlink: Option<HyperlinkMatch>,
-@@ -1550,6 +1738,12 @@ pub struct Terminal {
+@@ -1551,6 +1739,12 @@ pub struct Terminal {
      template: CopyTemplate,
      activation_script: Vec<String>,
      child_exited: Option<ExitStatus>,
@@ -7693,7 +7693,7 @@ index a2c7c3f..26e2669 100644
      keyboard_input_sent: bool,
      init_command_startup_marker: Option<String>,
      init_command_startup_tx: Option<Sender<()>>,
-@@ -1691,6 +1885,30 @@ impl Terminal {
+@@ -1692,6 +1886,30 @@ impl Terminal {
                  //NOOP, Handled in render
              }
              TerminalBackendEvent::Wakeup => {
@@ -7724,7 +7724,7 @@ index a2c7c3f..26e2669 100644
                  self.detect_init_command_startup_marker();
                  cx.emit(Event::Wakeup);
  
-@@ -1735,6 +1953,14 @@ impl Terminal {
+@@ -1736,6 +1954,14 @@ impl Terminal {
                  let new_bounds = normalize_terminal_bounds(new_bounds);
                  trace!("Resizing: new_bounds={new_bounds:?}");
  
@@ -7739,7 +7739,7 @@ index a2c7c3f..26e2669 100644
                  let columns_changed =
                      self.last_content.terminal_bounds.num_columns() != new_bounds.num_columns();
                  self.last_content.terminal_bounds = new_bounds;
-@@ -2160,6 +2386,22 @@ impl Terminal {
+@@ -2170,6 +2396,22 @@ impl Terminal {
      pub fn set_size(&mut self, new_bounds: TerminalBounds) {
          let new_bounds = normalize_terminal_bounds(new_bounds);
  
@@ -7762,7 +7762,7 @@ index a2c7c3f..26e2669 100644
          let old_bounds = self.last_content.terminal_bounds;
          self.last_content.terminal_bounds = new_bounds;
  
-@@ -2180,6 +2422,31 @@ impl Terminal {
+@@ -2190,6 +2432,31 @@ impl Terminal {
          }
      }
  
@@ -7794,7 +7794,7 @@ index a2c7c3f..26e2669 100644
      /// Write the Input payload to the PTY, if applicable.
      /// (This is a no-op for display-only terminals.)
      fn write_to_pty(&self, input: impl Into<Cow<'static, [u8]>>) {
-@@ -2215,7 +2482,7 @@ impl Terminal {
+@@ -2225,7 +2492,7 @@ impl Terminal {
      /// Call at most once per terminal: a second handshake drops the previous
      /// `Sender`, which would write the init command twice.
      pub fn start_init_command_startup_handshake(&mut self) -> Task<()> {
@@ -7803,7 +7803,7 @@ index a2c7c3f..26e2669 100644
              return Task::ready(());
          }
  
-@@ -2290,7 +2557,7 @@ impl Terminal {
+@@ -2300,7 +2567,7 @@ impl Terminal {
          // fallback), so detection stops scanning on every wakeup.
          self.complete_init_command_startup_handshake();
  
@@ -7812,7 +7812,7 @@ index a2c7c3f..26e2669 100644
              return false;
          }
  
-@@ -2310,7 +2577,7 @@ impl Terminal {
+@@ -2320,7 +2587,7 @@ impl Terminal {
  
      fn write_input(&mut self, input: impl Into<Cow<'static, [u8]>>) {
          let input = input.into();
@@ -7821,7 +7821,7 @@ index a2c7c3f..26e2669 100644
              let term = self.term.lock_unfair();
              self.pending_cwd_boundary = Some(Self::scrollback_position(
                  cursor_line(&term),
-@@ -2977,10 +3244,11 @@ impl Terminal {
+@@ -2987,10 +3254,11 @@ impl Terminal {
      }
  
      pub fn working_directory(&self) -> Option<PathBuf> {
@@ -7837,7 +7837,7 @@ index a2c7c3f..26e2669 100644
              None
          } else {
              self.client_side_working_directory()
-@@ -3017,7 +3285,7 @@ impl Terminal {
+@@ -3027,7 +3295,7 @@ impl Terminal {
      }
  
      pub(crate) fn record_cwd_change(&mut self, new_working_directory: PathBuf) {
@@ -7846,7 +7846,7 @@ index a2c7c3f..26e2669 100644
              return;
          }
  
-@@ -3047,7 +3315,7 @@ impl Terminal {
+@@ -3057,7 +3325,7 @@ impl Terminal {
      fn cwd_at_line(&self, line: i32, history_size: usize) -> Option<PathBuf> {
          // Once the scrollback cap is reached, evictions move retained lines without changing
          // `history_size`, so stored row offsets no longer identify their original lines.
@@ -7855,7 +7855,7 @@ index a2c7c3f..26e2669 100644
              || self.cwd_history.is_empty()
              || history_size >= self.term_config.scrolling_history
          {
-@@ -3213,6 +3481,19 @@ impl Terminal {
+@@ -3223,6 +3491,19 @@ impl Terminal {
          Task::ready(None)
      }
  
@@ -7875,7 +7875,7 @@ index a2c7c3f..26e2669 100644
      fn register_task_finished(
          &mut self,
          exit_status: Option<ExitStatus>,
-@@ -3221,8 +3502,12 @@ impl Terminal {
+@@ -3231,8 +3512,12 @@ impl Terminal {
          if let Some(tx) = &self.completion_tx {
              tx.try_send(exit_status).ok();
          }
@@ -7890,7 +7890,7 @@ index a2c7c3f..26e2669 100644
          }
          self.complete_init_command_startup_handshake();
          let task = match &mut self.task {
-@@ -3239,6 +3524,7 @@ impl Terminal {
+@@ -3249,6 +3534,7 @@ impl Terminal {
                      self.child_exited.is_none_or(|e| e.code() == Some(0))
                  };
                  if should_close {
@@ -7898,7 +7898,7 @@ index a2c7c3f..26e2669 100644
                      cx.emit(Event::CloseTerminal);
                  }
                  return;
-@@ -3277,10 +3563,12 @@ impl Terminal {
+@@ -3287,10 +3573,12 @@ impl Terminal {
          match hide {
              HideStrategy::Never => {}
              HideStrategy::Always => {
@@ -7911,7 +7911,7 @@ index a2c7c3f..26e2669 100644
                      cx.emit(Event::CloseTerminal);
                  }
              }
-@@ -3308,6 +3596,7 @@ impl Terminal {
+@@ -3318,6 +3606,7 @@ impl Terminal {
              cx,
              self.activation_script.clone(),
              self.path_style,
@@ -7919,7 +7919,7 @@ index a2c7c3f..26e2669 100644
          )
      }
  }
-@@ -3386,6 +3675,65 @@ impl SubprocessHandle {
+@@ -3396,6 +3685,65 @@ impl SubprocessHandle {
      }
  }
  
@@ -7985,7 +7985,7 @@ index a2c7c3f..26e2669 100644
  /// Spawns `program`/`args` as a plain subprocess with piped stdout/stderr and
  /// drives its output into `term`, mirroring what the Alacritty event loop does
  /// for a PTY but without one. Used when [`HeadlessTerminal`] is enabled.
-@@ -3849,6 +4197,7 @@ mod tests {
+@@ -3859,6 +4207,7 @@ mod tests {
                      cx,
                      vec![],
                      PathStyle::local(),
@@ -7993,7 +7993,7 @@ index a2c7c3f..26e2669 100644
                  )
              })
              .await
-@@ -3893,6 +4242,7 @@ mod tests {
+@@ -3903,6 +4252,7 @@ mod tests {
                      cx,
                      vec![],
                      PathStyle::local(),
@@ -8001,7 +8001,7 @@ index a2c7c3f..26e2669 100644
                  )
              })
              .await
-@@ -4377,6 +4727,7 @@ mod tests {
+@@ -4387,6 +4737,7 @@ mod tests {
                      cx,
                      Vec::new(),
                      PathStyle::local(),
@@ -8009,7 +8009,7 @@ index a2c7c3f..26e2669 100644
                  )
              })
              .await
-@@ -4444,6 +4795,7 @@ mod tests {
+@@ -4454,6 +4805,7 @@ mod tests {
                      cx,
                      Vec::new(),
                      PathStyle::local(),
@@ -8017,7 +8017,7 @@ index a2c7c3f..26e2669 100644
                  )
              })
              .await
-@@ -4509,6 +4861,7 @@ mod tests {
+@@ -4519,6 +4871,7 @@ mod tests {
                      cx,
                      Vec::new(),
                      PathStyle::local(),
@@ -8025,7 +8025,7 @@ index a2c7c3f..26e2669 100644
                  )
              })
              .await
-@@ -4553,6 +4906,41 @@ mod tests {
+@@ -4563,6 +4916,41 @@ mod tests {
          );
      }
  
@@ -8067,7 +8067,7 @@ index a2c7c3f..26e2669 100644
      #[test]
      fn test_rgb_for_index() {
          // Test every possible value in the color cube.
-@@ -4834,6 +5222,43 @@ mod tests {
+@@ -4844,6 +5232,43 @@ mod tests {
          );
      }
  
@@ -8111,7 +8111,7 @@ index a2c7c3f..26e2669 100644
      #[gpui::test]
      async fn test_write_output_converts_lf_to_crlf(cx: &mut TestAppContext) {
          let terminal = cx.new(|cx| {
-@@ -6485,6 +6910,7 @@ mod tests {
+@@ -6513,6 +6938,7 @@ mod tests {
      fn test_remote_terminal_does_not_record_local_cwd() {
          let mut terminal = make_display_only_terminal();
          terminal.is_remote_terminal = true;
@@ -8119,7 +8119,7 @@ index a2c7c3f..26e2669 100644
          terminal.write_input(b"\r".to_vec());
          terminal.record_cwd_change(PathBuf::from("/local/ssh/cwd"));
  
-@@ -6493,6 +6919,26 @@ mod tests {
+@@ -6521,6 +6947,26 @@ mod tests {
          assert_eq!(terminal.cwd_at_line(0, 0), None);
      }
  
@@ -8146,7 +8146,7 @@ index a2c7c3f..26e2669 100644
      #[test]
      fn test_reset_cwd_history_discards_stale_coordinates() {
          let mut terminal = make_display_only_terminal();
-@@ -6507,4 +6953,312 @@ mod tests {
+@@ -6535,4 +6981,312 @@ mod tests {
          assert!(terminal.cwd_history.is_empty());
          assert_eq!(terminal.pending_cwd_boundary, None);
      }
@@ -8460,7 +8460,7 @@ index a2c7c3f..26e2669 100644
 +    }
  }
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index 96bb877..1ff0cfe 100644
+index db2e870..4ea952a 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
 @@ -89,6 +89,13 @@ pub struct SendText(String);
@@ -8477,7 +8477,7 @@ index 96bb877..1ff0cfe 100644
  actions!(
      terminal,
      [
-@@ -1327,6 +1334,7 @@ fn subscribe_for_terminal_events(
+@@ -1395,6 +1402,7 @@ fn subscribe_for_terminal_events(
                      ),
                  },
                  Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
@@ -8485,7 +8485,7 @@ index 96bb877..1ff0cfe 100644
                  Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                  Event::SelectionsChanged => {
                      window.invalidate_character_coordinates();
-@@ -2022,7 +2030,7 @@ impl SerializableItem for TerminalView {
+@@ -2090,7 +2098,7 @@ impl SerializableItem for TerminalView {
  
      fn serialize(
          &mut self,
@@ -8494,7 +8494,7 @@ index 96bb877..1ff0cfe 100644
          item_id: workspace::ItemId,
          _closing: bool,
          cx: &mut Context<Self>,
-@@ -2036,7 +2044,7 @@ impl SerializableItem for TerminalView {
+@@ -2104,7 +2112,7 @@ impl SerializableItem for TerminalView {
              return None;
          }
  
@@ -8503,7 +8503,7 @@ index 96bb877..1ff0cfe 100644
          let cwd = terminal.working_directory();
          let custom_title = self.custom_title.clone();
          self.needs_serialize = false;
-@@ -3552,6 +3560,9 @@ mod tests {
+@@ -3691,6 +3699,9 @@ mod tests {
              .next_id()
              .await
              .unwrap();

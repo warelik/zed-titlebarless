@@ -194,10 +194,10 @@ index e25c3a8..61a6b4c 100644
      }
  
 diff --git a/crates/remote_server/src/server.rs b/crates/remote_server/src/server.rs
-index 5c740f3..e9a0ce7 100644
+index 4891c99..0b32c6c 100644
 --- a/crates/remote_server/src/server.rs
 +++ b/crates/remote_server/src/server.rs
-@@ -719,6 +719,7 @@ pub fn execute_run(
+@@ -716,6 +716,7 @@ pub fn execute_run(
              // we are running outside gpui
              #[allow(clippy::disallowed_methods)]
              |duration| FutureExt::map(Timer::after(duration), |_| ()),
@@ -205,7 +205,7 @@ index 5c740f3..e9a0ce7 100644
          )))
      } else {
          crashes::force_backtrace();
-@@ -994,6 +995,7 @@ pub(crate) fn execute_proxy(
+@@ -989,6 +990,7 @@ pub(crate) fn execute_proxy(
              // we are running outside gpui
              #[allow(clippy::disallowed_methods)]
              |duration| FutureExt::map(Timer::after(duration), |_| ()),
@@ -214,10 +214,10 @@ index 5c740f3..e9a0ce7 100644
          .detach();
      };
 diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
-index 9fbf74b..4052afe 100644
+index 374fe56..9a1373f 100644
 --- a/crates/zed/src/main.rs
 +++ b/crates/zed/src/main.rs
-@@ -231,7 +231,8 @@ fn main() {
+@@ -234,7 +234,8 @@ fn main() {
  
      // `zed --crash-handler` Makes zed operate in minidump crash handler mode
      if let Some(socket) = &args.crash_handler {
@@ -227,7 +227,7 @@ index 9fbf74b..4052afe 100644
          return;
      }
  
-@@ -424,6 +425,7 @@ fn main() {
+@@ -427,6 +428,7 @@ fn main() {
                  },
                  |pid| paths::temp_dir().join(format!("zed-crash-handler-{pid}")),
                  move |duration| background_executor.timer(duration),
@@ -235,7 +235,7 @@ index 9fbf74b..4052afe 100644
              )),
          )
      } else {
-@@ -2232,6 +2234,8 @@ struct Args {
+@@ -2209,6 +2211,8 @@ struct Args {
      /// process communicating over a socket.
      #[arg(long, hide = true)]
      crash_handler: Option<PathBuf>,

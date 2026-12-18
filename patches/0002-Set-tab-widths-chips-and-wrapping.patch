@@ -5,10 +5,10 @@ Subject: [PATCH 02/11] Set tab widths, chips and wrapping
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index 81c797b..2bdf1d7 100644
+index cd96584..3098efd 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
-@@ -1498,9 +1498,15 @@
+@@ -1513,9 +1513,15 @@
      // Whether or not to show the tab bar buttons.
      "show_tab_bar_buttons": true,
      // Whether or not to show pinned tabs in a separate row.
@@ -26,7 +26,7 @@ index 81c797b..2bdf1d7 100644
    },
    // Settings related to the tab switcher (Ctrl-Tab).
    "tab_switcher": {
-@@ -1547,6 +1553,10 @@
+@@ -1562,6 +1568,10 @@
      // 3. Mark files with errors and warnings:
      //    "all"
      "show_diagnostics": "off",
@@ -38,10 +38,10 @@ index 81c797b..2bdf1d7 100644
    // Settings related to preview tabs.
    "preview_tabs": {
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index d79a5a4..6028191 100644
+index 2420dc2..eba493e 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
-@@ -804,6 +804,8 @@ impl VsCodeSettings {
+@@ -805,6 +805,8 @@ impl VsCodeSettings {
                          ShowCloseButton::Hidden
                      }
                  }),
@@ -50,7 +50,7 @@ index d79a5a4..6028191 100644
          })
      }
  
-@@ -833,6 +835,9 @@ impl VsCodeSettings {
+@@ -834,6 +836,9 @@ impl VsCodeSettings {
                  .read_str("workbench.editor.editorActionsLocation")
                  .and_then(|str| if str == "hidden" { Some(false) } else { None }),
              show_pinned_tabs_in_separate_row: None,
@@ -100,7 +100,7 @@ index ea9acd4..e3ff5c1 100644
  
  #[with_fallible_options]
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index 4ba3d75..73d87f4 100644
+index 6dbd0f7..72d487b 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
 @@ -52,7 +52,8 @@ use workspace::{
@@ -113,7 +113,7 @@ index 4ba3d75..73d87f4 100644
      },
      register_serializable_item,
      searchable::{
-@@ -1628,10 +1629,17 @@ impl Item for TerminalView {
+@@ -1696,10 +1697,17 @@ impl Item for TerminalView {
              None => (IconName::Terminal, Color::Muted, None),
          };
  
@@ -131,7 +131,7 @@ index 4ba3d75..73d87f4 100644
              .when(!params.selected, |this| {
                  this.track_focus(&self.focus_handle)
              })
-@@ -1662,10 +1670,12 @@ impl Item for TerminalView {
+@@ -1730,10 +1738,12 @@ impl Item for TerminalView {
              .child(
                  div()
                      .relative()
@@ -529,7 +529,7 @@ index 62c6d2c..37f2304 100644
      }
  }
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 3ddd394..84b3c0c 100644
+index 3adf5e8..8c77404 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -436,6 +436,9 @@ pub struct Pane {
@@ -1728,10 +1728,10 @@ index 3ddd394..84b3c0c 100644
          use super::*;
          use proptest::prelude::*;
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 4ce6a5a..2dabffd 100644
+index bda9b44..bc699f9 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -14279,6 +14279,45 @@ mod tests {
+@@ -14953,6 +14953,45 @@ mod tests {
          );
      }
  
@@ -1840,7 +1840,7 @@ index 8a0a0bf..c9bb9e3 100644
 +    }
 +}
 diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
-index cea8c48..7e94828 100644
+index 3107972..1121eb3 100644
 --- a/docs/src/reference/all-settings.md
 +++ b/docs/src/reference/all-settings.md
 @@ -1981,7 +1981,10 @@ or

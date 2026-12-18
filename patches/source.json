@@ -1177,7 +1177,7 @@
     ],
     [
       "sidebar",
-      "test_rename_thread_from_sidebar_updates_title_override"
+      "test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_agent"
     ],
     [
       "sidebar",
@@ -1554,6 +1554,10 @@
     [
       "workspace",
       "test_title_bar_to_status_bar_keeps_title_when_status_bar_hidden"
+    ],
+    [
+      "workspace",
+      "test_window_focus_guard_detects_round_trip_and_none_focus_transitions"
     ],
     [
       "workspace",

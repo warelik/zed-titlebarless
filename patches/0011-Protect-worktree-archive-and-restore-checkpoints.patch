@@ -5,7 +5,7 @@ Subject: [PATCH 11/11] Protect worktree archive and restore checkpoints
 
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 2124119..8b8d143 100644
+index 6cc8e03..10ace43 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -528,6 +528,7 @@ dependencies = [
@@ -16,15 +16,15 @@ index 2124119..8b8d143 100644
   "release_channel",
   "remote",
   "remote_connection",
-@@ -15078,6 +15079,7 @@ dependencies = [
+@@ -15383,6 +15384,7 @@ dependencies = [
   "language",
   "log",
   "menu",
 + "multi_buffer",
-  "node_runtime",
   "open_path_prompt",
   "ordered-float 5.5.0",
-@@ -16899,6 +16901,7 @@ dependencies = [
+  "paths",
+@@ -17210,6 +17212,7 @@ dependencies = [
   "serde_json",
   "settings",
   "telemetry",
@@ -62,7 +62,7 @@ index e6be8b3..467c147 100644
  http_client = { workspace = true, features = ["test-support"] }
  indoc.workspace = true
 diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
-index cc8326f..88b40d3 100644
+index eaa8560..7e53a13 100644
 --- a/crates/agent_ui/src/agent_panel.rs
 +++ b/crates/agent_ui/src/agent_panel.rs
 @@ -1264,7 +1264,7 @@ impl BaseView {
@@ -110,7 +110,7 @@ index cc8326f..88b40d3 100644
              return;
          }
          let terminal_task = self.create_terminal_shell(
-@@ -2643,7 +2645,7 @@ impl AgentPanel {
+@@ -2644,7 +2646,7 @@ impl AgentPanel {
                                      let mut view = TerminalView::new(
                                          terminal,
                                          workspace.clone(),
@@ -119,7 +119,7 @@ index cc8326f..88b40d3 100644
                                          project.clone(),
                                          window,
                                          cx,
-@@ -2705,8 +2707,14 @@ impl AgentPanel {
+@@ -2706,8 +2708,14 @@ impl AgentPanel {
                  cx.notify();
                  let terminal_for_init_command = terminal.clone();
                  let terminal_view = cx.new(|cx| {
@@ -136,7 +136,7 @@ index cc8326f..88b40d3 100644
                      view.set_show_workspace_actions(false, cx);
                      view
                  });
-@@ -5488,7 +5496,7 @@ impl AgentPanel {
+@@ -5490,7 +5498,7 @@ impl AgentPanel {
      }
  
      pub fn workspace_id(&self) -> Option<WorkspaceId> {
@@ -145,7 +145,7 @@ index cc8326f..88b40d3 100644
      }
  
      pub fn retained_threads(&self) -> &HashMap<ThreadId, Entity<ConversationView>> {
-@@ -5968,6 +5976,14 @@ impl AgentPanel {
+@@ -5970,6 +5978,14 @@ impl AgentPanel {
          cx: &mut Context<Self>,
      ) {
          if let Some(store) = ThreadMetadataStore::try_global(cx) {
@@ -160,7 +160,7 @@ index cc8326f..88b40d3 100644
              store.update(cx, |store, cx| {
                  store.unarchive(thread_id, cx);
              });
-@@ -8290,7 +8306,11 @@ impl Render for AgentPanel {
+@@ -8302,7 +8318,11 @@ impl Render for AgentPanel {
                          .id("terminal-metadata-load-error")
                          .p_2()
                          .flex_shrink_0()
@@ -173,7 +173,7 @@ index cc8326f..88b40d3 100644
                  )
              })
              .children(self.render_new_user_onboarding(window, cx))
-@@ -8634,7 +8654,7 @@ impl AgentPanel {
+@@ -8646,7 +8666,7 @@ impl AgentPanel {
              let mut view = TerminalView::new(
                  terminal,
                  self.workspace.clone(),
@@ -182,7 +182,7 @@ index cc8326f..88b40d3 100644
                  self.project.downgrade(),
                  window,
                  cx,
-@@ -11709,15 +11729,22 @@ mod tests {
+@@ -11736,15 +11756,22 @@ mod tests {
  
          cx.update(|window, cx| {
              assert!(workspace::threads_sidebar_in_agent_panel(cx));
@@ -210,7 +210,7 @@ index cc8326f..88b40d3 100644
          });
          let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
              cx.new(|cx| AgentPanel::new(workspace, window, cx))
-@@ -19555,6 +19582,90 @@ mod tests {
+@@ -19588,6 +19615,90 @@ mod tests {
          );
      }
  
@@ -495,20 +495,21 @@ index cc11927..5f9bfbd 100644
              // Verify archived state is preserved.
              let thread_a2 = store
 diff --git a/crates/agent_ui/src/thread_metadata_store.rs b/crates/agent_ui/src/thread_metadata_store.rs
-index 37587d7..634857d 100644
+index 5f5142b..fea9d8f 100644
 --- a/crates/agent_ui/src/thread_metadata_store.rs
 +++ b/crates/agent_ui/src/thread_metadata_store.rs
-@@ -1,6 +1,9 @@
+@@ -1,7 +1,10 @@
  use std::{
 +    collections::VecDeque,
 +    io::ErrorKind,
      path::{Path, PathBuf},
+     rc::Rc,
      sync::{Arc, Weak},
 +    time::SystemTime,
  };
  
  use agent::{ThreadStore, ZED_AGENT_ID};
-@@ -12,6 +15,7 @@ use db::{
+@@ -13,6 +16,7 @@ use db::{
      kvp::KeyValueStore,
      sqlez::{
          bindable::{Bind, Column},
@@ -516,7 +517,7 @@ index 37587d7..634857d 100644
          domain::Domain,
          statement::Statement,
          thread_safe_connection::ThreadSafeConnection,
-@@ -20,12 +24,13 @@ use db::{
+@@ -21,12 +25,13 @@ use db::{
  };
  use fs::Fs;
  use futures::{FutureExt, future::Shared, lock::Mutex};
@@ -531,8 +532,8 @@ index 37587d7..634857d 100644
 +use util::{ResultExt as _, path_list::SerializedPathList, paths::PathStyle};
  use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
  
- use crate::DEFAULT_THREAD_TITLE;
-@@ -60,20 +65,102 @@ impl Column for ThreadId {
+ use crate::{DEFAULT_THREAD_TITLE, agent_connection_store::AgentConnectedState};
+@@ -61,20 +66,102 @@ impl Column for ThreadId {
  const THREAD_REMOTE_CONNECTION_MIGRATION_KEY: &str = "thread-metadata-remote-connection-backfill";
  const THREAD_ID_MIGRATION_KEY: &str = "thread-metadata-thread-id-backfill";
  
@@ -646,7 +647,7 @@ index 37587d7..634857d 100644
  }
  
  /// Run the `ThreadMetadataDb` migrations on a raw connection.
-@@ -81,7 +168,7 @@ pub(crate) fn list_thread_metadata_from_connection(
+@@ -82,7 +169,7 @@ pub(crate) fn list_thread_metadata_from_connection(
  /// This is used in tests to set up the sidebar_threads schema in a
  /// temporary database.
  #[cfg(test)]
@@ -655,7 +656,7 @@ index 37587d7..634857d 100644
      connection
          .migrate(
              ThreadMetadataDb::NAME,
-@@ -103,6 +190,11 @@ pub fn init(cx: &mut App) {
+@@ -104,6 +191,11 @@ pub fn init(cx: &mut App) {
  ///
  /// TODO: Remove this after N weeks of shipping the sidebar
  fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
@@ -667,7 +668,7 @@ index 37587d7..634857d 100644
      let store = ThreadMetadataStore::global(cx);
      let db = store.read(cx).db.clone();
      let thread_store = ThreadStore::global(cx);
-@@ -116,42 +208,74 @@ fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
+@@ -117,42 +209,74 @@ fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
          // `test_migration_awaits_thread_store_reload` pins this behavior.
          thread_store_ready.await;
  
@@ -773,7 +774,7 @@ index 37587d7..634857d 100644
  
          if to_migrate.is_empty() {
              return anyhow::Ok(());
-@@ -238,7 +362,10 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
+@@ -239,7 +363,10 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
      let fs = <dyn Fs>::global(cx);
  
      cx.spawn(async move |cx| -> anyhow::Result<()> {
@@ -785,7 +786,7 @@ index 37587d7..634857d 100644
  
          if kvp
              .read_kvp(THREAD_REMOTE_CONNECTION_MIGRATION_KEY)?
-@@ -300,11 +427,13 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
+@@ -301,11 +428,13 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
              .then_some(store.update(cx, |store, cx| store.reload(cx)))
              .unwrap_or(Task::ready(()).shared());
  
@@ -804,7 +805,7 @@ index 37587d7..634857d 100644
          reloaded_task.await;
  
          Ok(())
-@@ -400,8 +529,7 @@ impl ThreadMetadata {
+@@ -399,8 +528,7 @@ impl ThreadMetadata {
          &self,
          remote_connection: Option<&RemoteConnectionOptions>,
      ) -> bool {
@@ -814,7 +815,7 @@ index 37587d7..634857d 100644
      }
  }
  
-@@ -506,11 +634,11 @@ pub struct ArchivedGitWorktree {
+@@ -505,11 +633,11 @@ pub struct ArchivedGitWorktree {
      pub id: i64,
      /// Absolute path to the directory of the worktree before it was deleted.
      /// Used when restoring, to put the recreated worktree back where it was.
@@ -828,7 +829,7 @@ index 37587d7..634857d 100644
      /// Absolute path of the main repository ("main worktree") that owned this worktree.
      /// Used when restoring, to reattach the recreated worktree to the correct main repo.
      /// If the main repo isn't found on disk, unarchiving fails because we only store
-@@ -520,8 +648,7 @@ pub struct ArchivedGitWorktree {
+@@ -519,8 +647,7 @@ pub struct ArchivedGitWorktree {
      /// Branch that was checked out in the worktree at archive time. `None` if
      /// the worktree was in detached HEAD state, which isn't supported in Zed, but
      /// could happen if the user made a detached one outside of Zed.
@@ -838,9 +839,9 @@ index 37587d7..634857d 100644
      pub branch_name: Option<String>,
      /// SHA of the WIP commit that captures files that were staged (but not yet
      /// committed) at the time of archiving. This commit can be empty if the
-@@ -557,10 +684,29 @@ pub struct ThreadMetadataStore {
-     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
-     pending_thread_ops_tx: async_channel::Sender<DbRequest>,
+@@ -558,10 +685,29 @@ pub struct ThreadMetadataStore {
+     title_edits: HashMap<ThreadId, ThreadTitleEdit>,
+     title_writes: HashMap<ThreadId, Rc<futures::lock::Mutex<()>>>,
      in_flight_archives: HashMap<ThreadId, (Shared<Task<()>>, async_channel::Sender<()>)>,
 +    archive_restores: HashMap<ThreadId, Weak<()>>,
 +    archive_cleanup_in_flight: HashMap<ThreadId, Weak<()>>,
@@ -865,10 +866,10 @@ index 37587d7..634857d 100644
 +    _active: Arc<()>,
 +}
 +
- #[derive(Debug, PartialEq)]
- enum DbOperation {
-     Upsert(ThreadMetadata),
-@@ -569,10 +715,37 @@ enum DbOperation {
+ struct ThreadTitleEdit {
+     editor: gpui::AnyWeakEntity,
+     // A previous rename can be acknowledged while its replacement is still being typed.
+@@ -576,10 +722,37 @@ enum DbOperation {
  
  enum DbRequest {
      Deferred(DbOperation),
@@ -910,7 +911,7 @@ index 37587d7..634857d 100644
  }
  
  impl DbOperation {
-@@ -718,38 +891,37 @@ impl ThreadMetadataStore {
+@@ -725,38 +898,37 @@ impl ThreadMetadataStore {
      }
  
      fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
@@ -973,7 +974,7 @@ index 37587d7..634857d 100644
      pub fn save_all(&mut self, metadata: Vec<ThreadMetadata>, cx: &mut Context<Self>) {
          for metadata in metadata {
              self.save_internal(metadata);
-@@ -825,6 +997,9 @@ impl ThreadMetadataStore {
+@@ -979,6 +1151,9 @@ impl ThreadMetadataStore {
      }
  
      fn save_internal(&mut self, metadata: ThreadMetadata) {
@@ -983,7 +984,7 @@ index 37587d7..634857d 100644
          self.update_cached_thread(metadata.clone());
          self.pending_thread_ops_tx
              .try_send(DbRequest::Deferred(DbOperation::Upsert(metadata)))
-@@ -860,6 +1035,9 @@ impl ThreadMetadataStore {
+@@ -1014,6 +1189,9 @@ impl ThreadMetadataStore {
          work_dirs: PathList,
          cx: &mut Context<Self>,
      ) {
@@ -993,7 +994,7 @@ index 37587d7..634857d 100644
          if let Some(thread) = self.threads.get(&thread_id) {
              debug_assert!(
                  !thread.archived,
-@@ -930,6 +1108,9 @@ impl ThreadMetadataStore {
+@@ -1084,6 +1262,9 @@ impl ThreadMetadataStore {
          archive_job: Option<(Task<()>, async_channel::Sender<()>)>,
          cx: &mut Context<Self>,
      ) {
@@ -1003,7 +1004,7 @@ index 37587d7..634857d 100644
          self.update_archived(thread_id, true, cx);
  
          if let Some((task, cancel)) = archive_job {
-@@ -941,11 +1122,151 @@ impl ThreadMetadataStore {
+@@ -1095,11 +1276,151 @@ impl ThreadMetadataStore {
      }
  
      pub fn unarchive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
@@ -1155,7 +1156,7 @@ index 37587d7..634857d 100644
      pub fn cleanup_completed_archive(&mut self, thread_id: ThreadId) {
          self.in_flight_archives.remove(&thread_id);
      }
-@@ -1049,53 +1370,29 @@ impl ThreadMetadataStore {
+@@ -1203,53 +1524,29 @@ impl ThreadMetadataStore {
          }
      }
  
@@ -1223,7 +1224,7 @@ index 37587d7..634857d 100644
          })
      }
  
-@@ -1138,6 +1435,9 @@ impl ThreadMetadataStore {
+@@ -1292,6 +1589,9 @@ impl ThreadMetadataStore {
  
          let mut changed = false;
          for thread_id in thread_ids {
@@ -1233,7 +1234,7 @@ index 37587d7..634857d 100644
              if let Some(thread) = self.threads.get_mut(thread_id) {
                  let mut worktree_paths = thread.worktree_paths.clone();
                  mutate(&mut worktree_paths);
-@@ -1215,6 +1515,34 @@ impl ThreadMetadataStore {
+@@ -1369,6 +1669,34 @@ impl ThreadMetadataStore {
          })
      }
  
@@ -1268,7 +1269,7 @@ index 37587d7..634857d 100644
      pub fn get_archived_worktrees_for_thread(
          &self,
          thread_id: ThreadId,
-@@ -1224,6 +1552,16 @@ impl ThreadMetadataStore {
+@@ -1378,6 +1706,16 @@ impl ThreadMetadataStore {
          cx.background_spawn(async move { db.get_archived_worktrees_for_thread(thread_id).await })
      }
  
@@ -1285,7 +1286,7 @@ index 37587d7..634857d 100644
      pub fn archived_worktree_lock(&mut self, id: i64) -> Arc<Mutex<()>> {
          self.archived_worktree_locks
              .retain(|_, lock| lock.strong_count() > 0);
-@@ -1236,68 +1574,44 @@ impl ThreadMetadataStore {
+@@ -1390,68 +1728,44 @@ impl ThreadMetadataStore {
          lock
      }
  
@@ -1370,7 +1371,7 @@ index 37587d7..634857d 100644
                  .await
          })
      }
-@@ -1321,6 +1635,22 @@ impl ThreadMetadataStore {
+@@ -1475,6 +1789,22 @@ impl ThreadMetadataStore {
      }
  
      pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
@@ -1393,10 +1394,10 @@ index 37587d7..634857d 100644
          if let Some(thread) = self.threads.get(&thread_id) {
              if let Some(sid) = &thread.session_id {
                  self.threads_by_session.remove(sid);
-@@ -1338,11 +1668,6 @@ impl ThreadMetadataStore {
-             }
+@@ -1493,11 +1823,6 @@ impl ThreadMetadataStore {
          }
          self.threads.remove(&thread_id);
+         self.title_edits.remove(&thread_id);
 -        self.pending_thread_ops_tx
 -            .try_send(DbRequest::Deferred(DbOperation::Delete(thread_id)))
 -            .log_err();
@@ -1405,7 +1406,7 @@ index 37587d7..634857d 100644
      }
  
      pub fn unarchived_draft_ids_matching(
-@@ -1395,32 +1720,180 @@ impl ThreadMetadataStore {
+@@ -1550,32 +1875,180 @@ impl ThreadMetadataStore {
          .detach();
  
          let (tx, rx) = async_channel::unbounded();
@@ -1602,9 +1603,9 @@ index 37587d7..634857d 100644
                  }
              }
          });
-@@ -1436,6 +1909,9 @@ impl ThreadMetadataStore {
-             conversation_subscriptions: HashMap::default(),
-             pending_thread_ops_tx: tx,
+@@ -1593,6 +2066,9 @@ impl ThreadMetadataStore {
+             title_edits: HashMap::default(),
+             title_writes: HashMap::default(),
              in_flight_archives: HashMap::default(),
 +            archive_restores: HashMap::default(),
 +            archive_cleanup_in_flight: HashMap::default(),
@@ -1612,7 +1613,7 @@ index 37587d7..634857d 100644
              archived_worktree_locks: HashMap::default(),
              _db_operations_task,
          };
-@@ -1664,15 +2140,31 @@ impl Domain for ThreadMetadataDb {
+@@ -1828,15 +2304,31 @@ impl Domain for ThreadMetadataDb {
              ALTER TABLE sidebar_threads ADD COLUMN title_override TEXT;
          ),
          sql!(ALTER TABLE archived_git_worktrees ADD COLUMN restored_path TEXT),
@@ -1644,7 +1645,7 @@ index 37587d7..634857d 100644
      #[allow(dead_code)]
      pub fn list_ids(&self) -> anyhow::Result<Vec<ThreadId>> {
          self.select::<ThreadId>(
-@@ -1687,12 +2179,6 @@ impl ThreadMetadataDb {
+@@ -1851,12 +2343,6 @@ impl ThreadMetadataDb {
          FROM sidebar_threads \
          ORDER BY updated_at DESC";
  
@@ -1657,7 +1658,7 @@ index 37587d7..634857d 100644
      /// List all sidebar thread metadata, ordered by updated_at descending.
      ///
      /// Only returns threads that have a `session_id`.
-@@ -1700,6 +2186,15 @@ impl ThreadMetadataDb {
+@@ -1864,6 +2350,15 @@ impl ThreadMetadataDb {
          self.select::<ThreadMetadata>(Self::LIST_QUERY)?()
      }
  
@@ -1673,7 +1674,7 @@ index 37587d7..634857d 100644
      /// Upsert metadata for a thread.
      ///
      /// Drafts are persisted with `session_id = None`. They get a real
-@@ -1761,7 +2256,8 @@ impl ThreadMetadataDb {
+@@ -1925,7 +2420,8 @@ impl ThreadMetadataDb {
                             main_worktree_paths_order = excluded.main_worktree_paths_order, \
                             remote_connection = excluded.remote_connection, \
                             title_override = excluded.title_override, \
@@ -1683,7 +1684,7 @@ index 37587d7..634857d 100644
              let mut stmt = Statement::prepare(conn, sql)?;
              let mut i = stmt.bind(&thread_id, 1)?;
              i = stmt.bind(&session_id, i)?;
-@@ -1783,11 +2279,59 @@ impl ThreadMetadataDb {
+@@ -1947,11 +2443,59 @@ impl ThreadMetadataDb {
          .await
      }
  
@@ -1745,7 +1746,7 @@ index 37587d7..634857d 100644
              stmt.bind(&thread_id, 1)?;
              stmt.exec()
          })
-@@ -1839,94 +2383,173 @@ impl ThreadMetadataDb {
+@@ -2003,94 +2547,173 @@ impl ThreadMetadataDb {
          .await
      }
  
@@ -1974,7 +1975,7 @@ index 37587d7..634857d 100644
          self.write(move |conn| {
              let mut stmt = Statement::prepare(
                  conn,
-@@ -1938,7 +2561,18 @@ impl ThreadMetadataDb {
+@@ -2102,7 +2725,18 @@ impl ThreadMetadataDb {
              )?;
              let i = stmt.bind(&thread_id, 1)?;
              stmt.bind(&archived_worktree_id, i)?;
@@ -1994,7 +1995,7 @@ index 37587d7..634857d 100644
          })
          .await
      }
-@@ -2045,6 +2679,83 @@ impl Column for ThreadMetadata {
+@@ -2209,6 +2843,83 @@ impl Column for ThreadMetadata {
      }
  }
  
@@ -2078,7 +2079,7 @@ index 37587d7..634857d 100644
  impl Column for ArchivedGitWorktree {
      fn column(statement: &mut Statement, start_index: i32) -> anyhow::Result<(Self, i32)> {
          let (id, next): (i64, i32) = Column::column(statement, start_index)?;
-@@ -2055,12 +2766,19 @@ impl Column for ArchivedGitWorktree {
+@@ -2219,12 +2930,19 @@ impl Column for ArchivedGitWorktree {
          let (unstaged_commit_hash, next): (String, i32) = Column::column(statement, next)?;
          let (original_commit_hash, next): (String, i32) = Column::column(statement, next)?;
          let (restored_path, next): (Option<String>, i32) = Column::column(statement, next)?;
@@ -2098,7 +2099,7 @@ index 37587d7..634857d 100644
                  main_repo_path: PathBuf::from(main_repo_path_str),
                  branch_name,
                  staged_commit_hash,
-@@ -2178,8 +2896,9 @@ mod tests {
+@@ -2341,8 +3059,9 @@ mod tests {
  
      fn run_store_migrations(cx: &mut TestAppContext) {
          clear_thread_metadata_remote_connection_backfill(cx);
@@ -2109,7 +2110,7 @@ index 37587d7..634857d 100644
              migrate_thread_remote_connections(cx, migration_task);
          });
          cx.run_until_parked();
-@@ -2276,6 +2995,706 @@ mod tests {
+@@ -2439,6 +3158,706 @@ mod tests {
          assert_eq!(rows[0].title().as_deref(), Some("User Title"));
      }
  
@@ -2816,7 +2817,7 @@ index 37587d7..634857d 100644
      #[gpui::test]
      async fn test_store_set_title_override_updates_cached_metadata(cx: &mut TestAppContext) {
          init_test(cx);
-@@ -2729,6 +4148,26 @@ mod tests {
+@@ -2892,6 +4311,26 @@ mod tests {
      #[gpui::test]
      async fn test_migrate_thread_remote_connections_backfills_from_workspace_db(
          cx: &mut TestAppContext,
@@ -2843,7 +2844,7 @@ index 37587d7..634857d 100644
      ) {
          init_test(cx);
  
-@@ -2780,7 +4219,7 @@ mod tests {
+@@ -2943,7 +4382,7 @@ mod tests {
  
          clear_thread_metadata_remote_connection_backfill(cx);
          cx.update(|cx| {
@@ -2852,7 +2853,7 @@ index 37587d7..634857d 100644
          });
          cx.run_until_parked();
  
-@@ -2800,6 +4239,12 @@ mod tests {
+@@ -2963,6 +4402,12 @@ mod tests {
                  user: Some("anth".to_string()),
              }))
          );
@@ -2865,7 +2866,7 @@ index 37587d7..634857d 100644
      }
  
      #[gpui::test]
-@@ -2956,6 +4401,127 @@ mod tests {
+@@ -3119,6 +4564,127 @@ mod tests {
          );
      }
  
@@ -2993,7 +2994,7 @@ index 37587d7..634857d 100644
      #[gpui::test]
      async fn test_draft_thread_metadata_promotes_on_first_message(cx: &mut TestAppContext) {
          init_test(cx);
-@@ -3975,6 +5541,74 @@ mod tests {
+@@ -4138,6 +5704,74 @@ mod tests {
          assert!(!paths.contains(&PathBuf::from("/should/not/appear")));
      }
  
@@ -3068,7 +3069,7 @@ index 37587d7..634857d 100644
      #[test]
      fn test_list_reads_database_saved_before_delta_clones() {
          let connection = db::sqlez::connection::Connection::open_memory(Some(
-@@ -3983,7 +5617,8 @@ mod tests {
+@@ -4146,7 +5780,8 @@ mod tests {
          connection
              .migrate(
                  ThreadMetadataDb::NAME,
@@ -3079,7 +3080,7 @@ index 37587d7..634857d 100644
              )
              .unwrap();
 diff --git a/crates/agent_ui/src/thread_worktree_archive.rs b/crates/agent_ui/src/thread_worktree_archive.rs
-index f5c6f30..e3ed602 100644
+index 1d2c718..10a8e9a 100644
 --- a/crates/agent_ui/src/thread_worktree_archive.rs
 +++ b/crates/agent_ui/src/thread_worktree_archive.rs
 @@ -1,27 +1,46 @@
@@ -5666,7 +5667,7 @@ index f5c6f30..e3ed602 100644
      }
  
 diff --git a/crates/fs/src/fake_git_repo.rs b/crates/fs/src/fake_git_repo.rs
-index 47bb619..aee50be 100644
+index b2e8ee1..b4bde78 100644
 --- a/crates/fs/src/fake_git_repo.rs
 +++ b/crates/fs/src/fake_git_repo.rs
 @@ -12,11 +12,12 @@ use git::{
@@ -5714,7 +5715,7 @@ index 47bb619..aee50be 100644
  #[derive(Debug, Clone)]
  pub struct FakeCommitSnapshot {
      pub head_contents: HashMap<RepoPath, Vec<u8>>,
-@@ -246,6 +258,19 @@ impl FakeGitRepository {
+@@ -248,6 +260,19 @@ impl FakeGitRepository {
                  RefEdit::Delete { ref_name } => {
                      state.refs.remove(&ref_name);
                  }
@@ -5734,7 +5735,7 @@ index 47bb619..aee50be 100644
              }
              Ok(())
          })
-@@ -842,6 +867,14 @@ impl GitRepository for FakeGitRepository {
+@@ -862,6 +887,14 @@ impl GitRepository for FakeGitRepository {
          .boxed()
      }
  
@@ -5749,7 +5750,7 @@ index 47bb619..aee50be 100644
      fn create_worktree(
          &self,
          target: CreateWorktreeTarget,
-@@ -954,6 +987,24 @@ impl GitRepository for FakeGitRepository {
+@@ -974,6 +1007,24 @@ impl GitRepository for FakeGitRepository {
                  format!("gitdir: {}", worktrees_entry_dir.display()).into_bytes(),
                  false,
              )?;
@@ -5774,7 +5775,7 @@ index 47bb619..aee50be 100644
  
              // Update git state for newly created branches.
              if create_branch_ref {
-@@ -1515,24 +1566,109 @@ impl GitRepository for FakeGitRepository {
+@@ -1535,24 +1586,109 @@ impl GitRepository for FakeGitRepository {
          .boxed()
      }
  
@@ -5892,7 +5893,7 @@ index 47bb619..aee50be 100644
          }
          .boxed()
      }
-@@ -1557,7 +1693,7 @@ impl GitRepository for FakeGitRepository {
+@@ -1577,7 +1713,7 @@ impl GitRepository for FakeGitRepository {
                  .archive_checkpoints
                  .lock()
                  .get(&(common_dir, commit_sha))
@@ -5901,7 +5902,7 @@ index 47bb619..aee50be 100644
                  .with_context(|| format!("invalid checkpoint: {commit_sha}"))?;
              let FakeFsEntry::Dir { entries, .. } = &mut entry else {
                  bail!("archive checkpoint requires a checkout directory");
-@@ -1569,6 +1705,77 @@ impl GitRepository for FakeGitRepository {
+@@ -1589,6 +1725,77 @@ impl GitRepository for FakeGitRepository {
          .boxed()
      }
  
@@ -5979,7 +5980,7 @@ index 47bb619..aee50be 100644
      fn default_branch(
          &self,
          include_remote_name: bool,
-@@ -1729,6 +1936,17 @@ impl GitRepository for FakeGitRepository {
+@@ -1749,6 +1956,17 @@ impl GitRepository for FakeGitRepository {
          self.edit_ref(RefEdit::Delete { ref_name })
      }
  
@@ -6012,7 +6013,7 @@ index 9890b4b..bd5b6a4 100644
  
  #[cfg(feature = "test-support")]
 diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
-index fd7afb6..505b09c 100644
+index 6d22fa8..62d750d 100644
 --- a/crates/git/src/repository.rs
 +++ b/crates/git/src/repository.rs
 @@ -3,7 +3,7 @@ use crate::stash::GitStash;
@@ -6426,7 +6427,7 @@ index fd7afb6..505b09c 100644
  fn main_worktree_index(raw_worktrees: &str, worktrees: &[Worktree]) -> Option<usize> {
      let normalized = raw_worktrees.replace("\r\n", "\n");
      let main_entry = normalized.split("\n\n").next()?;
-@@ -895,6 +1250,12 @@ pub trait GitRepository: Send + Sync {
+@@ -899,6 +1254,12 @@ pub trait GitRepository: Send + Sync {
          path: PathBuf,
      ) -> BoxFuture<'_, Result<()>>;
  
@@ -6439,7 +6440,7 @@ index fd7afb6..505b09c 100644
      fn checkout_branch_in_worktree(
          &self,
          branch_name: String,
-@@ -1076,9 +1437,45 @@ pub trait GitRepository: Send + Sync {
+@@ -1080,9 +1441,45 @@ pub trait GitRepository: Send + Sync {
          path_prefixes: &[RepoPath],
      ) -> BoxFuture<'static, Result<crate::status::GitDiffStat>>;
  
@@ -6488,7 +6489,7 @@ index fd7afb6..505b09c 100644
  
      /// Restores the working directory and index from archive checkpoint SHAs.
      /// Assumes HEAD is already at the correct commit (original_commit_hash).
-@@ -1090,6 +1487,13 @@ pub trait GitRepository: Send + Sync {
+@@ -1094,6 +1491,13 @@ pub trait GitRepository: Send + Sync {
          unstaged_sha: String,
      ) -> BoxFuture<'_, Result<()>>;
  
@@ -6502,7 +6503,7 @@ index fd7afb6..505b09c 100644
      fn load_commit_template(&self) -> BoxFuture<'_, Result<Option<GitCommitTemplate>>>;
  
      fn default_branch(
-@@ -1126,6 +1530,12 @@ pub trait GitRepository: Send + Sync {
+@@ -1130,6 +1534,12 @@ pub trait GitRepository: Send + Sync {
  
      fn delete_ref(&self, ref_name: String) -> BoxFuture<'_, Result<()>>;
  
@@ -6515,7 +6516,7 @@ index fd7afb6..505b09c 100644
      fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>>;
  
      fn set_trusted(&self, trusted: bool);
-@@ -1175,9 +1585,21 @@ pub struct RealGitRepository {
+@@ -1179,9 +1589,21 @@ pub struct RealGitRepository {
  
  #[derive(Debug)]
  pub enum RefEdit {
@@ -6540,7 +6541,7 @@ index fd7afb6..505b09c 100644
  }
  
  impl RefEdit {
-@@ -1197,6 +1619,17 @@ impl RefEdit {
+@@ -1201,6 +1623,17 @@ impl RefEdit {
              Self::Delete { ref_name } => {
                  vec!["update-ref".into(), "-d".into(), ref_name.into()]
              }
@@ -6558,7 +6559,7 @@ index fd7afb6..505b09c 100644
          }
      }
  }
-@@ -1304,6 +1737,22 @@ impl RealGitRepository {
+@@ -1308,6 +1741,22 @@ impl RealGitRepository {
          )
      }
  
@@ -6581,7 +6582,7 @@ index fd7afb6..505b09c 100644
      fn edit_ref(&self, edit: RefEdit) -> BoxFuture<'_, Result<()>> {
          let git_binary = self.git_binary();
          self.executor
-@@ -2290,26 +2739,7 @@ impl GitRepository for RealGitRepository {
+@@ -2321,26 +2770,7 @@ impl GitRepository for RealGitRepository {
          worktree_path: PathBuf,
      ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
          self.executor
@@ -6609,7 +6610,7 @@ index fd7afb6..505b09c 100644
              .boxed()
      }
  
-@@ -2361,6 +2791,31 @@ impl GitRepository for RealGitRepository {
+@@ -2392,6 +2822,31 @@ impl GitRepository for RealGitRepository {
              .boxed()
      }
  
@@ -6641,7 +6642,7 @@ index fd7afb6..505b09c 100644
      fn remove_worktree(&self, path: PathBuf, force: bool) -> BoxFuture<'_, Result<()>> {
          let git = self.git_binary();
  
-@@ -2869,6 +3324,66 @@ impl GitRepository for RealGitRepository {
+@@ -2900,6 +3355,66 @@ impl GitRepository for RealGitRepository {
          self.edit_ref(RefEdit::Delete { ref_name })
      }
  
@@ -6708,7 +6709,7 @@ index fd7afb6..505b09c 100644
      fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>> {
          let git = self.git_binary();
          self.executor
-@@ -3121,11 +3636,95 @@ impl GitRepository for RealGitRepository {
+@@ -3152,11 +3667,95 @@ impl GitRepository for RealGitRepository {
              .boxed()
      }
  
@@ -6806,7 +6807,7 @@ index fd7afb6..505b09c 100644
                  let head_sha = git
                      .run(&["rev-parse", "HEAD"])
                      .await
-@@ -3148,28 +3747,61 @@ impl GitRepository for RealGitRepository {
+@@ -3179,28 +3778,61 @@ impl GitRepository for RealGitRepository {
                      .await
                      .context("failed to create staged commit")?;
  
@@ -6886,7 +6887,7 @@ index fd7afb6..505b09c 100644
              })
              .boxed()
      }
-@@ -3182,12 +3814,27 @@ impl GitRepository for RealGitRepository {
+@@ -3213,12 +3845,27 @@ impl GitRepository for RealGitRepository {
          let git = self.git_binary_in_worktree();
          self.executor
              .spawn(async move {
@@ -6920,7 +6921,7 @@ index fd7afb6..505b09c 100644
                      .await
                      .context("failed to restore working directory from unstaged commit")?;
  
-@@ -3203,6 +3850,144 @@ impl GitRepository for RealGitRepository {
+@@ -3234,6 +3881,144 @@ impl GitRepository for RealGitRepository {
              .boxed()
      }
  
@@ -7065,7 +7066,7 @@ index fd7afb6..505b09c 100644
      fn default_branch(
          &self,
          include_remote_name: bool,
-@@ -3727,6 +4512,7 @@ pub(crate) struct GitBinary {
+@@ -3758,6 +4543,7 @@ pub(crate) struct GitBinary {
      index_file_path: Option<PathBuf>,
      envs: HashMap<String, String>,
      is_trusted: bool,
@@ -7073,7 +7074,7 @@ index fd7afb6..505b09c 100644
  }
  
  impl GitBinary {
-@@ -3745,6 +4531,7 @@ impl GitBinary {
+@@ -3776,6 +4562,7 @@ impl GitBinary {
              index_file_path: None,
              envs: HashMap::default(),
              is_trusted,
@@ -7081,7 +7082,7 @@ index fd7afb6..505b09c 100644
          }
      }
  
-@@ -3753,6 +4540,43 @@ impl GitBinary {
+@@ -3784,6 +4571,43 @@ impl GitBinary {
          self
      }
  
@@ -7125,7 +7126,7 @@ index fd7afb6..505b09c 100644
      pub async fn with_temp_index<R>(
          &mut self,
          f: impl AsyncFnOnce(&Self) -> Result<R>,
-@@ -3805,6 +4629,13 @@ impl GitBinary {
+@@ -3836,6 +4660,13 @@ impl GitBinary {
  
      /// Returns the result of the command without trimming the trailing newline.
      pub async fn run_raw<S>(&self, args: &[S]) -> Result<String>
@@ -7139,7 +7140,7 @@ index fd7afb6..505b09c 100644
      where
          S: AsRef<OsStr>,
      {
-@@ -3818,7 +4649,7 @@ impl GitBinary {
+@@ -3849,7 +4680,7 @@ impl GitBinary {
                  status: output.status,
              }
          );
@@ -7148,7 +7149,7 @@ index fd7afb6..505b09c 100644
      }
  
      pub(crate) fn build_command<S>(&self, args: &[S]) -> util::command::Command
-@@ -3839,24 +4670,16 @@ impl GitBinary {
+@@ -3870,24 +4701,16 @@ impl GitBinary {
      {
          let mut command = new_command(&self.git_binary_path);
          command.current_dir(&self.working_directory);
@@ -7180,7 +7181,7 @@ index fd7afb6..505b09c 100644
          // If the `diff` command is being used, we'll want to add the
          // `--no-ext-diff` flag when working on an untrusted repository,
          // preventing any external diff programs from being invoked. It goes
-@@ -3873,10 +4696,30 @@ impl GitBinary {
+@@ -3904,10 +4727,30 @@ impl GitBinary {
              command.args(args);
          }
  
@@ -7212,7 +7213,7 @@ index fd7afb6..505b09c 100644
          command
      }
  
-@@ -4435,6 +5278,80 @@ mod tests {
+@@ -4563,6 +5406,80 @@ mod tests {
          env
      }
  
@@ -7293,7 +7294,7 @@ index fd7afb6..505b09c 100644
      #[track_caller]
      fn assert_same_path(left: impl AsRef<Path>, right: impl AsRef<Path>) {
          assert_eq!(
-@@ -5113,6 +6030,18 @@ mod tests {
+@@ -5241,6 +6158,18 @@ mod tests {
                  .unwrap(),
              "true"
          );
@@ -7312,7 +7313,7 @@ index fd7afb6..505b09c 100644
      }
  
      #[gpui::test]
-@@ -6527,6 +7456,30 @@ mod tests {
+@@ -6655,6 +7584,30 @@ mod tests {
              .await
              .unwrap();
          assert_eq!(missing, None);
@@ -7343,7 +7344,7 @@ index fd7afb6..505b09c 100644
      }
  
      #[gpui::test]
-@@ -6587,11 +7540,29 @@ mod tests {
+@@ -6715,11 +7668,29 @@ mod tests {
  
          assert_eq!(
              paths_and_main_flags(checkout.worktrees().await.unwrap()),
@@ -7375,7 +7376,7 @@ index fd7afb6..505b09c 100644
          );
      }
  
-@@ -6868,6 +7839,247 @@ mod tests {
+@@ -6996,6 +7967,247 @@ mod tests {
          assert!(!path.join("deleted").exists());
      }
  
@@ -7679,10 +7680,10 @@ index 419f008..2824a25 100644
  
      let panels_task = new_workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
 diff --git a/crates/project/src/git_store.rs b/crates/project/src/git_store.rs
-index 9b02e60..215487b 100644
+index ed1dfc1..2a87063 100644
 --- a/crates/project/src/git_store.rs
 +++ b/crates/project/src/git_store.rs
-@@ -38,11 +38,12 @@ use git::{
+@@ -39,11 +39,12 @@ use git::{
      blame::Blame,
      parse_git_remote_url,
      repository::{
@@ -7700,7 +7701,7 @@ index 9b02e60..215487b 100644
      },
      stash::{GitStash, StashEntry},
      status::{
-@@ -64,7 +65,7 @@ use pending_op::{PendingOp, PendingOpId, PendingOps, PendingOpsSummary};
+@@ -65,7 +66,7 @@ use pending_op::{PendingOp, PendingOpId, PendingOps, PendingOpsSummary};
  use postage::stream::Stream as _;
  use rpc::{
      AnyProtoClient, TypedEnvelope,
@@ -7709,7 +7710,7 @@ index 9b02e60..215487b 100644
  };
  use serde::Deserialize;
  use settings::{GitDiffBaseSetting, Settings, SettingsLocation, SettingsStore, WorktreeId};
-@@ -900,6 +901,7 @@ impl std::error::Error for WorktreeRemovalUncertain {
+@@ -901,6 +902,7 @@ impl std::error::Error for WorktreeRemovalUncertain {
  
  struct WorktreeRemovalCheck {
      created_at: SystemTime,
@@ -7717,7 +7718,7 @@ index 9b02e60..215487b 100644
      can_remove: Box<dyn FnOnce(&App) -> bool>,
  }
  
-@@ -4140,15 +4142,17 @@ impl GitStore {
+@@ -4172,15 +4174,17 @@ impl GitStore {
          envelope: TypedEnvelope<proto::GitWorktreeCreatedAt>,
          mut cx: AsyncApp,
      ) -> Result<proto::GitWorktreeCreatedAtResponse> {
@@ -7738,7 +7739,7 @@ index 9b02e60..215487b 100644
  
          Ok(proto::GitWorktreeCreatedAtResponse {
              created_at: created_at.map(Into::into),
-@@ -6130,6 +6134,30 @@ impl BufferGitState {
+@@ -6162,6 +6166,30 @@ impl BufferGitState {
      }
  }
  
@@ -7769,7 +7770,7 @@ index 9b02e60..215487b 100644
  fn make_remote_delegate(
      this: Entity<GitStore>,
      project_id: u64,
-@@ -9541,6 +9569,21 @@ impl Repository {
+@@ -9573,6 +9601,21 @@ impl Repository {
          })
      }
  
@@ -7791,7 +7792,7 @@ index 9b02e60..215487b 100644
      pub fn create_worktree(
          &mut self,
          target: CreateWorktreeTarget,
-@@ -9617,17 +9660,70 @@ impl Repository {
+@@ -9649,17 +9692,70 @@ impl Repository {
          })
      }
  
@@ -7868,7 +7869,7 @@ index 9b02e60..215487b 100644
      }
  
      pub fn checkout_branch_in_worktree(
-@@ -9683,6 +9779,42 @@ impl Repository {
+@@ -9715,6 +9811,42 @@ impl Repository {
          })
      }
  
@@ -7911,7 +7912,7 @@ index 9b02e60..215487b 100644
      fn create_ref(&mut self, ref_name: String, commit: String) -> oneshot::Receiver<Result<()>> {
          let id = self.id;
          let this = self.this.clone();
-@@ -9767,6 +9899,23 @@ impl Repository {
+@@ -9799,6 +9931,23 @@ impl Repository {
          self.edit_ref(ref_name, None)
      }
  
@@ -7935,7 +7936,7 @@ index 9b02e60..215487b 100644
      pub fn repair_worktrees(&mut self) -> oneshot::Receiver<Result<()>> {
          let id = self.id;
          self.send_job("repair_worktrees", None, move |repo, _cx| async move {
-@@ -9811,6 +9960,25 @@ impl Repository {
+@@ -9843,6 +9992,25 @@ impl Repository {
          )
      }
  
@@ -7961,7 +7962,7 @@ index 9b02e60..215487b 100644
      pub fn restore_archive_checkpoint(
          &mut self,
          staged_sha: String,
-@@ -9843,6 +10011,40 @@ impl Repository {
+@@ -9875,6 +10043,40 @@ impl Repository {
          )
      }
  
@@ -8002,7 +8003,7 @@ index 9b02e60..215487b 100644
      pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
          self.remove_worktree_with_check(path, force, None)
      }
-@@ -9851,6 +10053,7 @@ impl Repository {
+@@ -9883,6 +10085,7 @@ impl Repository {
          &mut self,
          path: PathBuf,
          created_at: SystemTime,
@@ -8010,7 +8011,7 @@ index 9b02e60..215487b 100644
          can_remove: impl FnOnce(&App) -> bool + 'static,
      ) -> oneshot::Receiver<Result<()>> {
          self.remove_worktree_with_check(
-@@ -9858,6 +10061,7 @@ impl Repository {
+@@ -9890,6 +10093,7 @@ impl Repository {
              true,
              Some(WorktreeRemovalCheck {
                  created_at,
@@ -8018,7 +8019,7 @@ index 9b02e60..215487b 100644
                  can_remove: Box::new(can_remove),
              }),
          )
-@@ -9879,9 +10083,26 @@ impl Repository {
+@@ -9911,9 +10115,26 @@ impl Repository {
                      RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
                          let guarded = check.is_some();
                          if let Some(check) = check {
@@ -8047,7 +8048,7 @@ index 9b02e60..215487b 100644
                              {
                                  return Err(WorktreeRemovalVetoed.into());
                              }
-@@ -9916,7 +10137,10 @@ impl Repository {
+@@ -9948,7 +10169,10 @@ impl Repository {
                                  )
                                  .await
                                  .with_context(|| {
@@ -8059,8 +8060,8 @@ index 9b02e60..215487b 100644
                                  });
                              if let Err(error) = result {
                                  if guarded {
-@@ -11980,6 +12204,27 @@ mod tests {
-         });
+@@ -12249,6 +12473,27 @@ mod tests {
+         }
      }
  
 +    #[test]
@@ -8088,10 +8089,10 @@ index 9b02e60..215487b 100644
      async fn test_auto_fetch_without_manual_git_operation(cx: &mut TestAppContext) {
          use git::repository::{Upstream, UpstreamTracking};
 diff --git a/crates/recent_projects/Cargo.toml b/crates/recent_projects/Cargo.toml
-index 0d8a3fe..e8946ed 100644
+index 845fc1c..d53e5e5 100644
 --- a/crates/recent_projects/Cargo.toml
 +++ b/crates/recent_projects/Cargo.toml
-@@ -61,6 +61,7 @@ fs.workspace = true
+@@ -60,6 +60,7 @@ fs.workspace = true
  gpui = { workspace = true, features = ["test-support"] }
  http_client.workspace = true
  language = { workspace = true, features = ["test-support"] }
@@ -8100,7 +8101,7 @@ index 0d8a3fe..e8946ed 100644
  picker = { workspace = true, features = ["test-support"] }
  project = { workspace = true, features = ["test-support"] }
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 82f4d6c..523b15e 100644
+index 8b684d5..c0f3eb2 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -149,9 +149,47 @@ pub fn restore_project_group_connection_options(
@@ -8154,7 +8155,7 @@ index 82f4d6c..523b15e 100644
          }
      }
      Ok(options)
-@@ -743,16 +781,149 @@ mod tests {
+@@ -748,15 +786,148 @@ mod tests {
      use super::*;
      use extension::ExtensionHostProxy;
      use fs::FakeFs;
@@ -8165,25 +8166,24 @@ index 82f4d6c..523b15e 100644
 +    };
 +    use gpui::UpdateGlobal as _;
      use http_client::BlockedHttpClient;
-     use node_runtime::NodeRuntime;
      use project::Project;
      use remote::RemoteClient;
      use remote_server::{HeadlessAppState, HeadlessProject};
 -    use rpc::proto;
 +    use rpc::{AnyProtoClient, ErrorExt as _, proto};
      use serde_json::json;
-     use util::path;
--    use workspace::find_existing_workspace;
 +    use settings::SettingsStore;
-+    use workspace::{WorkspaceDb, find_existing_workspace};
 +    use std::{
++        cell::Cell,
 +        collections::{HashMap, HashSet},
 +        hash::{DefaultHasher, Hash, Hasher},
 +        path::PathBuf,
 +        rc::Rc,
-+        cell::Cell,
 +    };
+     use util::path;
+-    use workspace::find_existing_workspace;
 +    use workspace::item::{Item, ItemEvent, SerializableItem};
++    use workspace::{WorkspaceDb, find_existing_workspace};
 +
 +    #[derive(Default)]
 +    struct ReconnectFallbackDb {
@@ -8307,7 +8307,7 @@ index 82f4d6c..523b15e 100644
  
      #[test]
      fn test_restore_ssh_connection_timeout_from_matching_settings() {
-@@ -877,6 +1048,157 @@ mod tests {
+@@ -881,6 +1052,157 @@ mod tests {
          assert_eq!(explicit.args, saved_args);
      }
  
@@ -8465,7 +8465,7 @@ index 82f4d6c..523b15e 100644
      #[test]
      fn test_fresh_ssh_open_marks_direct_route_after_settings_resolution() {
          let settings = RemoteSettings {
-@@ -2230,22 +2552,35 @@ mod tests {
+@@ -2246,22 +2568,35 @@ mod tests {
      ) {
          let (opts, paths, app_state, window, _headless) =
              open_connected_remote_project(cx, server_cx).await;
@@ -8511,7 +8511,7 @@ index 82f4d6c..523b15e 100644
  
          assert_eq!(opened_window, window);
          assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-@@ -2343,6 +2678,1754 @@ mod tests {
+@@ -2359,6 +2694,1754 @@ mod tests {
          );
      }
  
@@ -10174,10 +10174,10 @@ index 82f4d6c..523b15e 100644
 +        server_cx.new(|cx| {
 +            HeadlessProject::new(
 +                HeadlessAppState {
-+                    session,
++                    session: session.clone(),
 +                    fs,
 +                    http_client: Arc::new(BlockedHttpClient),
-+                    node_runtime: NodeRuntime::unavailable(),
++                    managed_resources: HeadlessProject::create_managed_resources(session, cx),
 +                    languages,
 +                    extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
 +                    startup_time: std::time::Instant::now(),
@@ -10266,7 +10266,7 @@ index 82f4d6c..523b15e 100644
      fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
          cx.update(|cx| {
              let state = AppState::test(cx);
-@@ -2371,7 +4454,14 @@ mod tests {
+@@ -2387,7 +4470,14 @@ mod tests {
          remote_fs
              .insert_tree(
                  path!("/project"),
@@ -10283,10 +10283,10 @@ index 82f4d6c..523b15e 100644
              .await;
          server_cx.update(HeadlessProject::init);
 diff --git a/crates/recent_projects/src/remote_servers.rs b/crates/recent_projects/src/remote_servers.rs
-index 115bce0..5fe0671 100644
+index 64acbe2..920c77a 100644
 --- a/crates/recent_projects/src/remote_servers.rs
 +++ b/crates/recent_projects/src/remote_servers.rs
-@@ -1583,6 +1583,29 @@ impl RemoteServerProjects {
+@@ -1592,6 +1592,29 @@ impl RemoteServerProjects {
          this
      }
  
@@ -10316,7 +10316,7 @@ index 115bce0..5fe0671 100644
      fn create_ssh_server(
          &mut self,
          editor: Entity<Editor>,
-@@ -1606,19 +1629,13 @@ impl RemoteServerProjects {
+@@ -1615,19 +1638,13 @@ impl RemoteServerProjects {
                  return;
              }
          };
@@ -10343,7 +10343,7 @@ index 115bce0..5fe0671 100644
  
          let connection = connect(
              ConnectionIdentifier::setup(),
-@@ -1685,19 +1702,13 @@ impl RemoteServerProjects {
+@@ -1694,19 +1711,13 @@ impl RemoteServerProjects {
              user: None,
          };
  
@@ -10370,7 +10370,7 @@ index 115bce0..5fe0671 100644
          let connection = connect(
              ConnectionIdentifier::setup(),
              connection_options.clone().into(),
-@@ -3162,6 +3173,71 @@ mod tests {
+@@ -3171,6 +3182,71 @@ mod tests {
      use gpui::TestAppContext;
      use util::path;
  
@@ -10967,10 +10967,10 @@ index 0c1bacf..67bea6e 100644
                  delegate,
                  cx,
 diff --git a/crates/sidebar/Cargo.toml b/crates/sidebar/Cargo.toml
-index bfc6631..7582b1f 100644
+index 029f04b..c2d63d6 100644
 --- a/crates/sidebar/Cargo.toml
 +++ b/crates/sidebar/Cargo.toml
-@@ -68,7 +68,7 @@ prompt_store.workspace = true
+@@ -67,7 +67,7 @@ pretty_assertions.workspace = true
  recent_projects = { workspace = true, features = ["test-support"] }
  serde_json.workspace = true
  fs = { workspace = true, features = ["test-support"] }
@@ -10979,7 +10979,7 @@ index bfc6631..7582b1f 100644
  gpui = { workspace = true, features = ["test-support"] }
  client = { workspace = true, features = ["test-support"] }
  clock = { workspace = true, features = ["test-support"] }
-@@ -80,6 +80,7 @@ remote = { workspace = true, features = ["test-support"] }
+@@ -78,6 +78,7 @@ remote = { workspace = true, features = ["test-support"] }
  remote_connection = { workspace = true, features = ["test-support"] }
  remote_server = { workspace = true, features = ["test-support"] }
  settings = { workspace = true, features = ["test-support"] }
@@ -10988,20 +10988,19 @@ index bfc6631..7582b1f 100644
  terminal_view.workspace = true
  workspace = { workspace = true, features = ["test-support"] }
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index d84f27c..07d7704 100644
+index dd52669..410dec0 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
-@@ -11,7 +11,8 @@ use agent_ui::terminal_thread_metadata_store::{
+@@ -11,7 +11,7 @@ use agent_ui::terminal_thread_metadata_store::{
      terminal_remote_route_is_known, terminal_title_prefix,
  };
  use agent_ui::thread_metadata_store::{
--    ThreadMetadata, ThreadMetadataStore, WorktreePaths, worktree_info_from_thread_paths,
-+    ArchiveRestoreGuard, ThreadMetadata, ThreadMetadataStore, WorktreePaths,
-+    worktree_info_from_thread_paths,
+-    ThreadMetadata, ThreadMetadataStore, ThreadTitleChanged, WorktreePaths,
++    ArchiveRestoreGuard, ThreadMetadata, ThreadMetadataStore, ThreadTitleChanged, WorktreePaths,
+     worktree_info_from_thread_paths,
  };
  use agent_ui::threads_archive_view::{
-     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
-@@ -24,6 +25,7 @@ use agent_ui::{
+@@ -25,6 +25,7 @@ use agent_ui::{
      ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
  };
  use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
@@ -11009,7 +11008,7 @@ index d84f27c..07d7704 100644
  use chrono::{DateTime, Utc};
  use editor::Editor;
  use feature_flags::{
-@@ -46,16 +48,14 @@ use platform_title_bar::{
+@@ -48,16 +49,14 @@ use platform_title_bar::{
      traffic_light_drag_area,
  };
  use project::project_settings::ProjectSettings;
@@ -11029,20 +11028,23 @@ index d84f27c..07d7704 100644
  use std::cmp::Ordering;
  use std::collections::{HashMap, HashSet};
  use std::mem;
-@@ -74,9 +74,9 @@ use util::ResultExt as _;
- use util::path_list::PathList;
+@@ -77,11 +76,10 @@ use util::path_list::PathList;
  use util::paths::PathExt as _;
+ use workspace::notifications::NotifyTaskExt as _;
  use workspace::{
--    CloseWindow, DeletedTabClose, FocusWorkspaceSidebar, ItemCloseGuard, MoveProjectDown, MoveProjectUp,
--    MultiWorkspace, MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, Pane,
--    PreviousProject, PreviousThread, ProjectGroupKey, RemovalIntent, SaveIntent,
+-    CloseWindow, DeletedTabClose, FocusWorkspaceSidebar, ItemCloseGuard, MoveProjectDown,
+-    MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode,
+-    Pane, PreviousProject, PreviousThread, ProjectGroupKey, RemovalIntent, SaveIntent,
+-    Sidebar as WorkspaceSidebar, SidebarSide, Toast, ToggleWorkspaceSidebar, Workspace,
+-    notifications::NotificationId, sidebar_side_context_menu,
 +    CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
 +    MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
-+    ProjectGroupKey, RemovalIntent,
-     Sidebar as WorkspaceSidebar, SidebarSide, Toast, ToggleWorkspaceSidebar, Workspace,
-     notifications::NotificationId, sidebar_side_context_menu,
++    ProjectGroupKey, RemovalIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
++    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
  };
-@@ -152,6 +152,7 @@ enum SidebarView {
+ 
+ use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
+@@ -155,6 +153,7 @@ enum SidebarView {
      Archive(Entity<ThreadsArchiveView>),
  }
  
@@ -11050,7 +11052,7 @@ index d84f27c..07d7704 100644
  enum ArchiveWorktreeOutcome {
      Success,
      Cancelled,
-@@ -159,6 +160,7 @@ enum ArchiveWorktreeOutcome {
+@@ -162,6 +161,7 @@ enum ArchiveWorktreeOutcome {
      Partial { error: Option<anyhow::Error> },
  }
  
@@ -11058,7 +11060,7 @@ index d84f27c..07d7704 100644
  #[derive(Clone)]
  struct ArchiveRootOwners {
      thread: Option<ThreadId>,
-@@ -166,41 +168,6 @@ struct ArchiveRootOwners {
+@@ -169,41 +169,6 @@ struct ArchiveRootOwners {
      detached_workspaces: Vec<Entity<Workspace>>,
  }
  
@@ -11100,7 +11102,7 @@ index d84f27c..07d7704 100644
  #[derive(Clone, Debug, PartialEq)]
  enum ActiveEntry {
      Thread {
-@@ -282,17 +249,6 @@ enum ThreadEntryWorkspace {
+@@ -285,17 +250,6 @@ enum ThreadEntryWorkspace {
  }
  
  impl ThreadEntryWorkspace {
@@ -11118,7 +11120,7 @@ index d84f27c..07d7704 100644
      fn can_access_terminal(&self, metadata: &TerminalThreadMetadata, cx: &App) -> bool {
          if terminal_remote_route_is_known(metadata.remote_connection.as_ref()) {
              return true;
-@@ -524,7 +480,9 @@ impl ActivatableEntry {
+@@ -527,7 +481,9 @@ impl ActivatableEntry {
                  metadata: thread.metadata.clone(),
              }),
              ListEntry::Terminal(terminal)
@@ -11129,30 +11131,17 @@ index d84f27c..07d7704 100644
              {
                  Some(Self::Terminal {
                      metadata: terminal.metadata.clone(),
-@@ -646,14 +604,33 @@ fn workspace_matches_thread(
-     thread: &ThreadMetadata,
-     cx: &App,
- ) -> bool {
--    workspace_path_list(workspace, cx) == *thread.folder_paths()
--        && thread.matches_remote_connection(
--            workspace
--                .read(cx)
--                .project()
--                .read(cx)
--                .remote_connection_options(cx),
--        )
-+    if workspace_path_list(workspace, cx) != *thread.folder_paths() {
+@@ -654,8 +610,26 @@ fn workspace_matches_thread(
+     }
+ 
+     let project = workspace.read(cx).project().read(cx);
+-    !project.is_via_collab()
+-        && thread.matches_remote_connection(project.remote_connection_options(cx))
++    if project.is_via_collab() {
 +        return false;
 +    }
-+
-+    let connection = workspace
-+        .read(cx)
-+        .project()
-+        .read(cx)
-+        .remote_connection_options(cx);
-+    if thread.remote_connection.is_none()
-+        && !workspace.read(cx).project().read(cx).is_local()
-+    {
++    let connection = project.remote_connection_options(cx);
++    if thread.remote_connection.is_none() && !project.is_local() {
 +        return false;
 +    }
 +    if !thread.matches_remote_connection(connection) {
@@ -11171,7 +11160,7 @@ index d84f27c..07d7704 100644
  }
  
  fn linked_worktree_path_lists_for_workspaces(
-@@ -678,6 +655,7 @@ fn linked_worktree_path_lists_for_workspaces(
+@@ -680,6 +654,7 @@ fn linked_worktree_path_lists_for_workspaces(
      linked_worktree_paths
  }
  
@@ -11179,7 +11168,7 @@ index d84f27c..07d7704 100644
  fn workspace_has_terminal_except(
      workspace: &Entity<Workspace>,
      except_terminal_id: Option<TerminalId>,
-@@ -700,16 +678,23 @@ fn workspace_has_terminal_except(
+@@ -702,16 +677,23 @@ fn workspace_has_terminal_except(
      })
  }
  
@@ -11206,7 +11195,7 @@ index d84f27c..07d7704 100644
  fn path_is_referenced_by_terminal_for_archive(
      path: &Path,
      remote_connection: Option<&RemoteConnectionOptions>,
-@@ -718,18 +703,26 @@ fn path_is_referenced_by_terminal_for_archive(
+@@ -720,18 +702,26 @@ fn path_is_referenced_by_terminal_for_archive(
      cx: &App,
  ) -> bool {
      TerminalThreadMetadataStore::try_global(cx).is_some_and(|store| {
@@ -11236,7 +11225,7 @@ index d84f27c..07d7704 100644
          })
  }
  
-@@ -739,11 +732,7 @@ fn begin_terminal_close(terminal_id: TerminalId, cx: &mut App) -> bool {
+@@ -741,11 +731,7 @@ fn begin_terminal_close(terminal_id: TerminalId, cx: &mut App) -> bool {
      })
  }
  
@@ -11249,7 +11238,7 @@ index d84f27c..07d7704 100644
      if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
          store.update(cx, |store, cx| {
              store.complete_intentional_close(terminal_id, succeeded, cx)
-@@ -1016,6 +1005,15 @@ fn restore_project_group_host(
+@@ -1018,6 +1004,15 @@ fn restore_project_group_host(
          .transpose()
  }
  
@@ -11265,7 +11254,7 @@ index d84f27c..07d7704 100644
  /// Opens a remote connection with the workspace's authentication UI.
  fn connect_remote(
      modal_workspace: Entity<Workspace>,
-@@ -1055,6 +1053,12 @@ fn create_worktree_in_workspace(
+@@ -1057,6 +1052,12 @@ fn create_worktree_in_workspace(
      });
  }
  
@@ -11278,7 +11267,7 @@ index d84f27c..07d7704 100644
  /// The sidebar re-derives its entire entry list from scratch on every
  /// change via `update_entries` → `rebuild_contents`. Avoid adding
  /// incremental or inter-event coordination state — if something can
-@@ -1104,7 +1108,7 @@ pub struct Sidebar {
+@@ -1106,7 +1107,7 @@ pub struct Sidebar {
      /// its interaction time.
      draft_kinds: HashMap<ThreadId, DraftKind>,
      view: SidebarView,
@@ -11287,7 +11276,7 @@ index d84f27c..07d7704 100644
      recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
      project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
      project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
-@@ -1127,6 +1131,18 @@ pub struct Sidebar {
+@@ -1129,6 +1130,18 @@ pub struct Sidebar {
      agent_panel_tab_rows: Option<[Entity<ThreadTabsRow>; 3]>,
  }
  
@@ -11306,7 +11295,7 @@ index d84f27c..07d7704 100644
  impl Sidebar {
      fn restore_project_group_host_for_open(
          &self,
-@@ -1707,14 +1723,23 @@ impl Sidebar {
+@@ -1733,14 +1746,23 @@ impl Sidebar {
              return;
          };
          let provisional_key = Some(project_group_key.clone());
@@ -11332,7 +11321,7 @@ index d84f27c..07d7704 100644
                  None,
                  OpenMode::Activate,
                  None,
-@@ -1725,7 +1750,9 @@ impl Sidebar {
+@@ -1751,7 +1773,9 @@ impl Sidebar {
  
          cx.spawn_in(window, async move |_this, cx| {
              let result = task.await;
@@ -11343,7 +11332,7 @@ index d84f27c..07d7704 100644
              let workspace = result?;
              if open_agent_panel {
                  workspace.update_in(cx, |workspace, window, cx| {
-@@ -1844,7 +1871,9 @@ impl Sidebar {
+@@ -1870,7 +1894,9 @@ impl Sidebar {
              .collect::<Vec<_>>();
          // Saved groups must remain reachable even without a live workspace.
          let has_open_projects = groups.iter().any(|group| !group.key.is_empty())
@@ -11354,7 +11343,7 @@ index d84f27c..07d7704 100644
  
          let resolve_agent_icon = |agent_id: &AgentId| -> (IconName, Option<SharedString>) {
              let agent = Agent::from(agent_id.clone());
-@@ -1911,13 +1940,25 @@ impl Sidebar {
+@@ -1937,13 +1963,25 @@ impl Sidebar {
          for (group, terminal_group_host) in groups.iter().zip(&terminal_group_hosts) {
              let group_key = &group.key;
              let group_workspaces = &group.workspaces;
@@ -11387,7 +11376,7 @@ index d84f27c..07d7704 100644
                      .get(folder_paths)
                      .map(|ws| ThreadEntryWorkspace::Open((*ws).clone()))
                      .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
-@@ -1958,7 +1999,7 @@ impl Sidebar {
+@@ -1984,7 +2022,7 @@ impl Sidebar {
                      .chain(terminal_store.entries_for_path(group_key.path_list(), host.as_ref()))
                      .cloned()
                  {
@@ -11396,7 +11385,7 @@ index d84f27c..07d7704 100644
                      push_terminal_metadata(row, workspace);
                  }
                  for ws in group_workspaces {
-@@ -1966,12 +2007,18 @@ impl Sidebar {
+@@ -1992,12 +2030,18 @@ impl Sidebar {
                      if ws_paths.paths().is_empty() {
                          continue;
                      }
@@ -11417,7 +11406,7 @@ index d84f27c..07d7704 100644
                          let workspace = ThreadEntryWorkspace::Closed {
                              folder_paths: linked_paths.clone(),
                              project_group_key: group_key.clone(),
-@@ -1995,19 +2042,33 @@ impl Sidebar {
+@@ -2021,19 +2065,33 @@ impl Sidebar {
                                  || key.path_list() == row.folder_paths())
                      };
                      if !matches_heading(group_key)
@@ -11460,7 +11449,7 @@ index d84f27c..07d7704 100644
                  }
              }
              for workspace in group_workspaces {
-@@ -2050,7 +2111,6 @@ impl Sidebar {
+@@ -2076,7 +2134,6 @@ impl Sidebar {
              let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
              let mut has_running_threads = false;
              let mut waiting_thread_count: usize = 0;
@@ -11468,7 +11457,7 @@ index d84f27c..07d7704 100644
  
              if should_load_threads {
                  let thread_store = ThreadMetadataStore::global(cx);
-@@ -2092,7 +2152,8 @@ impl Sidebar {
+@@ -2118,7 +2175,8 @@ impl Sidebar {
                      if !seen_thread_ids.insert(row.thread_id) {
                          continue;
                      }
@@ -11478,7 +11467,7 @@ index d84f27c..07d7704 100644
                      threads.push(make_thread_entry(row, workspace));
                  }
  
-@@ -2108,7 +2169,8 @@ impl Sidebar {
+@@ -2134,7 +2192,8 @@ impl Sidebar {
                      if !seen_thread_ids.insert(row.thread_id) {
                          continue;
                      }
@@ -11488,7 +11477,7 @@ index d84f27c..07d7704 100644
                      threads.push(make_thread_entry(row, workspace));
                  }
  
-@@ -2124,6 +2186,9 @@ impl Sidebar {
+@@ -2150,6 +2209,9 @@ impl Sidebar {
                  // it under the group whose workspace it actually
                  // belongs to.
                  for ws in group_workspaces {
@@ -11498,7 +11487,7 @@ index d84f27c..07d7704 100644
                      let ws_paths = workspace_path_list(ws, cx);
                      if ws_paths.paths().is_empty() {
                          continue;
-@@ -2304,13 +2369,19 @@ impl Sidebar {
+@@ -2330,13 +2392,19 @@ impl Sidebar {
                  store
                      .entries_for_main_worktree_path(group_key.path_list(), group_host)
                      .any(|metadata| {
@@ -11520,7 +11509,7 @@ index d84f27c..07d7704 100644
                              thread_metadata_would_render_sidebar_row(metadata, &workspace, cx)
                          })
              };
-@@ -2511,8 +2582,7 @@ impl Sidebar {
+@@ -2537,8 +2605,7 @@ impl Sidebar {
  
          if Self::in_agent_panel(cx) {
              multi_workspace.update(cx, |multi_workspace, cx| {
@@ -11530,7 +11519,7 @@ index d84f27c..07d7704 100644
                      multi_workspace.retain_active_workspace(cx);
                  }
              });
-@@ -4203,7 +4273,7 @@ impl Sidebar {
+@@ -4264,7 +4331,7 @@ impl Sidebar {
                  match &thread.workspace {
                      ThreadEntryWorkspace::Open(workspace) => {
                          let workspace = workspace.clone();
@@ -11539,7 +11528,7 @@ index d84f27c..07d7704 100644
                      }
                      ThreadEntryWorkspace::Closed {
                          folder_paths,
-@@ -4215,6 +4285,8 @@ impl Sidebar {
+@@ -4276,6 +4343,8 @@ impl Sidebar {
                              metadata,
                              folder_paths,
                              &project_group_key,
@@ -11548,7 +11537,7 @@ index d84f27c..07d7704 100644
                              window,
                              cx,
                          );
-@@ -4254,13 +4326,19 @@ impl Sidebar {
+@@ -4315,13 +4384,19 @@ impl Sidebar {
          let mut workspaces = Vec::new();
          for store in stores {
              for (registered_window, weak_workspace) in store.read(cx).workspaces_with_windows() {
@@ -11572,7 +11561,7 @@ index d84f27c..07d7704 100644
                  if seen.insert(workspace.entity_id()) {
                      workspaces.push((window, workspace));
                  }
-@@ -4278,6 +4356,11 @@ impl Sidebar {
+@@ -4339,6 +4414,11 @@ impl Sidebar {
              .into_iter()
              .find_map(|(window, workspace)| {
                  let window = window.downcast::<MultiWorkspace>()?;
@@ -11584,7 +11573,7 @@ index d84f27c..07d7704 100644
                  predicate(&workspace, cx).then_some((window, workspace))
              })
      }
-@@ -4296,10 +4379,27 @@ impl Sidebar {
+@@ -4357,10 +4437,27 @@ impl Sidebar {
          })
      }
  
@@ -11612,7 +11601,7 @@ index d84f27c..07d7704 100644
          window: &mut Window,
          cx: &mut App,
      ) {
-@@ -4359,6 +4459,7 @@ impl Sidebar {
+@@ -4420,6 +4517,7 @@ impl Sidebar {
                      workspace.reveal_panel::<AgentPanel>(window, cx);
                  }
              })?;
@@ -11620,7 +11609,7 @@ index d84f27c..07d7704 100644
  
              anyhow::Ok(())
          })
-@@ -4548,6 +4649,7 @@ impl Sidebar {
+@@ -4608,6 +4706,7 @@ impl Sidebar {
          metadata: &ThreadMetadata,
          workspace: &Entity<Workspace>,
          retain: bool,
@@ -11628,7 +11617,7 @@ index d84f27c..07d7704 100644
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> bool {
-@@ -4580,7 +4682,7 @@ impl Sidebar {
+@@ -4640,7 +4739,7 @@ impl Sidebar {
              }
          });
  
@@ -11637,7 +11626,7 @@ index d84f27c..07d7704 100644
  
          self.update_entries(cx);
          true
-@@ -4591,6 +4693,7 @@ impl Sidebar {
+@@ -4651,6 +4750,7 @@ impl Sidebar {
          metadata: ThreadMetadata,
          workspace: Entity<Workspace>,
          target_window: WindowHandle<MultiWorkspace>,
@@ -11645,7 +11634,7 @@ index d84f27c..07d7704 100644
          cx: &mut Context<Self>,
      ) -> bool {
          let target_session_id = metadata.session_id.clone();
-@@ -4600,7 +4703,14 @@ impl Sidebar {
+@@ -4660,7 +4760,14 @@ impl Sidebar {
              .update(cx, |multi_workspace, window, cx| {
                  window.activate_window();
                  multi_workspace.activate(workspace.clone(), None, window, cx);
@@ -11661,7 +11650,7 @@ index d84f27c..07d7704 100644
              })
              .log_err()
              .is_some();
-@@ -4634,6 +4744,7 @@ impl Sidebar {
+@@ -4694,6 +4801,7 @@ impl Sidebar {
          metadata: ThreadMetadata,
          workspace: &Entity<Workspace>,
          retain: bool,
@@ -11669,7 +11658,7 @@ index d84f27c..07d7704 100644
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> bool {
-@@ -4641,7 +4752,14 @@ impl Sidebar {
+@@ -4701,7 +4809,14 @@ impl Sidebar {
              .find_workspace_in_current_window(cx, |candidate, _| candidate == workspace)
              .is_some()
          {
@@ -11685,7 +11674,7 @@ index d84f27c..07d7704 100644
          }
  
          let Some((target_window, workspace)) =
-@@ -4650,7 +4768,7 @@ impl Sidebar {
+@@ -4710,7 +4825,7 @@ impl Sidebar {
              return false;
          };
  
@@ -11694,7 +11683,7 @@ index d84f27c..07d7704 100644
      }
  
      fn open_workspace_and_activate_thread(
-@@ -4658,6 +4776,8 @@ impl Sidebar {
+@@ -4718,6 +4833,8 @@ impl Sidebar {
          metadata: ThreadMetadata,
          folder_paths: PathList,
          project_group_key: &ProjectGroupKey,
@@ -11703,7 +11692,7 @@ index d84f27c..07d7704 100644
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
-@@ -4685,14 +4805,23 @@ impl Sidebar {
+@@ -4745,14 +4862,23 @@ impl Sidebar {
          self.pending_thread_activation = Some(pending_thread_id);
  
          let provisional_key = Some(project_group_key.clone());
@@ -11729,7 +11718,7 @@ index d84f27c..07d7704 100644
                  None,
                  OpenMode::Activate,
                  None,
-@@ -4700,45 +4829,82 @@ impl Sidebar {
+@@ -4760,45 +4886,82 @@ impl Sidebar {
                  cx,
              )
          });
@@ -11841,7 +11830,7 @@ index d84f27c..07d7704 100644
              );
          } else {
              task.detach_and_log_err(cx);
-@@ -4777,48 +4943,99 @@ impl Sidebar {
+@@ -4837,48 +5000,99 @@ impl Sidebar {
          cx: &mut Context<Self>,
      ) {
          let thread_id = metadata.thread_id;
@@ -11963,7 +11952,7 @@ index d84f27c..07d7704 100644
                  let archived_worktrees: Vec<_> = if metadata.archived {
                      store
                          .read_with(&*cx, |store, cx| {
-@@ -4829,18 +5046,27 @@ impl Sidebar {
+@@ -4889,18 +5103,27 @@ impl Sidebar {
                      Vec::new()
                  };
  
@@ -11995,7 +11984,7 @@ index d84f27c..07d7704 100644
                              this.finish_archive_thread_activation(thread_id, activated, window, cx);
                          } else if let Some((target_window, workspace)) =
                              this.find_open_workspace_for_thread(&metadata, cx)
-@@ -4849,57 +5075,51 @@ impl Sidebar {
+@@ -4909,57 +5132,51 @@ impl Sidebar {
                                  metadata,
                                  workspace,
                                  target_window,
@@ -12079,7 +12068,7 @@ index d84f27c..07d7704 100644
                      }
                  }
  
-@@ -4918,41 +5138,66 @@ impl Sidebar {
+@@ -4978,41 +5195,66 @@ impl Sidebar {
                          updated_metadata,
                          new_paths,
                          &key,
@@ -12171,7 +12160,7 @@ index d84f27c..07d7704 100644
      }
  
      fn expand_selected_entry(
-@@ -5142,10 +5387,8 @@ impl Sidebar {
+@@ -5202,10 +5444,8 @@ impl Sidebar {
      ) -> bool {
          match entry {
              ActivatableEntry::Thread { metadata, .. } => {
@@ -12184,7 +12173,7 @@ index d84f27c..07d7704 100644
                  }) else {
                      return false;
                  };
-@@ -5156,7 +5399,7 @@ impl Sidebar {
+@@ -5216,7 +5456,7 @@ impl Sidebar {
                      workspace: workspace.clone(),
                  });
                  self.activate_workspace(&workspace, window, cx);
@@ -12193,7 +12182,7 @@ index d84f27c..07d7704 100644
                  true
              }
              ActivatableEntry::Terminal {
-@@ -5164,7 +5407,7 @@ impl Sidebar {
+@@ -5224,7 +5464,7 @@ impl Sidebar {
                  workspace,
              } => {
                  let Some((metadata, workspace)) =
@@ -12202,7 +12191,7 @@ index d84f27c..07d7704 100644
                  else {
                      return false;
                  };
-@@ -5178,7 +5421,6 @@ impl Sidebar {
+@@ -5238,7 +5478,6 @@ impl Sidebar {
          &self,
          metadata: &TerminalThreadMetadata,
          captured_workspace: &ThreadEntryWorkspace,
@@ -12210,7 +12199,7 @@ index d84f27c..07d7704 100644
          cx: &App,
      ) -> Option<(TerminalThreadMetadata, ThreadEntryWorkspace)> {
          let terminal_id = metadata.terminal_id;
-@@ -5193,12 +5435,8 @@ impl Sidebar {
+@@ -5253,12 +5492,8 @@ impl Sidebar {
                  workspace.project().read(cx).remote_connection_options(cx),
                  metadata.remote_connection.as_ref(),
              ) && workspace.panel::<AgentPanel>(cx).is_some_and(|panel| {
@@ -12225,7 +12214,7 @@ index d84f27c..07d7704 100644
              })
          };
          if let Some(workspace) = self.find_workspace_in_current_window(cx, owns_terminal) {
-@@ -5208,7 +5446,10 @@ impl Sidebar {
+@@ -5268,7 +5503,10 @@ impl Sidebar {
                  .can_access_terminal(saved, cx)
                  .then(|| (saved.clone(), workspace));
          }
@@ -12237,7 +12226,7 @@ index d84f27c..07d7704 100644
              return None;
          }
  
-@@ -5223,7 +5464,11 @@ impl Sidebar {
+@@ -5283,7 +5521,11 @@ impl Sidebar {
                      current == workspace
                          && &workspace_path_list(current, cx) == saved.folder_paths()
                          && same_terminal_remote_connection(
@@ -12250,7 +12239,7 @@ index d84f27c..07d7704 100644
                              saved.remote_connection.as_ref(),
                          )
                  })?;
-@@ -5234,7 +5479,10 @@ impl Sidebar {
+@@ -5294,7 +5536,10 @@ impl Sidebar {
              } => {
                  let multi_workspace = self.multi_workspace.upgrade()?;
                  if folder_paths != saved.folder_paths()
@@ -12262,7 +12251,7 @@ index d84f27c..07d7704 100644
                  {
                      return None;
                  }
-@@ -5450,15 +5698,24 @@ impl Sidebar {
+@@ -5514,15 +5759,24 @@ impl Sidebar {
  
          let host = metadata.remote_connection.clone();
          let provisional_key = Some(project_group_key.clone());
@@ -12290,7 +12279,7 @@ index d84f27c..07d7704 100644
                  None,
                  OpenMode::Activate,
                  None,
-@@ -5469,7 +5726,9 @@ impl Sidebar {
+@@ -5533,7 +5787,9 @@ impl Sidebar {
  
          cx.spawn_in(window, async move |this, cx| {
              let result = open_task.await;
@@ -12301,7 +12290,7 @@ index d84f27c..07d7704 100644
              let workspace = result?;
              this.update_in(cx, |this, window, cx| {
                  this.activate_terminal_in_workspace(&workspace, metadata, false, window, cx);
-@@ -5479,49 +5738,7 @@ impl Sidebar {
+@@ -5543,49 +5799,7 @@ impl Sidebar {
          .detach_and_log_err(cx);
      }
  
@@ -12352,7 +12341,7 @@ index d84f27c..07d7704 100644
      fn path_is_referenced_by_unarchived_threads_for_archive(
          thread_store: &ThreadMetadataStore,
          except_thread_id: Option<ThreadId>,
-@@ -5543,11 +5760,13 @@ impl Sidebar {
+@@ -5607,11 +5821,13 @@ impl Sidebar {
          )
      }
  
@@ -12366,7 +12355,7 @@ index d84f27c..07d7704 100644
      fn count_threads_blocking_worktree_archive(
          &self,
          path_list: &PathList,
-@@ -5569,97 +5788,7 @@ impl Sidebar {
+@@ -5633,97 +5849,7 @@ impl Sidebar {
              .count()
      }
  
@@ -12465,7 +12454,7 @@ index d84f27c..07d7704 100644
      fn archive_root_removal_allowed(
          root: &thread_worktree_archive::RootPlan,
          stage: thread_worktree_archive::RootRemovalStage,
-@@ -5722,6 +5851,7 @@ impl Sidebar {
+@@ -5786,6 +5912,7 @@ impl Sidebar {
          }
      }
  
@@ -12473,7 +12462,7 @@ index d84f27c..07d7704 100644
      fn linked_worktree_workspace_to_remove(
          &self,
          folder_paths: &PathList,
-@@ -5777,6 +5907,7 @@ impl Sidebar {
+@@ -5841,6 +5968,7 @@ impl Sidebar {
          (group_key.path_list() != folder_paths).then_some(workspace)
      }
  
@@ -12481,7 +12470,7 @@ index d84f27c..07d7704 100644
      fn delete_empty_drafts_for_archive_roots(
          &self,
          roots: &[thread_worktree_archive::RootPlan],
-@@ -5790,20 +5921,7 @@ impl Sidebar {
+@@ -5854,20 +5982,7 @@ impl Sidebar {
          );
      }
  
@@ -12503,7 +12492,7 @@ index d84f27c..07d7704 100644
      fn delete_empty_drafts_for_archive_targets<'a>(
          &self,
          targets: impl IntoIterator<Item = (&'a Path, Option<&'a RemoteConnectionOptions>)>,
-@@ -5834,6 +5952,7 @@ impl Sidebar {
+@@ -5898,6 +6013,7 @@ impl Sidebar {
          });
      }
  
@@ -12511,7 +12500,7 @@ index d84f27c..07d7704 100644
      fn thread_blocks_worktree_archive(
          thread: &ThreadMetadata,
          archive_workspaces: &[Entity<Workspace>],
-@@ -5850,78 +5969,6 @@ impl Sidebar {
+@@ -5914,78 +6030,6 @@ impl Sidebar {
          )
      }
  
@@ -12590,7 +12579,7 @@ index d84f27c..07d7704 100644
      fn close_terminal(
          &mut self,
          metadata: &TerminalThreadMetadata,
-@@ -5943,41 +5990,6 @@ impl Sidebar {
+@@ -6007,41 +6051,6 @@ impl Sidebar {
              }
              return;
          }
@@ -12632,7 +12621,7 @@ index d84f27c..07d7704 100644
          let was_active = self.is_active_terminal_entry(metadata.terminal_id, workspace, cx);
          self.finish_close_terminal(metadata, workspace, was_active, window, cx);
      }
-@@ -5992,48 +6004,82 @@ impl Sidebar {
+@@ -6056,48 +6065,82 @@ impl Sidebar {
      ) -> Task<anyhow::Result<Entity<project::Project>>> {
          let multi_workspace = self.multi_workspace.clone();
          let connection_options = metadata.remote_connection.clone();
@@ -12689,7 +12678,7 @@ index d84f27c..07d7704 100644
 -                    true, cx,
 +                    remote,
 +                    app_state.client.clone(),
-+                    app_state.node_runtime.clone(),
++                    app_state.managed_resources.clone(),
 +                    app_state.user_store.clone(),
 +                    app_state.languages.clone(),
 +                    app_state.fs.clone(),
@@ -12701,7 +12690,7 @@ index d84f27c..07d7704 100644
 -                    app_state.user_store.clone(), app_state.languages.clone(), app_state.fs.clone(),
 -                    None, project::LocalProjectFlags::default(), cx,
 +                    app_state.client.clone(),
-+                    app_state.node_runtime.clone(),
++                    app_state.managed_resources.clone(),
 +                    app_state.user_store.clone(),
 +                    app_state.languages.clone(),
 +                    app_state.fs.clone(),
@@ -12731,7 +12720,7 @@ index d84f27c..07d7704 100644
              for path in paths {
                  let load = project.update(cx, |project, cx| {
                      project.find_or_create_worktree(path.as_path(), true, cx)
-@@ -6042,7 +6088,9 @@ impl Sidebar {
+@@ -6106,7 +6149,9 @@ impl Sidebar {
                  // Remote AddWorktree returns before its initial snapshot is
                  // delivered. Use the existing scan barrier before inspecting it.
                  if worktree.read_with(cx, |worktree, _| worktree.is_remote()) {
@@ -12742,7 +12731,7 @@ index d84f27c..07d7704 100644
                  }
                  // The loaded model, rather than a pre-load existence query,
                  // must provide a directory for root-scoped terminal settings.
-@@ -6067,10 +6115,16 @@ impl Sidebar {
+@@ -6131,10 +6176,16 @@ impl Sidebar {
              if !same_terminal_remote_connection(
                  state.project().read(cx).remote_connection_options(cx),
                  metadata.remote_connection.as_ref(),
@@ -12762,7 +12751,7 @@ index d84f27c..07d7704 100644
              {
                  owners.push((window, workspace, panel));
              }
-@@ -6089,9 +6143,10 @@ impl Sidebar {
+@@ -6153,9 +6204,10 @@ impl Sidebar {
          cx: &App,
      ) -> Entity<project::Project> {
          let is_connected = |project: &Entity<project::Project>| {
@@ -12776,7 +12765,7 @@ index d84f27c..07d7704 100644
          };
          if is_connected(preferred)
              || !terminal_remote_route_is_known(metadata.remote_connection.as_ref())
-@@ -6119,7 +6174,9 @@ impl Sidebar {
+@@ -6183,7 +6235,9 @@ impl Sidebar {
      ) -> bool {
          let stores = self.workspace_stores(cx);
          let owners = Self::terminal_owners(metadata, &stores, cx);
@@ -12787,7 +12776,7 @@ index d84f27c..07d7704 100644
          // Only the exact owner handled by the ordinary close path can bypass
          // coordination. Saved paths can classify an entry as closed or point
          // at another workspace even while this window still owns its terminal.
-@@ -6148,9 +6205,10 @@ impl Sidebar {
+@@ -6212,9 +6266,10 @@ impl Sidebar {
              .map(|(_, workspace, _)| workspace.read(cx).project().clone())
              .chain(direct_project)
              .find(|project| {
@@ -12801,7 +12790,7 @@ index d84f27c..07d7704 100644
              })
              .unwrap_or_else(|| workspace.read(cx).project().clone());
          let metadata = metadata.clone();
-@@ -6173,18 +6231,28 @@ impl Sidebar {
+@@ -6237,18 +6292,28 @@ impl Sidebar {
                  if may_exist {
                      cx.update(|cx| {
                          let mut expected = TerminalThreadMetadataStore::try_global(cx)
@@ -12837,7 +12826,7 @@ index d84f27c..07d7704 100644
                              }
                          }
                          anyhow::Ok(())
-@@ -6200,22 +6268,27 @@ impl Sidebar {
+@@ -6264,22 +6329,27 @@ impl Sidebar {
                      // different window. Remove only this terminal's views, not
                      // their workspaces, buffers or worktree directories.
                      for (window, _, panel) in Self::terminal_owners(&metadata, &stores, cx) {
@@ -12873,7 +12862,7 @@ index d84f27c..07d7704 100644
          true
      }
  
-@@ -6227,7 +6300,12 @@ impl Sidebar {
+@@ -6291,7 +6361,12 @@ impl Sidebar {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -12887,7 +12876,7 @@ index d84f27c..07d7704 100644
              return;
          }
          let project = match workspace {
-@@ -6249,13 +6327,24 @@ impl Sidebar {
+@@ -6313,13 +6388,24 @@ impl Sidebar {
              let project = match prepare.await {
                  Ok(project) => project,
                  Err(error) => {
@@ -12915,7 +12904,7 @@ index d84f27c..07d7704 100644
                      return;
                  }
                  // Re-read live state after connection setup: activation may have
-@@ -6283,7 +6372,8 @@ impl Sidebar {
+@@ -6347,7 +6433,8 @@ impl Sidebar {
                  );
              })?;
              anyhow::Ok(())
@@ -12925,7 +12914,7 @@ index d84f27c..07d7704 100644
      }
  
      fn finish_close_terminal_with_project(
-@@ -6319,176 +6409,54 @@ impl Sidebar {
+@@ -6383,176 +6470,54 @@ impl Sidebar {
              .and_then(|position| self.neighboring_activatable_entry(position, cx));
  
          let stores = self.workspace_stores(cx);
@@ -13143,7 +13132,7 @@ index d84f27c..07d7704 100644
                  let is_active =
                      was_active && this.is_active_terminal_entry(terminal_id, &workspace, cx);
                  this.close_terminal_entry(
-@@ -6496,82 +6464,11 @@ impl Sidebar {
+@@ -6560,82 +6525,11 @@ impl Sidebar {
                      &workspace,
                      neighbor.as_ref(),
                      is_active,
@@ -13228,7 +13217,7 @@ index d84f27c..07d7704 100644
          })
          .detach_and_log_err(cx);
      }
-@@ -6584,10 +6481,15 @@ impl Sidebar {
+@@ -6648,10 +6542,15 @@ impl Sidebar {
          self.find_workspace_in_current_window(cx, |workspace, cx| {
              let project = workspace.read(cx).project().read(cx);
              same_terminal_remote_connection(
@@ -13247,7 +13236,7 @@ index d84f27c..07d7704 100644
      }
  
      #[cfg(test)]
-@@ -6610,7 +6512,10 @@ impl Sidebar {
+@@ -6674,7 +6573,10 @@ impl Sidebar {
      }
  
      fn show_terminal_cleanup_skipped(&self, cx: &mut App) {
@@ -13259,7 +13248,7 @@ index d84f27c..07d7704 100644
      }
  
      fn show_worktree_archive_status(&self, message: &'static str, cx: &mut App) {
-@@ -6680,23 +6585,26 @@ impl Sidebar {
+@@ -6744,23 +6646,26 @@ impl Sidebar {
          workspace: &ThreadEntryWorkspace,
          neighbor: Option<&ActivatableEntry>,
          is_active: bool,
@@ -13294,7 +13283,7 @@ index d84f27c..07d7704 100644
  
          if let ThreadEntryWorkspace::Open(workspace) = workspace
              && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
-@@ -6704,7 +6612,7 @@ impl Sidebar {
+@@ -6768,7 +6673,7 @@ impl Sidebar {
              panel.update(cx, |panel, cx| {
                  panel.close_terminal_after_session_kill(
                      terminal_id,
@@ -13303,7 +13292,7 @@ index d84f27c..07d7704 100644
                      window,
                      cx,
                  );
-@@ -6717,7 +6625,7 @@ impl Sidebar {
+@@ -6781,7 +6686,7 @@ impl Sidebar {
                  .as_ref()
                  .is_some_and(|neighbor| self.activate_entry(neighbor, window, cx))
              {
@@ -13312,7 +13301,7 @@ index d84f27c..07d7704 100644
              }
              if defer_draft_activation && let ThreadEntryWorkspace::Open(workspace) = workspace {
                  workspace.update(cx, |workspace, cx| {
-@@ -6731,51 +6639,9 @@ impl Sidebar {
+@@ -6795,51 +6700,9 @@ impl Sidebar {
              self.sync_active_entry_from_active_workspace(cx);
          }
          self.update_entries(cx);
@@ -13365,7 +13354,7 @@ index d84f27c..07d7704 100644
      fn plan_archived_worktree_cleanup(
          &self,
          roots_to_archive: &[thread_worktree_archive::RootPlan],
-@@ -6831,6 +6697,7 @@ impl Sidebar {
+@@ -6895,6 +6758,7 @@ impl Sidebar {
          mixed_workspaces
      }
  
@@ -13373,7 +13362,7 @@ index d84f27c..07d7704 100644
      fn archived_worktree_ids(
          project: &Entity<project::Project>,
          roots_to_archive: &[thread_worktree_archive::RootPlan],
-@@ -6843,152 +6710,6 @@ impl Sidebar {
+@@ -6907,152 +6771,6 @@ impl Sidebar {
              .collect()
      }
  
@@ -13526,7 +13515,7 @@ index d84f27c..07d7704 100644
      fn archive_thread(
          &mut self,
          session_id: &acp::SessionId,
-@@ -6996,47 +6717,7 @@ impl Sidebar {
+@@ -7060,47 +6778,7 @@ impl Sidebar {
          cx: &mut Context<Self>,
      ) {
          let (metadata, thread_entry) = self.thread_to_archive(session_id, cx);
@@ -13575,7 +13564,7 @@ index d84f27c..07d7704 100644
      }
  
      fn thread_to_archive(
-@@ -7061,7 +6742,7 @@ impl Sidebar {
+@@ -7125,7 +6803,7 @@ impl Sidebar {
          (metadata, thread_entry)
      }
  
@@ -13584,7 +13573,7 @@ index d84f27c..07d7704 100644
          &mut self,
          session_id: &acp::SessionId,
          metadata: Option<ThreadMetadata>,
-@@ -7098,24 +6779,6 @@ impl Sidebar {
+@@ -7162,24 +6840,6 @@ impl Sidebar {
                      .map(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)))
              });
  
@@ -13609,7 +13598,7 @@ index d84f27c..07d7704 100644
          let current_pos = self.contents.entries.iter().position(|entry| match entry {
              ListEntry::Thread(thread) => thread_id.map_or_else(
                  || thread.metadata.session_id.as_ref() == Some(session_id),
-@@ -7126,130 +6789,43 @@ impl Sidebar {
+@@ -7190,130 +6850,43 @@ impl Sidebar {
          let neighbor =
              current_pos.and_then(|position| self.neighboring_activatable_entry(position, cx));
  
@@ -13756,7 +13745,7 @@ index d84f27c..07d7704 100644
              });
          }
  
-@@ -7267,10 +6843,9 @@ impl Sidebar {
+@@ -7331,10 +6904,9 @@ impl Sidebar {
              // archived thread from its workspace's panel so that switching
              // to that workspace later doesn't show a stale thread.
              if let Some(folder_paths) = thread_folder_paths {
@@ -13770,7 +13759,7 @@ index d84f27c..07d7704 100644
                      if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                          let panel_shows_archived = panel
                              .read(cx)
-@@ -7297,10 +6872,8 @@ impl Sidebar {
+@@ -7361,10 +6933,8 @@ impl Sidebar {
          // No neighbor or its workspace isn't open — just clear the
          // panel so the group is left empty.
          if let Some(folder_paths) = thread_folder_paths {
@@ -13783,7 +13772,7 @@ index d84f27c..07d7704 100644
              if let Some(workspace) = workspace {
                  if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                      panel.update(cx, |panel, cx| {
-@@ -7311,6 +6884,7 @@ impl Sidebar {
+@@ -7375,6 +6945,7 @@ impl Sidebar {
          }
      }
  
@@ -13791,7 +13780,7 @@ index d84f27c..07d7704 100644
      fn start_archive_worktree_task(
          &self,
          thread_id: ThreadId,
-@@ -7339,7 +6913,9 @@ impl Sidebar {
+@@ -7403,7 +6974,9 @@ impl Sidebar {
                          });
                      });
                      if let ArchiveWorktreeOutcome::Partial { error: Some(error) } = outcome {
@@ -13802,7 +13791,7 @@ index d84f27c..07d7704 100644
                          this.update(cx, |this, cx| {
                              this.show_worktree_archive_status(
                                  "Worktree archive did not finish; recovery checkpoints were kept",
-@@ -7363,6 +6939,7 @@ impl Sidebar {
+@@ -7427,6 +7000,7 @@ impl Sidebar {
          Some((task, cancel_tx))
      }
  
@@ -13810,7 +13799,7 @@ index d84f27c..07d7704 100644
      fn start_detached_archive_worktree_task(
          &self,
          roots: Vec<thread_worktree_archive::RootPlan>,
-@@ -7386,7 +6963,7 @@ impl Sidebar {
+@@ -7450,7 +7024,7 @@ impl Sidebar {
                      this.update(cx, |this, cx| {
                          if !terminal_cleanup {
                              this.show_worktree_archive_status(
@@ -13819,7 +13808,7 @@ index d84f27c..07d7704 100644
                                  cx,
                              );
                          } else if archived == 0 {
-@@ -7419,6 +6996,7 @@ impl Sidebar {
+@@ -7483,6 +7057,7 @@ impl Sidebar {
          .detach();
      }
  
@@ -13827,7 +13816,7 @@ index d84f27c..07d7704 100644
      async fn archive_worktree_roots(
          roots: Vec<thread_worktree_archive::RootPlan>,
          cancel_rx: async_channel::Receiver<()>,
-@@ -7436,11 +7014,24 @@ impl Sidebar {
+@@ -7500,11 +7075,24 @@ impl Sidebar {
              if cancel_rx.is_closed() {
                  return interrupted(archived > 0, None);
              }
@@ -13856,7 +13845,7 @@ index d84f27c..07d7704 100644
  
              if cancel_rx.is_closed() {
                  thread_worktree_archive::rollback_persist(id, &root, cx).await;
-@@ -7451,9 +7042,10 @@ impl Sidebar {
+@@ -7515,9 +7103,10 @@ impl Sidebar {
              let cancel_removal = cancel_rx.clone();
              let can_remove = move |root: &thread_worktree_archive::RootPlan, stage, cx: &App| {
                  !cancel_removal.is_closed()
@@ -13868,7 +13857,7 @@ index d84f27c..07d7704 100644
                  Ok(true) => archived += 1,
                  Ok(false) => {
                      thread_worktree_archive::rollback_persist(id, &root, cx).await;
-@@ -7681,7 +7273,10 @@ impl Sidebar {
+@@ -7745,7 +7334,10 @@ impl Sidebar {
                      }))
                  }
                  ListEntry::Terminal(terminal) => {
@@ -13880,7 +13869,7 @@ index d84f27c..07d7704 100644
                          return None;
                      }
                      let timestamp: SharedString =
-@@ -7755,7 +7350,9 @@ impl Sidebar {
+@@ -7819,7 +7411,9 @@ impl Sidebar {
                          workspace: workspace.clone(),
                      });
                      self.update_entries(cx);
@@ -13891,7 +13880,7 @@ index d84f27c..07d7704 100644
                  }
              }
              ThreadSwitcherSelection::Terminal {
-@@ -7804,7 +7401,7 @@ impl Sidebar {
+@@ -7868,7 +7462,7 @@ impl Sidebar {
                  });
                  self.update_entries(cx);
                  self.dismiss_thread_switcher(cx);
@@ -13900,7 +13889,7 @@ index d84f27c..07d7704 100644
              }
              ThreadSwitcherSelection::Thread {
                  metadata,
-@@ -7820,6 +7417,8 @@ impl Sidebar {
+@@ -7884,6 +7478,8 @@ impl Sidebar {
                      metadata.clone(),
                      folder_paths.clone(),
                      project_group_key,
@@ -13909,7 +13898,7 @@ index d84f27c..07d7704 100644
                      window,
                      cx,
                  );
-@@ -7917,6 +7516,7 @@ impl Sidebar {
+@@ -7981,6 +7577,7 @@ impl Sidebar {
                                      original_ws,
                                      metadata,
                                      false,
@@ -13917,7 +13906,7 @@ index d84f27c..07d7704 100644
                                      window,
                                      cx,
                                  );
-@@ -8210,7 +7810,14 @@ impl Sidebar {
+@@ -8274,7 +7871,14 @@ impl Sidebar {
                      this.selection = None;
                      match &thread_workspace {
                          ThreadEntryWorkspace::Open(workspace) => {
@@ -13933,7 +13922,7 @@ index d84f27c..07d7704 100644
                          }
                          ThreadEntryWorkspace::Closed {
                              folder_paths,
-@@ -8220,6 +7827,8 @@ impl Sidebar {
+@@ -8284,6 +7888,8 @@ impl Sidebar {
                                  metadata.clone(),
                                  folder_paths.clone(),
                                  project_group_key,
@@ -13942,7 +13931,7 @@ index d84f27c..07d7704 100644
                                  window,
                                  cx,
                              );
-@@ -8506,9 +8115,11 @@ impl Sidebar {
+@@ -8570,9 +8176,11 @@ impl Sidebar {
                  });
                  if let Some(metadata) = forget {
                      menu.entry("Forget Terminal Record…", None, move |window, cx| {
@@ -13957,7 +13946,7 @@ index d84f27c..07d7704 100644
                      })
                  } else {
                      menu
-@@ -8735,64 +8346,6 @@ impl Sidebar {
+@@ -8799,64 +8407,6 @@ impl Sidebar {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -14022,7 +14011,7 @@ index d84f27c..07d7704 100644
          let was_active = self
              .active_entry
              .as_ref()
-@@ -8809,90 +8362,7 @@ impl Sidebar {
+@@ -8873,90 +8423,7 @@ impl Sidebar {
              })
              .and_then(|position| self.neighboring_activatable_entry(position, cx));
  
@@ -14114,7 +14103,7 @@ index d84f27c..07d7704 100644
  
          let removed_from_panel = if let ThreadEntryWorkspace::Open(workspace) = workspace {
              workspace.update(cx, |workspace, cx| {
-@@ -8919,16 +8389,6 @@ impl Sidebar {
+@@ -8983,16 +8450,6 @@ impl Sidebar {
              });
          }
  
@@ -14131,7 +14120,7 @@ index d84f27c..07d7704 100644
          if was_active {
              self.active_entry = None;
              if !activate_panel_draft {
-@@ -9206,7 +8666,9 @@ impl Sidebar {
+@@ -9270,7 +8727,9 @@ impl Sidebar {
              .filter_map(|(ix, entry)| match entry {
                  ListEntry::Thread(_) => Some(ix),
                  ListEntry::Terminal(terminal)
@@ -14142,7 +14131,7 @@ index d84f27c..07d7704 100644
                  {
                      Some(ix)
                  }
-@@ -9243,7 +8705,7 @@ impl Sidebar {
+@@ -9307,7 +8766,7 @@ impl Sidebar {
                  match &thread.workspace {
                      ThreadEntryWorkspace::Open(workspace) => {
                          let workspace = workspace.clone();
@@ -14151,7 +14140,7 @@ index d84f27c..07d7704 100644
                      }
                      ThreadEntryWorkspace::Closed {
                          folder_paths,
-@@ -9255,6 +8717,8 @@ impl Sidebar {
+@@ -9319,6 +8778,8 @@ impl Sidebar {
                              metadata,
                              folder_paths,
                              &project_group_key,
@@ -14160,7 +14149,7 @@ index d84f27c..07d7704 100644
                              window,
                              cx,
                          );
-@@ -9739,15 +9203,25 @@ impl Sidebar {
+@@ -9803,15 +9264,25 @@ impl Sidebar {
                      this.open_thread_from_archive(thread.clone(), window, cx);
                  }
                  ThreadsArchiveViewEvent::CancelRestore { thread_id } => {
@@ -14193,7 +14182,7 @@ index d84f27c..07d7704 100644
                      }
                  }
                  ThreadsArchiveViewEvent::Import => {
-@@ -10127,7 +9601,11 @@ impl Render for Sidebar {
+@@ -10206,7 +9677,11 @@ impl Render for Sidebar {
                                  .id("terminal-metadata-load-error")
                                  .p_2()
                                  .flex_shrink_0()
@@ -14207,7 +14196,7 @@ index d84f27c..07d7704 100644
                      })
                      .map(|this| {
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
-index 9e78dc2..c1f39f9 100644
+index 816373e..8de4c42 100644
 --- a/crates/sidebar/src/sidebar_tests.rs
 +++ b/crates/sidebar/src/sidebar_tests.rs
 @@ -12,7 +12,7 @@ use agent_ui::{
@@ -14219,7 +14208,7 @@ index 9e78dc2..c1f39f9 100644
  };
  use chrono::DateTime;
  use fs::{FakeFs, Fs};
-@@ -1203,7 +1203,7 @@ fn seed_thread_metadata(metadata: ThreadMetadata, cx: &mut TestAppContext) {
+@@ -1202,7 +1202,7 @@ fn seed_thread_metadata(metadata: ThreadMetadata, cx: &mut TestAppContext) {
  /// same `RemoteConnectionIdentity`, matching how Zed treats multiple
  /// projects on the same SSH host.
  async fn start_remote_project(
@@ -14228,7 +14217,7 @@ index 9e78dc2..c1f39f9 100644
      worktree_path: &Path,
      app_state: &Arc<workspace::AppState>,
      reuse_opts: Option<&remote::RemoteConnectionOptions>,
-@@ -1214,9 +1214,90 @@ async fn start_remote_project(
+@@ -1213,9 +1213,90 @@ async fn start_remote_project(
      Entity<remote_server::HeadlessProject>,
      remote::RemoteConnectionOptions,
  ) {
@@ -14291,7 +14280,7 @@ index 9e78dc2..c1f39f9 100644
 +        project::Project::remote(
 +            remote_client,
 +            project_client,
-+            node_runtime::NodeRuntime::unavailable(),
++            app_state.managed_resources.clone(),
 +            user_store,
 +            app_state.languages.clone(),
 +            app_state.fs.clone(),
@@ -14322,7 +14311,7 @@ index 9e78dc2..c1f39f9 100644
      let (opts, server_session) = match reuse_opts {
          Some(existing) => {
              let (session, _) = remote::RemoteClient::fake_server_with_opts(existing, cx, server_cx);
-@@ -1227,6 +1308,14 @@ async fn start_remote_project(
+@@ -1226,6 +1307,14 @@ async fn start_remote_project(
              (opts, session)
          }
      };
@@ -14337,7 +14326,7 @@ index 9e78dc2..c1f39f9 100644
  
      server_cx.update(remote_server::HeadlessProject::init);
      let server_executor = server_cx.executor();
-@@ -1247,35 +1336,7 @@ async fn start_remote_project(
+@@ -1249,35 +1338,7 @@ async fn start_remote_project(
          )
      });
  
@@ -14352,7 +14341,7 @@ index 9e78dc2..c1f39f9 100644
 -        project::Project::remote(
 -            remote_client,
 -            project_client,
--            node_runtime::NodeRuntime::unavailable(),
+-            app_state.managed_resources.clone(),
 -            user_store,
 -            app_state.languages.clone(),
 -            app_state.fs.clone(),
@@ -14374,7 +14363,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  fn save_thread_metadata(
-@@ -1958,15 +2019,19 @@ async fn test_restored_width_preserves_legacy_resizes(cx: &mut TestAppContext) {
+@@ -2061,15 +2122,19 @@ async fn test_restored_width_preserves_legacy_resizes(cx: &mut TestAppContext) {
  #[gpui::test]
  async fn test_sidebar_width_minimum_is_independent_of_layout_opt_ins(cx: &mut TestAppContext) {
      let project = init_test_project("/my-project", cx).await;
@@ -14397,7 +14386,7 @@ index 9e78dc2..c1f39f9 100644
              });
          });
          cx.run_until_parked();
-@@ -2399,7 +2464,8 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
+@@ -2502,7 +2567,8 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
              thread("b-newest"),
          ];
  
@@ -14407,7 +14396,7 @@ index 9e78dc2..c1f39f9 100644
              Some(ActivatableEntry::Thread { metadata, .. }) => metadata.session_id,
              _ => None,
          };
-@@ -3720,9 +3786,7 @@ async fn test_agent_panel_terminals_appear_in_sidebar_and_search(cx: &mut TestAp
+@@ -3822,9 +3888,7 @@ async fn test_agent_panel_terminals_appear_in_sidebar_and_search(cx: &mut TestAp
  }
  
  #[gpui::test]
@@ -14418,7 +14407,7 @@ index 9e78dc2..c1f39f9 100644
      let project = init_test_project_with_agent_panel("/my-project", cx).await;
      let fake_shpool = project.update(cx, |project, _cx| project.enable_fake_shpool(&[]));
      let (multi_workspace, visual_context) =
-@@ -4003,7 +4067,9 @@ async fn test_sidebar_close_restored_unavailable_terminal_preserves_session_meta
+@@ -4105,7 +4169,9 @@ async fn test_sidebar_close_restored_unavailable_terminal_preserves_session_meta
  async fn test_delayed_terminal_close_does_not_reopen_detached_neighbor(cx: &mut TestAppContext) {
      let project = init_test_project_with_agent_panel("/closing-project", cx).await;
      let fs = project.read_with(cx, |project, _| project.fs().clone());
@@ -14429,7 +14418,7 @@ index 9e78dc2..c1f39f9 100644
      let neighbor_project = project::Project::test(fs, ["/neighbor-project".as_ref()], cx).await;
      let fake = project.update(cx, |project, _| project.enable_fake_shpool(&[]));
      let (multi_workspace, cx) =
-@@ -4018,10 +4084,14 @@ async fn test_delayed_terminal_close_does_not_reopen_detached_neighbor(cx: &mut
+@@ -4120,10 +4186,14 @@ async fn test_delayed_terminal_close_does_not_reopen_detached_neighbor(cx: &mut
      });
      let neighbor_panel = add_agent_panel(&neighbor_workspace, cx);
      let neighbor_id = neighbor_panel.update_in(cx, |panel, window, cx| {
@@ -14446,7 +14435,7 @@ index 9e78dc2..c1f39f9 100644
      });
      let session = closing_id.session_name();
      fake.add_session(&session);
-@@ -4039,20 +4109,34 @@ async fn test_delayed_terminal_close_does_not_reopen_detached_neighbor(cx: &mut
+@@ -4141,20 +4211,34 @@ async fn test_delayed_terminal_close_does_not_reopen_detached_neighbor(cx: &mut
      close_terminal_from_sidebar(&sidebar, closing_id, cx);
      cx.run_until_parked();
      assert_eq!(fake.kill_history(), vec![session.clone()]);
@@ -14487,7 +14476,7 @@ index 9e78dc2..c1f39f9 100644
      });
  }
  
-@@ -4312,6 +4396,36 @@ async fn test_agent_panel_terminal_shows_project_and_linked_worktree(cx: &mut Te
+@@ -4412,6 +4496,36 @@ async fn test_agent_panel_terminal_shows_project_and_linked_worktree(cx: &mut Te
      );
  }
  
@@ -14524,7 +14513,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_closing_terminal_on_archived_linked_worktree_removes_workspace(
      cx: &mut TestAppContext,
-@@ -4352,7 +4466,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4452,7 +4566,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
          "/worktrees/project/feature-a/project",
          serde_json::json!({
              ".git": "gitdir: /project/.git/worktrees/feature-a",
@@ -14533,7 +14522,7 @@ index 9e78dc2..c1f39f9 100644
          }),
      )
      .await;
-@@ -4479,50 +4593,11 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4579,50 +4693,11 @@ async fn assert_closing_terminal_removes_archived_workspace(
  
      source.close(&sidebar, &worktree_panel, terminal_id, cx);
      cx.run_until_parked();
@@ -14587,7 +14576,7 @@ index 9e78dc2..c1f39f9 100644
      assert!(fake.has_session(&session_name));
      cx.update(|_, cx| {
          assert!(
-@@ -4543,7 +4618,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4643,7 +4718,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
      assert!(
          fs.is_dir(Path::new("/worktrees/project/feature-a/project"))
              .await,
@@ -14596,7 +14585,7 @@ index 9e78dc2..c1f39f9 100644
      );
  
      fake.state.lock().kill_error = None;
-@@ -4593,7 +4668,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4693,7 +4768,7 @@ async fn assert_closing_terminal_removes_archived_workspace(
      assert!(
          fs.is_dir(Path::new("/worktrees/project/feature-a/project"))
              .await,
@@ -14605,7 +14594,7 @@ index 9e78dc2..c1f39f9 100644
      );
      cx.update(|_, cx| {
          assert!(
-@@ -4682,7 +4757,8 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4782,7 +4857,8 @@ async fn assert_closing_terminal_removes_archived_workspace(
              panel.insert_test_terminal("Dev Server", true, window, cx)
          })
          .unwrap();
@@ -14615,7 +14604,7 @@ index 9e78dc2..c1f39f9 100644
      cx.run_until_parked();
      let neighbor_id = sidebar.read_with(cx, |sidebar, cx| {
          let position = sidebar
-@@ -4714,9 +4790,11 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4814,9 +4890,11 @@ async fn assert_closing_terminal_removes_archived_workspace(
          Some(other_main_terminal)
      );
      source.close(&sidebar, &worktree_panel, terminal_id, cx);
@@ -14630,7 +14619,7 @@ index 9e78dc2..c1f39f9 100644
  
      let terminal_metadata_deleted = cx.update(|_, cx| {
          TerminalThreadMetadataStore::global(cx)
-@@ -4728,48 +4806,61 @@ async fn assert_closing_terminal_removes_archived_workspace(
+@@ -4828,48 +4906,61 @@ async fn assert_closing_terminal_removes_archived_workspace(
          terminal_metadata_deleted,
          "terminal metadata should be deleted after close"
      );
@@ -14716,7 +14705,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -4869,6 +4960,9 @@ async fn assert_closing_terminal_deletes_empty_draft(
+@@ -4969,6 +5060,9 @@ async fn assert_closing_terminal_deletes_empty_draft(
              panel.insert_test_terminal("Dev Server", true, window, cx)
          })
          .expect("test terminal should be inserted");
@@ -14726,7 +14715,7 @@ index 9e78dc2..c1f39f9 100644
      let item = cx.new(|cx| TestItem::new(cx).with_dirty(true));
      worktree_workspace.update_in(cx, |workspace, window, cx| {
          workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
-@@ -4889,43 +4983,40 @@ async fn assert_closing_terminal_deletes_empty_draft(
+@@ -4989,43 +5083,40 @@ async fn assert_closing_terminal_deletes_empty_draft(
      });
      source.close(&sidebar, &worktree_panel, terminal_id, cx);
      cx.run_until_parked();
@@ -14789,7 +14778,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert!(
          fs.is_dir(Path::new("/external-worktree")).await,
-@@ -5158,7 +5249,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
+@@ -5073,7 +5164,7 @@ async fn assert_closing_terminal_keeps_live_draft(
          "/worktrees/project/feature-a/project",
          serde_json::json!({
              ".git": "gitdir: /project/.git/worktrees/feature-a",
@@ -14798,7 +14787,16 @@ index 9e78dc2..c1f39f9 100644
          }),
      )
      .await;
-@@ -5275,9 +5366,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
+@@ -5258,7 +5349,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
+         "/worktrees/project/feature-a/project",
+         serde_json::json!({
+             ".git": "gitdir: /project/.git/worktrees/feature-a",
+-            "src": {},
++            "src": { "main.rs": "retained draft edits" },
+         }),
+     )
+     .await;
+@@ -5375,9 +5466,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
          sidebar.selection = Some(first_draft_index);
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -14809,7 +14807,7 @@ index 9e78dc2..c1f39f9 100644
  
      let first_draft_metadata_deleted = cx.update(|_, cx| {
          ThreadMetadataStore::global(cx)
-@@ -5297,7 +5386,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
+@@ -5397,7 +5486,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
      });
      assert!(
          second_draft_metadata_kept,
@@ -14818,7 +14816,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert!(
          multi_workspace
-@@ -5330,9 +5419,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
+@@ -5430,9 +5519,7 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
          sidebar.selection = Some(second_draft_index);
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -14829,7 +14827,7 @@ index 9e78dc2..c1f39f9 100644
  
      let second_draft_metadata_deleted = cx.update(|_, cx| {
          ThreadMetadataStore::global(cx)
-@@ -5349,14 +5436,17 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
+@@ -5449,14 +5536,17 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
              .read_with(cx, |multi_workspace, cx| {
                  multi_workspace.workspace_for_paths(&worktree_folder_paths, None, cx)
              })
@@ -14854,7 +14852,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -5383,7 +5473,7 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
+@@ -5483,7 +5573,7 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
          "/worktrees/project/feature-a/project",
          serde_json::json!({
              ".git": "gitdir: /project/.git/worktrees/feature-a",
@@ -14863,7 +14861,7 @@ index 9e78dc2..c1f39f9 100644
          }),
      )
      .await;
-@@ -5482,9 +5572,7 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
+@@ -5582,9 +5672,7 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
          sidebar.selection = Some(draft_index);
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -14874,7 +14872,7 @@ index 9e78dc2..c1f39f9 100644
  
      let draft_metadata_deleted = cx.update(|_, cx| {
          ThreadMetadataStore::global(cx)
-@@ -5502,7 +5590,7 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
+@@ -5602,7 +5690,7 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
                  multi_workspace.workspace_for_paths(&worktree_folder_paths, None, cx)
              })
              .is_none(),
@@ -14883,7 +14881,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert_eq!(
          multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace
-@@ -5511,11 +5599,14 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
+@@ -5611,11 +5699,14 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
          1,
          "discarding a closed linked worktree draft should leave only the main workspace"
      );
@@ -14903,7 +14901,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -5531,7 +5622,9 @@ async fn test_forget_legacy_terminal_record_does_not_stop_a_session(cx: &mut Tes
+@@ -5631,7 +5722,9 @@ async fn test_forget_legacy_terminal_record_does_not_stop_a_session(cx: &mut Tes
          title: "Legacy".into(),
          custom_title: None,
          created_at: Utc::now(),
@@ -14914,7 +14912,7 @@ index 9e78dc2..c1f39f9 100644
          remote_connection: None,
          working_directory: None,
          shpool_context: None,
-@@ -5548,7 +5641,12 @@ async fn test_forget_legacy_terminal_record_does_not_stop_a_session(cx: &mut Tes
+@@ -5648,7 +5741,12 @@ async fn test_forget_legacy_terminal_record_does_not_stop_a_session(cx: &mut Tes
      cx.simulate_prompt_answer("Cancel");
      cx.run_until_parked();
      cx.update(|_, cx| {
@@ -14928,7 +14926,7 @@ index 9e78dc2..c1f39f9 100644
      });
  
      sidebar.update_in(cx, |sidebar, window, cx| {
-@@ -5557,7 +5655,12 @@ async fn test_forget_legacy_terminal_record_does_not_stop_a_session(cx: &mut Tes
+@@ -5657,7 +5755,12 @@ async fn test_forget_legacy_terminal_record_does_not_stop_a_session(cx: &mut Tes
      cx.simulate_prompt_answer("Forget");
      cx.run_until_parked();
      cx.update(|_, cx| {
@@ -14942,7 +14940,7 @@ index 9e78dc2..c1f39f9 100644
      });
      assert!(fake.kill_history().is_empty());
      assert!(fake.has_session(&session));
-@@ -6337,7 +6440,7 @@ async fn assert_archiving_closed_terminal_worktree(
+@@ -6301,7 +6404,7 @@ async fn test_thread_switcher_opens_closed_linked_worktree_thread_in_its_worktre
          "/worktrees/project/feature-a/project",
          serde_json::json!({
              ".git": "gitdir: /project/.git/worktrees/feature-a",
@@ -14951,7 +14949,16 @@ index 9e78dc2..c1f39f9 100644
          }),
      )
      .await;
-@@ -6367,18 +6470,20 @@ async fn assert_archiving_closed_terminal_worktree(
+@@ -6437,7 +6540,7 @@ async fn assert_archiving_closed_terminal_worktree(
+         "/worktrees/project/feature-a/project",
+         serde_json::json!({
+             ".git": "gitdir: /project/.git/worktrees/feature-a",
+-            "src": {},
++            "src": { "main.rs": "edits beside saved terminal" },
+         }),
+     )
+     .await;
+@@ -6467,18 +6570,20 @@ async fn assert_archiving_closed_terminal_worktree(
          .update(cx, |project, cx| project.git_scans_complete(cx))
          .await;
  
@@ -14982,7 +14989,7 @@ index 9e78dc2..c1f39f9 100644
      let worktree_folder_paths =
          PathList::new(&[PathBuf::from("/worktrees/project/feature-a/project")]);
      let metadata = TerminalThreadMetadata {
-@@ -6477,15 +6582,87 @@ async fn assert_archiving_closed_terminal_worktree(
+@@ -6577,15 +6682,87 @@ async fn assert_archiving_closed_terminal_worktree(
      sidebar.update_in(cx, |sidebar, _window, _cx| {
          sidebar.selection = Some(terminal_index);
      });
@@ -15071,7 +15078,7 @@ index 9e78dc2..c1f39f9 100644
          let is_job_pending = |description: &str, cx: &gpui::VisualTestContext| {
              repo.read_with(cx, |repo, _| {
                  let jobs = repo.job_debug_queue().to_debug_value();
-@@ -6496,7 +6673,7 @@ async fn assert_archiving_closed_terminal_worktree(
+@@ -6596,7 +6773,7 @@ async fn assert_archiving_closed_terminal_worktree(
              })
          };
          cx.run_until_parked();
@@ -15080,7 +15087,7 @@ index 9e78dc2..c1f39f9 100644
          assert!(is_job_pending("edit_ref", cx));
          let (release_remove, remove_gate_rx) = async_channel::bounded::<()>(1);
          let remove_gate = repo.update(cx, |repo, _| {
-@@ -6508,6 +6685,7 @@ async fn assert_archiving_closed_terminal_worktree(
+@@ -6608,6 +6785,7 @@ async fn assert_archiving_closed_terminal_worktree(
          ref_gate.await.unwrap();
          cx.run_until_parked();
          assert!(is_job_pending("remove_worktree", cx));
@@ -15088,7 +15095,7 @@ index 9e78dc2..c1f39f9 100644
  
          cx.update(|_, cx| {
              TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
-@@ -6519,53 +6697,15 @@ async fn assert_archiving_closed_terminal_worktree(
+@@ -6619,53 +6797,15 @@ async fn assert_archiving_closed_terminal_worktree(
          remove_gate.await.unwrap();
          cx.run_until_parked();
          assert!(read_archive(cx).await.unwrap().is_empty());
@@ -15150,7 +15157,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -6600,13 +6740,26 @@ async fn test_thread_archive_rechecks_owners_before_queued_removal(cx: &mut Test
+@@ -6700,13 +6840,26 @@ async fn test_thread_archive_rechecks_owners_before_queued_removal(cx: &mut Test
      assert_interrupted_worktree_archive(SecondRootArchiveFailure::QueuedOwner, cx).await;
  }
  
@@ -15177,7 +15184,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  async fn assert_interrupted_worktree_archive(
-@@ -6641,9 +6794,17 @@ async fn assert_interrupted_worktree_archive(
+@@ -6741,9 +6894,17 @@ async fn assert_interrupted_worktree_archive(
      }
      let archived_file = "archived.txt";
      let archived_contents = "edits in the archived checkout";
@@ -15198,7 +15205,7 @@ index 9e78dc2..c1f39f9 100644
      }
      app.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
      let project =
-@@ -6657,8 +6818,13 @@ async fn assert_interrupted_worktree_archive(
+@@ -6757,8 +6918,13 @@ async fn assert_interrupted_worktree_archive(
      let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
      let mut plans = roots.map(|root| {
          sidebar.read_with(cx, |_, cx| {
@@ -15214,7 +15221,7 @@ index 9e78dc2..c1f39f9 100644
          })
      });
      match failure {
-@@ -6666,7 +6832,8 @@ async fn assert_interrupted_worktree_archive(
+@@ -6766,7 +6932,8 @@ async fn assert_interrupted_worktree_archive(
              repo_paths[1].join(".git/worktrees/feature"),
              "Git metadata cleanup failed".into(),
          ),
@@ -15224,7 +15231,7 @@ index 9e78dc2..c1f39f9 100644
              roots[1],
              ".git",
              "worktree directory removal failed".into(),
-@@ -6674,7 +6841,9 @@ async fn assert_interrupted_worktree_archive(
+@@ -6774,7 +6941,9 @@ async fn assert_interrupted_worktree_archive(
          SecondRootArchiveFailure::BeforeDeletion => {
              plans[1].recorded_created_at += Duration::from_secs(1);
          }
@@ -15235,7 +15242,7 @@ index 9e78dc2..c1f39f9 100644
      }
      let session_id = "two-worktree-archive";
      save_thread_metadata_with_main_paths(
-@@ -6692,8 +6861,11 @@ async fn assert_interrupted_worktree_archive(
+@@ -6792,8 +6961,11 @@ async fn assert_interrupted_worktree_archive(
      });
      let hold_second_ref = matches!(
          failure,
@@ -15249,7 +15256,7 @@ index 9e78dc2..c1f39f9 100644
          let repo = project.read_with(cx, |project, cx| {
              project
                  .repositories(cx)
-@@ -6723,8 +6895,21 @@ async fn assert_interrupted_worktree_archive(
+@@ -6823,8 +6995,21 @@ async fn assert_interrupted_worktree_archive(
      };
      cx.run_until_parked();
      if let Some((repo, release, job)) = hold_second_ref {
@@ -15272,7 +15279,7 @@ index 9e78dc2..c1f39f9 100644
          if matches!(failure, SecondRootArchiveFailure::Cancellation) {
              let pending = store.read_with(cx, |store, _| {
                  store.cancel_pending_archive(thread_id).unwrap()
-@@ -6735,36 +6920,48 @@ async fn assert_interrupted_worktree_archive(
+@@ -6835,36 +7020,48 @@ async fn assert_interrupted_worktree_archive(
          } else {
              let (release_remove, gate) = async_channel::bounded::<()>(1);
              let removal_blocker = repo.update(cx, |repo, _| {
@@ -15346,7 +15353,7 @@ index 9e78dc2..c1f39f9 100644
              release_remove.send(()).await.unwrap();
              removal_blocker.await.unwrap();
          }
-@@ -6776,7 +6973,11 @@ async fn assert_interrupted_worktree_archive(
+@@ -6876,7 +7073,11 @@ async fn assert_interrupted_worktree_archive(
          "the thread must remain recoverable from the archive",
      );
      let second_deleted = matches!(failure, SecondRootArchiveFailure::GitCleanup);
@@ -15359,7 +15366,7 @@ index 9e78dc2..c1f39f9 100644
      let second_checkpoint_kept = second_deleted || second_partial;
      assert!(!fs.is_dir(roots[0]).await);
      assert_eq!(fs.is_dir(roots[1]).await, !second_deleted);
-@@ -6788,6 +6989,15 @@ async fn assert_interrupted_worktree_archive(
+@@ -6888,6 +7089,15 @@ async fn assert_interrupted_worktree_archive(
              project.has_worktree_at_or_below(roots[1], |_| false, cx)
          }));
      }
@@ -15375,7 +15382,7 @@ index 9e78dc2..c1f39f9 100644
      for (index, root) in roots.into_iter().enumerate() {
          let row = rows.iter().find(|row| row.worktree_path.as_path() == root);
          assert_eq!(row.is_some(), index == 0 || second_checkpoint_kept);
-@@ -6796,11 +7006,46 @@ async fn assert_interrupted_worktree_archive(
+@@ -6896,11 +7106,46 @@ async fn assert_interrupted_worktree_archive(
                  let name = format!("refs/archived-worktrees/{}", row.id);
                  assert_eq!(state.refs.get(&name), Some(&row.unstaged_commit_hash));
              } else {
@@ -15423,7 +15430,7 @@ index 9e78dc2..c1f39f9 100644
      if second_deleted {
          assert!(!project.read_with(cx, |project, cx| {
              project.has_worktree_at_or_below(roots[1], |_| false, cx)
-@@ -6809,30 +7054,6 @@ async fn assert_interrupted_worktree_archive(
+@@ -6909,30 +7154,6 @@ async fn assert_interrupted_worktree_archive(
              .into_iter()
              .find(|row| row.worktree_path.as_path() == roots[1])
              .unwrap();
@@ -15454,7 +15461,7 @@ index 9e78dc2..c1f39f9 100644
          let entry = repo_paths[1].join(".git/worktrees/feature");
          let gitdir = fs.load(&entry.join("gitdir")).await.unwrap();
          let stale_sha = "1111111111111111111111111111111111111111";
-@@ -6840,8 +7061,11 @@ async fn assert_interrupted_worktree_archive(
+@@ -6940,8 +7161,11 @@ async fn assert_interrupted_worktree_archive(
          fs.insert_file(entry.join("HEAD"), stale_sha.as_bytes().to_vec())
              .await;
          let occupied = roots[1].with_file_name("second-restored");
@@ -15468,7 +15475,7 @@ index 9e78dc2..c1f39f9 100644
          let result = restore(row, cx).await;
          let restored_path = result.expect("stale registration should use a replacement path");
          assert_eq!(restored_path, roots[1].with_file_name("second-restored-2"));
-@@ -6854,13 +7078,1002 @@ async fn assert_interrupted_worktree_archive(
+@@ -6954,13 +7178,1002 @@ async fn assert_interrupted_worktree_archive(
          assert_ne!(restored_entry, entry.as_path());
          assert!(fs.is_dir(restored_entry).await);
          assert!(!fs.is_dir(roots[1]).await);
@@ -16472,7 +16479,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -6885,7 +8098,7 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
+@@ -6985,7 +8198,7 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
          "/worktrees/project/feature-a/project",
          serde_json::json!({
              ".git": "gitdir: /project/.git/worktrees/feature-a",
@@ -16481,7 +16488,7 @@ index 9e78dc2..c1f39f9 100644
          }),
      )
      .await;
-@@ -7007,30 +8220,27 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
+@@ -7107,30 +8320,27 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
          Arc::make_mut(thread).status = previous_status;
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -16529,7 +16536,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert!(
          multi_workspace
-@@ -7038,7 +8248,7 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
+@@ -7138,7 +8348,7 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
                  multi_workspace.workspace_for_paths(&worktree_folder_paths, None, cx)
              })
              .is_none(),
@@ -16538,7 +16545,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert_eq!(
          multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace
-@@ -7047,11 +8257,39 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
+@@ -7147,11 +8357,39 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
          1,
          "archiving a closed linked worktree thread should leave only the main workspace"
      );
@@ -16583,7 +16590,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -7098,12 +8336,11 @@ async fn test_archive_thread_with_deleted_closed_linked_worktree(cx: &mut TestAp
+@@ -7198,12 +8436,11 @@ async fn test_archive_thread_with_deleted_closed_linked_worktree(cx: &mut TestAp
              .expect("worktree thread should be visible in sidebar");
          assert!(
              matches!(thread.workspace, ThreadEntryWorkspace::Closed { .. }),
@@ -16598,7 +16605,7 @@ index 9e78dc2..c1f39f9 100644
      sidebar.update_in(cx, |sidebar, window, cx| {
          sidebar.archive_thread(&worktree_session_id, window, cx);
      });
-@@ -7212,9 +8449,7 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
+@@ -7312,9 +8549,7 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
          sidebar.selection = Some(thread_index);
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -16609,7 +16616,7 @@ index 9e78dc2..c1f39f9 100644
  
      let thread_archived = cx.update(|_, cx| {
          ThreadMetadataStore::global(cx)
-@@ -7222,20 +8457,16 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
+@@ -7322,20 +8557,16 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
              .entry_by_session(&worktree_session_id)
              .map(|thread| thread.archived)
      });
@@ -16635,7 +16642,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert!(
          multi_workspace
-@@ -7243,7 +8474,7 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
+@@ -7343,7 +8574,7 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
                  multi_workspace.workspace_for_paths(&worktree_folder_paths, None, cx)
              })
              .is_none(),
@@ -16644,7 +16651,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert!(
          fs.is_dir(Path::new("/external-worktree")).await,
-@@ -7360,7 +8591,10 @@ async fn test_close_terminal_entry_on_closed_workspace_kills_session_and_deletes
+@@ -7460,7 +8691,10 @@ async fn test_close_terminal_entry_on_closed_workspace_kills_session_and_deletes
  ) {
      let main_project = init_test_project_with_agent_panel("/main-project", cx).await;
      let context_fs = main_project.read_with(cx, |project, _| project.fs().clone());
@@ -16656,7 +16663,7 @@ index 9e78dc2..c1f39f9 100644
      let fake = main_project.update(cx, |p, _| p.enable_fake_shpool(&[]));
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
-@@ -7391,8 +8625,7 @@ async fn test_close_terminal_entry_on_closed_workspace_kills_session_and_deletes
+@@ -7491,8 +8725,7 @@ async fn test_close_terminal_entry_on_closed_workspace_kills_session_and_deletes
              store.save(metadata.clone(), cx);
          });
      });
@@ -16666,7 +16673,7 @@ index 9e78dc2..c1f39f9 100644
      save_thread_metadata_with_main_paths(
          "blocking-thread",
          "Blocking Thread",
-@@ -7452,7 +8685,10 @@ async fn test_successful_delayed_terminal_kill_deletes_metadata_after_sidebar_is
+@@ -7552,7 +8785,10 @@ async fn test_successful_delayed_terminal_kill_deletes_metadata_after_sidebar_is
  ) {
      let main_project = init_test_project_with_agent_panel("/main-project", cx).await;
      let context_fs = main_project.read_with(cx, |project, _| project.fs().clone());
@@ -16678,7 +16685,7 @@ index 9e78dc2..c1f39f9 100644
      let fake = main_project.update(cx, |p, _| p.enable_fake_shpool(&[]));
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
-@@ -7484,8 +8720,7 @@ async fn test_successful_delayed_terminal_kill_deletes_metadata_after_sidebar_is
+@@ -7584,8 +8820,7 @@ async fn test_successful_delayed_terminal_kill_deletes_metadata_after_sidebar_is
              store.save(metadata.clone(), cx);
          });
      });
@@ -16688,7 +16695,7 @@ index 9e78dc2..c1f39f9 100644
      save_thread_metadata_with_main_paths(
          "blocking-thread",
          "Blocking Thread",
-@@ -7522,7 +8757,11 @@ async fn test_successful_delayed_terminal_kill_deletes_metadata_after_sidebar_is
+@@ -7622,7 +8857,11 @@ async fn test_successful_delayed_terminal_kill_deletes_metadata_after_sidebar_is
      });
      cx.run_until_parked();
      cx.update(|_, cx| {
@@ -16701,7 +16708,7 @@ index 9e78dc2..c1f39f9 100644
      });
      drop(sidebar);
      drop(multi_workspace);
-@@ -7552,9 +8791,13 @@ async fn test_timed_out_terminal_close_keeps_metadata_and_allows_retry(cx: &mut
+@@ -7652,9 +8891,13 @@ async fn test_timed_out_terminal_close_keeps_metadata_and_allows_retry(cx: &mut
      cx.executor().allow_parking();
      let project = init_test_project_with_agent_panel("/main-project", cx).await;
      let context_fs = project.read_with(cx, |project, _| project.fs().clone());
@@ -16717,7 +16724,7 @@ index 9e78dc2..c1f39f9 100644
      let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
      let terminal_id = TerminalId::new();
      let session_name = terminal_id.session_name();
-@@ -7564,25 +8807,45 @@ async fn test_timed_out_terminal_close_keeps_metadata_and_allows_retry(cx: &mut
+@@ -7664,25 +8907,45 @@ async fn test_timed_out_terminal_close_keeps_metadata_and_allows_retry(cx: &mut
      let closed_paths = PathList::new(&[PathBuf::from("/worktrees/feature-a")]);
      let metadata = TerminalThreadMetadata {
          shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
@@ -16772,7 +16779,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.executor().advance_clock(Duration::from_secs(18));
      cx.run_until_parked();
-@@ -7596,7 +8859,10 @@ async fn test_timed_out_terminal_close_keeps_metadata_and_allows_retry(cx: &mut
+@@ -7696,7 +8959,10 @@ async fn test_timed_out_terminal_close_keeps_metadata_and_allows_retry(cx: &mut
      assert!(fake.has_session(&session_name));
      cx.executor().advance_clock(Duration::from_secs(60));
      cx.run_until_parked();
@@ -16784,7 +16791,7 @@ index 9e78dc2..c1f39f9 100644
      fake.state.lock().kill_delay = None;
      close_terminal_from_sidebar(&sidebar, terminal_id, cx);
      cx.run_until_parked();
-@@ -7617,7 +8883,10 @@ async fn test_failed_close_terminal_entry_retains_metadata_until_session_kill_su
+@@ -7717,7 +8983,10 @@ async fn test_failed_close_terminal_entry_retains_metadata_until_session_kill_su
  ) {
      let main_project = init_test_project_with_agent_panel("/main-project", cx).await;
      let context_fs = main_project.read_with(cx, |project, _| project.fs().clone());
@@ -16796,7 +16803,7 @@ index 9e78dc2..c1f39f9 100644
      let fake = main_project.update(cx, |p, _| p.enable_fake_shpool(&[]));
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
-@@ -7649,8 +8918,7 @@ async fn test_failed_close_terminal_entry_retains_metadata_until_session_kill_su
+@@ -7749,8 +9018,7 @@ async fn test_failed_close_terminal_entry_retains_metadata_until_session_kill_su
              store.save(metadata.clone(), cx);
          });
      });
@@ -16806,7 +16813,7 @@ index 9e78dc2..c1f39f9 100644
      save_thread_metadata_with_main_paths(
          "blocking-thread",
          "Blocking Thread",
-@@ -7727,13 +8995,20 @@ async fn test_failed_close_terminal_entry_retains_metadata_until_session_kill_su
+@@ -7827,13 +9095,20 @@ async fn test_failed_close_terminal_entry_retains_metadata_until_session_kill_su
  }
  
  #[gpui::test]
@@ -16831,7 +16838,7 @@ index 9e78dc2..c1f39f9 100644
      let sidebar = setup_sidebar(&multi_workspace, cx);
      let id = TerminalId::new();
      let name = id.session_name();
-@@ -7741,28 +9016,44 @@ async fn test_closed_terminal_uses_saved_root_order_and_not_unrelated_same_host_
+@@ -7841,28 +9116,44 @@ async fn test_closed_terminal_uses_saved_root_order_and_not_unrelated_same_host_
      let created = Rc::new(RefCell::new(Vec::<Entity<project::Project>>::new()));
      let created_observer = created.clone();
      let fake_observer = target.clone();
@@ -16893,7 +16900,7 @@ index 9e78dc2..c1f39f9 100644
      cx.run_until_parked();
      assert!(wrong.kill_history().is_empty());
      assert_eq!(target.kill_history(), vec![name.clone()]);
-@@ -7770,10 +9061,25 @@ async fn test_closed_terminal_uses_saved_root_order_and_not_unrelated_same_host_
+@@ -7870,10 +9161,25 @@ async fn test_closed_terminal_uses_saved_root_order_and_not_unrelated_same_host_
      assert_eq!(created.borrow().len(), 1);
      let model = created.borrow()[0].clone();
      let actual = model.read_with(cx, |project, cx| {
@@ -16922,7 +16929,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -7783,22 +9089,35 @@ async fn test_unavailable_saved_root_keeps_terminal_metadata_and_session(cx: &mu
+@@ -7883,22 +9189,35 @@ async fn test_unavailable_saved_root_keeps_terminal_metadata_and_session(cx: &mu
      let name = id.session_name();
      let fake = project.update(cx, |project, _| project.enable_fake_shpool(&[]));
      fake.add_session(&name);
@@ -16968,7 +16975,7 @@ index 9e78dc2..c1f39f9 100644
      cx.run_until_parked();
      assert!(fake.kill_history().is_empty());
      assert!(fake.has_session(&name));
-@@ -7809,18 +9128,86 @@ async fn test_unavailable_saved_root_keeps_terminal_metadata_and_session(cx: &mu
+@@ -7909,18 +9228,86 @@ async fn test_unavailable_saved_root_keeps_terminal_metadata_and_session(cx: &mu
      });
  }
  
@@ -17059,7 +17066,7 @@ index 9e78dc2..c1f39f9 100644
      let terminal_id = TerminalId::new();
      let session_name = terminal_id.session_name();
      fake.add_session(&session_name);
-@@ -7829,14 +9216,19 @@ async fn test_saved_terminal_checks_every_root_and_allows_retry(cx: &mut TestApp
+@@ -7929,14 +9316,19 @@ async fn test_saved_terminal_checks_every_root_and_allows_retry(cx: &mut TestApp
          PathBuf::from("/missing-second"),
      ]);
      let metadata = TerminalThreadMetadata {
@@ -17084,7 +17091,7 @@ index 9e78dc2..c1f39f9 100644
      let entry_workspace = ThreadEntryWorkspace::Closed {
          folder_paths: paths.clone(),
          project_group_key: ProjectGroupKey::new(None, paths.clone()),
-@@ -7845,30 +9237,49 @@ async fn test_saved_terminal_checks_every_root_and_allows_retry(cx: &mut TestApp
+@@ -7945,30 +9337,49 @@ async fn test_saved_terminal_checks_every_root_and_allows_retry(cx: &mut TestApp
          sidebar.close_terminal(&metadata, &entry_workspace, window, cx);
      });
      cx.run_until_parked();
@@ -17142,7 +17149,7 @@ index 9e78dc2..c1f39f9 100644
      sidebar.update_in(cx, |sidebar, window, cx| {
          sidebar.close_terminal(&metadata, &entry_workspace, window, cx);
      });
-@@ -7897,7 +9308,9 @@ async fn test_concurrent_legacy_restores_reserve_one_original_client_across_proj
+@@ -7997,7 +9408,9 @@ async fn test_concurrent_legacy_restores_reserve_one_original_client_across_proj
      let session_name = terminal_id.session_name();
      let first_fake = first_project.update(cx, |project, _| project.enable_fake_shpool(&[]));
      let second_fake = second_project.update(cx, |project, _| project.enable_fake_shpool(&[]));
@@ -17153,7 +17160,7 @@ index 9e78dc2..c1f39f9 100644
      {
          let mut state = first_fake.state.lock();
          state.program = "/client-a/shpool".into();
-@@ -7908,48 +9321,83 @@ async fn test_concurrent_legacy_restores_reserve_one_original_client_across_proj
+@@ -8008,48 +9421,83 @@ async fn test_concurrent_legacy_restores_reserve_one_original_client_across_proj
          state.program = "/client-b/shpool".into();
          state.probe_delay = Some(Duration::from_secs(2));
      }
@@ -17256,7 +17263,7 @@ index 9e78dc2..c1f39f9 100644
      assert!(second_project.read_with(cx, |project, _| {
          project.persistent_terminal_context(&session_name).is_none()
      }));
-@@ -7957,8 +9405,17 @@ async fn test_concurrent_legacy_restores_reserve_one_original_client_across_proj
+@@ -8057,8 +9505,17 @@ async fn test_concurrent_legacy_restores_reserve_one_original_client_across_proj
      assert!(second_fake.kill_history().is_empty());
      assert!(first_fake.has_session(&session_name));
      assert!(second_fake.has_session(&session_name));
@@ -17276,7 +17283,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -7971,44 +9428,69 @@ async fn test_terminal_close_preserves_conflicting_live_daemon_owners(cx: &mut T
+@@ -8071,44 +9528,69 @@ async fn test_terminal_close_preserves_conflicting_live_daemon_owners(cx: &mut T
      let first_fake = first_project.update(cx, |project, _| project.enable_fake_shpool(&[]));
      let second_fake = second_project.update(cx, |project, _| project.enable_fake_shpool(&[]));
      second_fake.state.lock().socket = "/tmp/preexisting-other-daemon.socket".into();
@@ -17366,7 +17373,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.run_until_parked();
      assert!(first_fake.kill_history().is_empty());
-@@ -8020,13 +9502,23 @@ async fn test_terminal_close_preserves_conflicting_live_daemon_owners(cx: &mut T
+@@ -8120,13 +9602,23 @@ async fn test_terminal_close_preserves_conflicting_live_daemon_owners(cx: &mut T
      }
      cx.update(|_, cx| {
          let store = TerminalThreadMetadataStore::global(cx);
@@ -17395,7 +17402,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -8043,34 +9535,48 @@ async fn test_terminal_close_uses_a_connected_project_on_the_same_host(
+@@ -8143,34 +9635,48 @@ async fn test_terminal_close_uses_a_connected_project_on_the_same_host(
          state
      });
      let server_fs = FakeFs::new(server_cx.executor());
@@ -17459,7 +17466,7 @@ index 9e78dc2..c1f39f9 100644
      let live_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
          multi_workspace.retain_active_workspace(cx);
          multi_workspace.test_add_workspace(live_project.clone(), window, cx)
-@@ -8081,28 +9587,53 @@ async fn test_terminal_close_uses_a_connected_project_on_the_same_host(
+@@ -8181,28 +9687,53 @@ async fn test_terminal_close_uses_a_connected_project_on_the_same_host(
      // The owner stays disconnected while another workspace has a live
      // connection to the same host.
      assert!(owner_project.read_with(cx, |project, cx| {
@@ -17524,7 +17531,7 @@ index 9e78dc2..c1f39f9 100644
          });
          cx.run_until_parked();
          assert!(owner_panel.read_with(cx, |panel, _| panel.has_terminal(terminal_id)));
-@@ -8116,8 +9647,10 @@ async fn test_terminal_close_uses_a_connected_project_on_the_same_host(
+@@ -8216,8 +9747,10 @@ async fn test_terminal_close_uses_a_connected_project_on_the_same_host(
              sidebar.close_terminal(&metadata, &entry_workspace, window, cx);
          });
          cx.run_until_parked();
@@ -17537,7 +17544,7 @@ index 9e78dc2..c1f39f9 100644
          assert!(owner_fake.has_session(&session_name));
          assert_eq!(live_fake.kill_history().last(), Some(&session_name));
          assert!(!live_fake.has_session(&session_name));
-@@ -8137,9 +9670,8 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
+@@ -8237,9 +9770,8 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
      let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
@@ -17549,7 +17556,7 @@ index 9e78dc2..c1f39f9 100644
      let non_owner_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
          multi_workspace.retain_active_workspace(cx);
          multi_workspace.test_add_workspace(project.clone(), window, cx)
-@@ -8152,18 +9684,33 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
+@@ -8252,18 +9784,33 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
              fake.state.lock().probe_delay = pending.then_some(Duration::from_secs(1));
              let metadata = TerminalThreadMetadata {
                  shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
@@ -17591,7 +17598,7 @@ index 9e78dc2..c1f39f9 100644
              if !pending {
                  assert!(panel.read_with(cx, |panel, _| panel.has_terminal(terminal_id)));
              }
-@@ -8182,13 +9729,25 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
+@@ -8282,13 +9829,25 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
              });
              cx.run_until_parked();
              if pending {
@@ -17621,7 +17628,7 @@ index 9e78dc2..c1f39f9 100644
              assert!(!fake.has_session(&session_name));
              assert!(!panel.read_with(cx, |panel, _| {
                  panel.has_terminal(terminal_id) || panel.is_terminal_spawn_pending(terminal_id)
-@@ -8196,7 +9755,11 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
+@@ -8296,7 +9855,11 @@ async fn test_terminal_close_coordinates_sole_same_window_owner(cx: &mut TestApp
              multi_workspace.read_with(cx, |multi_workspace, _| {
                  assert_eq!(multi_workspace.workspace(), &non_owner_workspace);
                  assert_eq!(multi_workspace.workspaces().count(), 2);
@@ -17634,7 +17641,7 @@ index 9e78dc2..c1f39f9 100644
              });
              cx.update(|_, cx| {
                  let store = TerminalThreadMetadataStore::global(cx);
-@@ -8214,77 +9777,160 @@ async fn test_terminal_close_coordinates_live_owners_in_all_windows(cx: &mut Tes
+@@ -8314,77 +9877,160 @@ async fn test_terminal_close_coordinates_live_owners_in_all_windows(cx: &mut Tes
      let session_name = terminal_id.session_name();
      let fake = project.update(cx, |project, _| project.enable_fake_shpool(&[]));
      fake.add_session(&session_name);
@@ -17830,7 +17837,7 @@ index 9e78dc2..c1f39f9 100644
      cx.run_until_parked();
      assert!(first.read_with(cx, |panel, _| panel.has_terminal(terminal_id)));
      let second_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-@@ -8293,34 +9939,67 @@ async fn test_terminal_close_coordinates_same_window_live_and_pending_owners(cx:
+@@ -8393,34 +10039,67 @@ async fn test_terminal_close_coordinates_same_window_live_and_pending_owners(cx:
      });
      let second = add_agent_panel(&second_workspace, cx);
      fake.state.lock().probe_delay = Some(Duration::from_secs(1));
@@ -17909,7 +17916,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.update(|_, cx| {
          let store = TerminalThreadMetadataStore::global(cx);
-@@ -8337,13 +10016,15 @@ async fn test_terminal_close_waits_for_pending_owner_in_another_window(cx: &mut
+@@ -8437,13 +10116,15 @@ async fn test_terminal_close_waits_for_pending_owner_in_another_window(cx: &mut
      let fake = project.update(cx, |project, _| project.enable_fake_shpool(&[]));
      fake.add_session(&session_name);
      fake.state.lock().probe_delay = Some(Duration::from_secs(1));
@@ -17927,7 +17934,7 @@ index 9e78dc2..c1f39f9 100644
          MultiWorkspace::new(workspace, window, cx)
      });
      let target_multi_workspace = target_window_handle.root(cx).unwrap();
-@@ -8353,30 +10034,61 @@ async fn test_terminal_close_waits_for_pending_owner_in_another_window(cx: &mut
+@@ -8453,30 +10134,61 @@ async fn test_terminal_close_waits_for_pending_owner_in_another_window(cx: &mut
      let (_, panel) = setup_sidebar_with_agent_panel(&target_multi_workspace, &mut target_context);
      let metadata = TerminalThreadMetadata {
          shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
@@ -18004,7 +18011,7 @@ index 9e78dc2..c1f39f9 100644
      cx.update(|cx| {
          let store = TerminalThreadMetadataStore::global(cx);
          assert!(store.read(cx).entry(terminal_id).is_none());
-@@ -8398,55 +10110,97 @@ async fn test_close_local_saved_terminal_from_remote_workspace_without_opening_w
+@@ -8498,55 +10210,97 @@ async fn test_close_local_saved_terminal_from_remote_workspace_without_opening_w
          state
      });
      let server_fs = FakeFs::new(server_cx.executor());
@@ -18129,7 +18136,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -8458,24 +10212,36 @@ async fn test_close_remote_saved_terminal_connects_without_opening_workspace(
+@@ -8558,24 +10312,36 @@ async fn test_close_remote_saved_terminal_connects_without_opening_workspace(
      cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
      server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
      let server_fs = FakeFs::new(server_cx.executor());
@@ -18154,10 +18161,10 @@ index 9e78dc2..c1f39f9 100644
 +    let _headless = server_cx.new(|cx| {
 +        remote_server::HeadlessProject::new(
 +            remote_server::HeadlessAppState {
-+                session: server_session,
++                session: server_session.clone(),
 +                fs: server_fs,
 +                http_client: Arc::new(http_client::BlockedHttpClient),
-+                node_runtime: node_runtime::NodeRuntime::unavailable(),
++                managed_resources: remote_server::HeadlessProject::create_managed_resources(server_session, cx),
 +                languages: Arc::new(language::LanguageRegistry::new(server_executor.clone())),
 +                extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
 +                startup_time: std::time::Instant::now(),
@@ -18179,7 +18186,7 @@ index 9e78dc2..c1f39f9 100644
      let id = TerminalId::new();
      let name = id.session_name();
      let fake = project::FakeShpoolStore::with_sessions([name.clone()]);
-@@ -8483,36 +10249,68 @@ async fn test_close_remote_saved_terminal_connects_without_opening_workspace(
+@@ -8583,36 +10349,68 @@ async fn test_close_remote_saved_terminal_connects_without_opening_workspace(
      let created_observer = created.clone();
      let fake_observer = fake.clone();
      let expected = options.clone();
@@ -18267,7 +18274,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -8577,7 +10375,11 @@ async fn test_close_terminal_entry_without_matching_project_retains_metadata(
+@@ -8677,7 +10475,11 @@ async fn test_close_terminal_entry_without_matching_project_retains_metadata(
                  .is_some(),
              "unavailable saved host must retain terminal metadata"
          );
@@ -18280,7 +18287,7 @@ index 9e78dc2..c1f39f9 100644
      });
  }
  
-@@ -10238,6 +12040,74 @@ async fn test_rename_selected_thread_action_renames_terminal(cx: &mut TestAppCon
+@@ -10531,6 +12333,74 @@ async fn test_rename_selected_thread_action_renames_terminal(cx: &mut TestAppCon
      );
  }
  
@@ -18355,7 +18362,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
      let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
-@@ -10287,7 +12157,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
+@@ -10580,7 +12450,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
              .expect("session_id_a should exist in metadata store")
      });
      sidebar.update_in(cx, |sidebar, window, cx| {
@@ -18364,7 +18371,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.run_until_parked();
  
-@@ -10335,7 +12205,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
+@@ -10628,7 +12498,7 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
              .expect("session_id_b should exist in metadata store")
      });
      sidebar.update_in(cx, |sidebar, window, cx| {
@@ -18373,7 +18380,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.run_until_parked();
  
-@@ -12562,8 +14432,8 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
+@@ -12850,8 +14720,8 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
  async fn test_activate_archived_thread_with_saved_paths_activates_matching_workspace(
      cx: &mut TestAppContext,
  ) {
@@ -18384,7 +18391,7 @@ index 9e78dc2..c1f39f9 100644
      init_test(cx);
      let fs = FakeFs::new(cx.executor());
      fs.insert_tree("/project-a", serde_json::json!({ "src": {} }))
-@@ -12581,14 +14451,27 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
+@@ -12869,14 +14739,27 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
      let sidebar = setup_sidebar(&multi_workspace, cx);
  
      let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -18416,7 +18423,7 @@ index 9e78dc2..c1f39f9 100644
  
      // Ensure workspace A is active.
      multi_workspace.update_in(cx, |mw, window, cx| {
-@@ -12601,28 +14484,8 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
+@@ -12889,28 +14772,8 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
          workspace_a
      );
  
@@ -18446,7 +18453,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.run_until_parked();
  
-@@ -12633,12 +14496,217 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
+@@ -12921,12 +14784,217 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
      );
  }
  
@@ -18666,7 +18673,7 @@ index 9e78dc2..c1f39f9 100644
      init_test(cx);
      let fs = FakeFs::new(cx.executor());
      fs.insert_tree("/project-a", serde_json::json!({ "src": {} }))
-@@ -12672,27 +14740,25 @@ async fn test_activate_archived_thread_cwd_fallback_with_matching_workspace(
+@@ -12960,27 +15028,25 @@ async fn test_activate_archived_thread_cwd_fallback_with_matching_workspace(
          workspace_a
      );
  
@@ -18712,7 +18719,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.run_until_parked();
  
-@@ -12769,6 +14835,85 @@ async fn test_activate_archived_thread_no_paths_no_cwd_uses_active_workspace(
+@@ -13057,6 +15123,85 @@ async fn test_activate_archived_thread_no_paths_no_cwd_uses_active_workspace(
      );
  }
  
@@ -18798,7 +18805,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut TestAppContext) {
      // Thread has saved metadata pointing to a path with no open workspace.
-@@ -12791,7 +14936,20 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut
+@@ -13079,7 +15224,20 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut
      // Save a thread with path_list pointing to project-b – which has no
      // open workspace.
      let path_list_b = PathList::new(&[std::path::PathBuf::from("/project-b")]);
@@ -18820,7 +18827,7 @@ index 9e78dc2..c1f39f9 100644
  
      assert_eq!(
          multi_workspace.read_with(cx, |mw, _| mw.workspaces().count()),
-@@ -12800,23 +14958,7 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut
+@@ -13088,23 +15246,7 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut
      );
  
      sidebar.update_in(cx, |sidebar, window, cx| {
@@ -18845,7 +18852,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.run_until_parked();
  
-@@ -12827,6 +14969,61 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut
+@@ -13115,6 +15257,61 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut
      );
  }
  
@@ -18907,7 +18914,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &mut TestAppContext) {
      init_test(cx);
-@@ -12842,17 +15039,29 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
+@@ -13130,17 +15327,29 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
      let multi_workspace_a =
          cx.add_window(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
      let multi_workspace_a_entity = multi_workspace_a.root(cx).unwrap();
@@ -18918,7 +18925,7 @@ index 9e78dc2..c1f39f9 100644
 +    let project_b = cx.update(|cx| {
 +        project::Project::local(
 +            app_state.client.clone(),
-+            app_state.node_runtime.clone(),
++            app_state.managed_resources.clone(),
 +            app_state.user_store.clone(),
 +            app_state.languages.clone(),
 +            fs.clone(),
@@ -18947,7 +18954,7 @@ index 9e78dc2..c1f39f9 100644
      let multi_workspace_b = cx.add_window(|window, cx| {
          let workspace = cx.new(|cx| Workspace::new(None, project_b, app_state, window, cx));
          MultiWorkspace::new(workspace, window, cx)
-@@ -12867,27 +15076,25 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
+@@ -13155,27 +15364,25 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
      let sidebar = setup_sidebar(&multi_workspace_a_entity, cx_a);
  
      let session_id = acp::SessionId::new(Arc::from("archived-cross-window"));
@@ -18992,7 +18999,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx_a.run_until_parked();
  
-@@ -12934,17 +15141,29 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window_with_t
+@@ -13222,17 +15429,29 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window_with_t
      let multi_workspace_a =
          cx.add_window(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
      let multi_workspace_a_entity = multi_workspace_a.root(cx).unwrap();
@@ -19003,7 +19010,7 @@ index 9e78dc2..c1f39f9 100644
 +    let project_b = cx.update(|cx| {
 +        project::Project::local(
 +            app_state.client.clone(),
-+            app_state.node_runtime.clone(),
++            app_state.managed_resources.clone(),
 +            app_state.user_store.clone(),
 +            app_state.languages.clone(),
 +            fs.clone(),
@@ -19032,7 +19039,7 @@ index 9e78dc2..c1f39f9 100644
      let multi_workspace_b = cx.add_window(|window, cx| {
          let workspace = cx.new(|cx| Workspace::new(None, project_b, app_state, window, cx));
          MultiWorkspace::new(workspace, window, cx)
-@@ -13261,10 +15480,6 @@ async fn test_archive_thread_uses_next_threads_own_workspace(cx: &mut TestAppCon
+@@ -13548,10 +15767,6 @@ async fn test_archive_thread_uses_next_threads_own_workspace(cx: &mut TestAppCon
  
  #[gpui::test]
  async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppContext) {
@@ -19043,7 +19050,7 @@ index 9e78dc2..c1f39f9 100644
      init_test(cx);
      let fs = FakeFs::new(cx.executor());
  
-@@ -13288,7 +15503,7 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
+@@ -13575,7 +15790,7 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
          "/worktrees/project/feature-a/project",
          serde_json::json!({
              ".git": "gitdir: /project/.git/worktrees/feature-a",
@@ -19052,7 +19059,7 @@ index 9e78dc2..c1f39f9 100644
          }),
      )
      .await;
-@@ -13335,7 +15550,7 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
+@@ -13622,7 +15837,7 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
      let sidebar = setup_sidebar(&multi_workspace, cx);
      let main_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
  
@@ -19061,7 +19068,7 @@ index 9e78dc2..c1f39f9 100644
          mw.test_add_workspace(worktree_project.clone(), window, cx)
      });
  
-@@ -13410,34 +15625,26 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
+@@ -13697,34 +15912,26 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
          sidebar.archive_thread(&wt_thread_id, window, cx);
      });
  
@@ -19111,7 +19118,7 @@ index 9e78dc2..c1f39f9 100644
  
      // The main thread should still be visible.
      let entries = visible_entries_as_strings(&sidebar, cx);
-@@ -13450,27 +15657,24 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
+@@ -13737,27 +15944,24 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
          "archived worktree thread should not be visible: {entries:?}"
      );
  
@@ -19155,7 +19162,7 @@ index 9e78dc2..c1f39f9 100644
      );
  }
  
-@@ -13517,6 +15721,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -13804,6 +16008,7 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          },
      )
      .await;
@@ -19163,7 +19170,7 @@ index 9e78dc2..c1f39f9 100644
      cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
      let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
-@@ -13534,8 +15739,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -13821,8 +16026,8 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
      });
@@ -19174,7 +19181,7 @@ index 9e78dc2..c1f39f9 100644
          .await
          .unwrap()
          .unwrap();
-@@ -13556,11 +15761,12 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -13843,11 +16048,12 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-a"),
                      restored_path: None,
@@ -19190,7 +19197,7 @@ index 9e78dc2..c1f39f9 100644
                  },
                  None,
                  &mut cx,
-@@ -13586,6 +15792,16 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
+@@ -13873,6 +16079,16 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
          Some("moved-sha"),
          "the moved branch ref should not be modified by the restore"
      );
@@ -19207,7 +19214,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -13630,6 +15846,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -13917,6 +16133,7 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
          },
      )
      .await;
@@ -19215,7 +19222,7 @@ index 9e78dc2..c1f39f9 100644
      cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
      let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
-@@ -13647,8 +15864,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -13934,8 +16151,8 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
      });
@@ -19226,7 +19233,7 @@ index 9e78dc2..c1f39f9 100644
          .await
          .unwrap()
          .unwrap();
-@@ -13664,11 +15881,12 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -13951,11 +16168,12 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-b"),
                      restored_path: None,
@@ -19242,7 +19249,7 @@ index 9e78dc2..c1f39f9 100644
                  },
                  None,
                  &mut cx,
-@@ -13682,6 +15900,16 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
+@@ -13969,6 +16187,16 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
          "restore should succeed when branch has not moved: {:?}",
          result.err()
      );
@@ -19259,7 +19266,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -13727,6 +15955,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -14014,6 +16242,7 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
          },
      )
      .await;
@@ -19267,7 +19274,7 @@ index 9e78dc2..c1f39f9 100644
      cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
      let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
-@@ -13744,8 +15973,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -14031,8 +16260,8 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
      let wt_repo = worktree_project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
      });
@@ -19278,7 +19285,7 @@ index 9e78dc2..c1f39f9 100644
          .await
          .unwrap()
          .unwrap();
-@@ -13764,11 +15993,12 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
+@@ -14051,11 +16280,12 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
                      id: 1,
                      worktree_path: PathBuf::from("/wt-feature-d"),
                      restored_path: None,
@@ -19294,7 +19301,7 @@ index 9e78dc2..c1f39f9 100644
                  },
                  None,
                  &mut cx,
-@@ -13792,10 +16022,12 @@ async fn remove_test_checkout_for_restore(
+@@ -14079,10 +16309,12 @@ async fn remove_test_checkout_for_restore(
      let repo = project.read_with(cx, |project, cx| {
          project.repositories(cx).values().next().unwrap().clone()
      });
@@ -19311,7 +19318,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -13948,9 +16180,6 @@ async fn test_restore_worktree_thread_uses_main_repo_project_group_key(cx: &mut
+@@ -14235,9 +16467,6 @@ async fn test_restore_worktree_thread_uses_main_repo_project_group_key(cx: &mut
  async fn test_archive_last_worktree_thread_not_blocked_by_remote_thread_at_same_path(
      cx: &mut TestAppContext,
  ) {
@@ -19321,7 +19328,7 @@ index 9e78dc2..c1f39f9 100644
      init_test(cx);
      let fs = FakeFs::new(cx.executor());
  
-@@ -14088,15 +16317,20 @@ async fn test_archive_last_worktree_thread_not_blocked_by_remote_thread_at_same_
+@@ -14375,15 +16604,20 @@ async fn test_archive_last_worktree_thread_not_blocked_by_remote_thread_at_same_
  
      cx.run_until_parked();
  
@@ -19348,7 +19355,7 @@ index 9e78dc2..c1f39f9 100644
  
      let entries = visible_entries_as_strings(&sidebar, cx);
      assert!(
-@@ -15923,8 +18157,12 @@ async fn test_archive_last_thread_on_linked_worktree_does_not_create_new_thread_
+@@ -16368,8 +18602,12 @@ async fn test_archive_last_thread_on_linked_worktree_does_not_create_new_thread_
          "archived thread should be hidden, got: {entries_after:?}"
      );
  
@@ -19363,7 +19370,7 @@ index 9e78dc2..c1f39f9 100644
      assert!(
          !entries_after.iter().any(|s| s.contains("{wt-ochre-drift}")),
          "no entry should reference the archived worktree, got: {entries_after:?}"
-@@ -15943,9 +18181,7 @@ async fn test_archive_last_thread_on_linked_worktree_does_not_create_new_thread_
+@@ -16388,9 +18626,7 @@ async fn test_archive_last_thread_on_linked_worktree_does_not_create_new_thread_
  async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_leaves_group_empty(
      cx: &mut TestAppContext,
  ) {
@@ -19374,7 +19381,7 @@ index 9e78dc2..c1f39f9 100644
      agent_ui::test_support::init_test(cx);
      cx.update(|cx| {
          ThreadStore::init_global(cx);
-@@ -16044,21 +18280,14 @@ async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_leaves_gro
+@@ -16488,21 +18724,14 @@ async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_leaves_gro
  
      cx.run_until_parked();
  
@@ -19404,7 +19411,7 @@ index 9e78dc2..c1f39f9 100644
      });
  }
  
-@@ -16367,8 +18596,12 @@ async fn test_archive_thread_on_linked_worktree_selects_sibling_thread(cx: &mut
+@@ -16809,8 +19038,12 @@ async fn test_archive_thread_on_linked_worktree_selects_sibling_thread(cx: &mut
  
      cx.run_until_parked();
  
@@ -19419,7 +19426,7 @@ index 9e78dc2..c1f39f9 100644
      let entries_after = visible_entries_as_strings(&sidebar, cx);
      assert!(
          !entries_after.iter().any(|s| s.contains("{wt-ochre-drift}")),
-@@ -19182,15 +21415,6 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
+@@ -19626,15 +21859,6 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
  
  #[gpui::test]
  async fn test_archive_removes_worktree_even_when_workspace_paths_diverge(cx: &mut TestAppContext) {
@@ -19435,7 +19442,7 @@ index 9e78dc2..c1f39f9 100644
      init_test(cx);
      let fs = FakeFs::new(cx.executor());
  
-@@ -19269,8 +21493,6 @@ async fn test_archive_removes_worktree_even_when_workspace_paths_diverge(cx: &mu
+@@ -19713,8 +21937,6 @@ async fn test_archive_removes_worktree_even_when_workspace_paths_diverge(cx: &mu
      // Save thread metadata using folder_paths that DON'T match the
      // workspace's root paths. This simulates the case where the workspace's
      // paths diverged (e.g. a folder was added after thread creation).
@@ -19444,7 +19451,7 @@ index 9e78dc2..c1f39f9 100644
      let wt_thread_id = acp::SessionId::new(Arc::from("worktree-thread"));
      save_thread_metadata_with_main_paths(
          "worktree-thread",
-@@ -19312,34 +21534,28 @@ async fn test_archive_removes_worktree_even_when_workspace_paths_diverge(cx: &mu
+@@ -19756,34 +21978,28 @@ async fn test_archive_removes_worktree_even_when_workspace_paths_diverge(cx: &mu
  
      cx.run_until_parked();
  
@@ -19490,7 +19497,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -19362,7 +21578,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -19806,7 +22022,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
          "/worktrees/main-repo/feature-b/main-repo",
          serde_json::json!({
              ".git": "gitdir: /main-repo/.git/worktrees/feature-b",
@@ -19499,7 +19506,7 @@ index 9e78dc2..c1f39f9 100644
          }),
      )
      .await;
-@@ -19479,57 +21695,10 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -19923,57 +22139,10 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
          })
      };
  
@@ -19558,7 +19565,7 @@ index 9e78dc2..c1f39f9 100644
      assert_eq!(fake.kill_history(), vec![session_name.clone()]);
      assert!(fake.has_session(&session_name));
      assert!(items_are_attached(cx));
-@@ -19550,10 +21719,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -19994,10 +22163,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
      fake.state.lock().kill_delay = Some(Duration::from_secs(1));
      close_terminal_from_sidebar(&sidebar, terminal_id, cx);
      cx.run_until_parked();
@@ -19570,7 +19577,7 @@ index 9e78dc2..c1f39f9 100644
      assert_eq!(fake.kill_history().len(), 2);
      linked_item.update(cx, |item, cx| {
          item.state = "edited during terminal stop".into();
-@@ -19585,8 +21751,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -20029,8 +22195,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
          "post-kill edits must not prompt again"
      );
  
@@ -19580,7 +19587,7 @@ index 9e78dc2..c1f39f9 100644
      let deleted_item = cx.new(|cx| {
          let mut item = TestItem::new(cx)
              .with_dirty(true)
-@@ -19629,7 +21794,23 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -20073,7 +22238,23 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
          remote_connection: None,
          working_directory: None,
      };
@@ -19604,7 +19611,7 @@ index 9e78dc2..c1f39f9 100644
          TerminalThreadMetadataStore::global(cx)
              .update(cx, |store, cx| store.save(second_metadata, cx));
      });
-@@ -19639,13 +21820,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -20083,13 +22264,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
      fake.add_session(&second_session_name);
      close_terminal_from_sidebar(&sidebar, second_terminal_id, cx);
      cx.run_until_parked();
@@ -19619,7 +19626,7 @@ index 9e78dc2..c1f39f9 100644
      assert_eq!(
          fake.kill_history().last(),
          Some(&second_session_name),
-@@ -19658,13 +21833,14 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -20102,13 +22277,14 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
              .items()
              .map(|item| item.item_id())
              .collect::<Vec<_>>();
@@ -19637,7 +19644,7 @@ index 9e78dc2..c1f39f9 100644
          );
      });
      unrelated_item.update(cx, |item, cx| {
-@@ -19673,9 +21849,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -20117,9 +22293,7 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
          cx.emit(workspace::item::ItemEvent::Edit);
      });
      cx.executor().advance_clock(Duration::from_secs(1));
@@ -19648,7 +19655,7 @@ index 9e78dc2..c1f39f9 100644
      assert!(!fake.has_session(&second_session_name));
      cx.update(|_, cx| {
          assert!(
-@@ -19691,18 +21865,22 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
+@@ -20135,18 +22309,22 @@ async fn test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_
              .count()),
          1
      );
@@ -19677,7 +19684,7 @@ index 9e78dc2..c1f39f9 100644
          assert!(ids.contains(&unrelated_item.entity_id()));
      });
      unrelated_item.read_with(cx, |item, _| {
-@@ -19850,7 +22028,7 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -20294,7 +22472,7 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
      assert!(!panel.read_with(cx, |panel, _| panel.has_terminal(terminal_id)));
      assert!(
          fs.is_dir(linked_path).await,
@@ -19686,7 +19693,7 @@ index 9e78dc2..c1f39f9 100644
      );
      assert!(project.read_with(cx, |project, cx| {
          project
-@@ -19859,7 +22037,9 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -20303,7 +22481,9 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
      }));
  
      let closing = panel.update_in(cx, |panel, window, cx| {
@@ -19697,7 +19704,7 @@ index 9e78dc2..c1f39f9 100644
      });
      metadata.terminal_id = closing;
      cx.update(|_, cx| {
-@@ -19873,7 +22053,9 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -20317,7 +22497,9 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
      cx.run_until_parked();
      assert_eq!(fake.kill_history().last(), Some(&session_name));
      let imported = panel.update_in(cx, |panel, window, cx| {
@@ -19708,7 +19715,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.executor().advance_clock(Duration::from_secs(1));
      cx.run_until_parked();
-@@ -19881,9 +22063,17 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -20325,9 +22507,17 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
      assert!(!panel.read_with(cx, |panel, _| panel.has_terminal(closing)));
      assert!(panel.read_with(cx, |panel, _| panel.has_terminal(imported)));
      cx.update(|_, cx| {
@@ -19728,7 +19735,7 @@ index 9e78dc2..c1f39f9 100644
      panel.update_in(cx, |panel, window, cx| {
          panel.close_terminal_after_session_kill(imported, false, window, cx);
      });
-@@ -19970,10 +22160,6 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
+@@ -20414,10 +22604,6 @@ async fn test_closing_terminal_on_mixed_worktree_keeps_new_item_opened_during_ki
  
  #[gpui::test]
  async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &mut TestAppContext) {
@@ -19739,7 +19746,7 @@ index 9e78dc2..c1f39f9 100644
      init_test(cx);
      let fs = FakeFs::new(cx.executor());
  
-@@ -20048,8 +22234,7 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
+@@ -20492,8 +22678,7 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
          .add_window_view(|window, cx| MultiWorkspace::test_new(mixed_project.clone(), window, cx));
      let sidebar = setup_sidebar(&multi_workspace, cx);
  
@@ -19749,7 +19756,7 @@ index 9e78dc2..c1f39f9 100644
      let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
  
      let worktree_ids: Vec<(WorktreeId, Arc<Path>)> = workspace.read_with(cx, |ws, cx| {
-@@ -20122,7 +22307,7 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
+@@ -20566,7 +22751,7 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
      );
  
      // Save thread metadata for the linked worktree with deliberately
@@ -19758,7 +19765,7 @@ index 9e78dc2..c1f39f9 100644
      save_thread_metadata_with_main_paths(
          "feature-b-thread",
          "Feature B Thread",
-@@ -20135,9 +22320,7 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
+@@ -20579,9 +22764,7 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
          cx,
      );
  
@@ -19769,7 +19776,7 @@ index 9e78dc2..c1f39f9 100644
      save_thread_metadata_with_main_paths(
          "other-thread",
          "Other Thread",
-@@ -20166,14 +22349,13 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
+@@ -20610,14 +22793,13 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
  
      cx.run_until_parked();
  
@@ -19785,7 +19792,7 @@ index 9e78dc2..c1f39f9 100644
      let open_paths_after: Vec<project::ProjectPath> = workspace.read_with(cx, |ws, cx| {
          ws.panes()
              .iter()
-@@ -20191,11 +22373,19 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
+@@ -20635,11 +22817,19 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
          "main-repo file should still be open"
      );
      assert!(
@@ -19807,7 +19814,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -20366,9 +22556,7 @@ async fn test_discard_mixed_workspace_draft_closes_only_archived_worktree_items(
+@@ -20810,9 +23000,7 @@ async fn test_discard_mixed_workspace_draft_closes_only_archived_worktree_items(
          sidebar.selection = Some(draft_index);
      });
      cx.dispatch_action(ArchiveSelectedThread);
@@ -19818,7 +19825,7 @@ index 9e78dc2..c1f39f9 100644
  
      assert_eq!(
          multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace
-@@ -20396,11 +22584,19 @@ async fn test_discard_mixed_workspace_draft_closes_only_archived_worktree_items(
+@@ -20840,11 +23028,19 @@ async fn test_discard_mixed_workspace_draft_closes_only_archived_worktree_items(
          "main-repo file should still be open"
      );
      assert!(
@@ -19840,7 +19847,7 @@ index 9e78dc2..c1f39f9 100644
  
      let draft_metadata_deleted = cx.update(|_, cx| {
          ThreadMetadataStore::global(cx)
-@@ -20586,6 +22782,159 @@ fn test_worktree_info_missing_branch_returns_none() {
+@@ -21030,6 +23226,159 @@ fn test_worktree_info_missing_branch_returns_none() {
      assert_eq!(infos[0].worktree_name, Some(SharedString::from("myapp")));
  }
  
@@ -20000,7 +20007,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_remote_archive_thread_with_active_connection(
      cx: &mut TestAppContext,
-@@ -20725,6 +23074,7 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -21169,6 +23518,7 @@ async fn test_remote_archive_thread_with_active_connection(
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
      let sidebar = setup_sidebar(&multi_workspace, cx);
@@ -20008,7 +20015,7 @@ index 9e78dc2..c1f39f9 100644
      let other_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
          let active_workspace = mw.workspace().clone();
          mw.retain_active_workspace(cx);
-@@ -20859,16 +23209,14 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -21303,16 +23653,14 @@ async fn test_remote_archive_thread_with_active_connection(
          "archiving a remote worktree must retain another host's editor at the same path"
      );
  
@@ -20033,7 +20040,7 @@ index 9e78dc2..c1f39f9 100644
  
      let entries = visible_entries_as_strings(&sidebar, cx);
      assert!(
-@@ -20878,13 +23226,16 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -21322,13 +23670,16 @@ async fn test_remote_archive_thread_with_active_connection(
  
      let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
      let rows = store
@@ -20055,7 +20062,7 @@ index 9e78dc2..c1f39f9 100644
  
      let draft_id = ThreadId::new();
      let mut draft = archived.clone();
-@@ -20913,12 +23264,18 @@ async fn test_remote_archive_thread_with_active_connection(
+@@ -21357,12 +23708,18 @@ async fn test_remote_archive_thread_with_active_connection(
          }),
          "reopening a logically archived remote thread should unarchive it"
      );
@@ -20079,7 +20086,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -20927,6 +23284,8 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
+@@ -21371,6 +23728,8 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
      server_cx: &mut TestAppContext,
  ) {
      init_test(app);
@@ -20088,7 +20095,7 @@ index 9e78dc2..c1f39f9 100644
      app.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
      server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
      let app_state = app.update(|cx| {
-@@ -20935,18 +23294,70 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
+@@ -21379,18 +23738,70 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
          state
      });
      let local_fs = FakeFs::new(app.executor());
@@ -20166,7 +20173,7 @@ index 9e78dc2..c1f39f9 100644
      let thread_id = ThreadId::new();
      store.update(cx, |store, cx| {
          store.save(
-@@ -20961,7 +23372,7 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
+@@ -21405,7 +23816,7 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
                  interacted_at: None,
                  worktree_paths: WorktreePaths::from_path_lists(
                      PathList::new(&[repo_path.to_path_buf()]),
@@ -20175,7 +20182,7 @@ index 9e78dc2..c1f39f9 100644
                  )
                  .unwrap(),
                  archived: true,
-@@ -20974,40 +23385,61 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
+@@ -21418,40 +23829,61 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
      let id = store
          .read_with(cx, |store, cx| {
              store.create_archived_worktree(
@@ -20250,7 +20257,7 @@ index 9e78dc2..c1f39f9 100644
              )
              .await
          })
-@@ -21017,23 +23449,1212 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
+@@ -21461,23 +23893,1212 @@ async fn test_remote_archive_ref_cleanup_retries_on_the_same_route(
      assert!(error.to_string().contains("disconnected remote machine"));
      assert!(store.read_with(cx, |store, _| store.entry(thread_id).unwrap().archived));
      assert_eq!(read_rows(cx).await.unwrap()[0].id, id);
@@ -21472,7 +21479,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -21369,6 +24990,149 @@ async fn test_collab_guest_move_thread_paths_is_noop(cx: &mut TestAppContext) {
+@@ -21813,6 +25434,149 @@ async fn test_collab_guest_move_thread_paths_is_noop(cx: &mut TestAppContext) {
      });
  }
  
@@ -21622,7 +21629,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_workspace(
      cx: &mut TestAppContext,
-@@ -21687,7 +25451,10 @@ async fn test_rootless_remote_group_cold_open_survives_opening_local_project(
+@@ -22134,7 +25898,10 @@ async fn test_rootless_remote_group_cold_open_survives_opening_local_project(
      let remote_workspace = multi_workspace
          .update_in(cx, |mw, window, cx| {
              mw.restore_project_groups(
@@ -21634,7 +21641,7 @@ index 9e78dc2..c1f39f9 100644
                  cx,
              );
              assert!(mw.workspaces_for_project_group(&key, cx).next().is_none());
-@@ -21705,12 +25472,23 @@ async fn test_rootless_remote_group_cold_open_survives_opening_local_project(
+@@ -22152,12 +25919,23 @@ async fn test_rootless_remote_group_cold_open_survives_opening_local_project(
          })
          .await
          .expect("cold opening a rootless remote group should succeed");
@@ -21661,7 +21668,7 @@ index 9e78dc2..c1f39f9 100644
          })
          .await
          .expect("opening a local project should succeed");
-@@ -22084,33 +25862,49 @@ async fn test_agent_panel_retains_rootless_remote_workspace(
+@@ -22531,33 +26309,49 @@ async fn test_agent_panel_retains_rootless_remote_workspace(
      cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
      server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
      let params = cx.update(workspace::AppState::test);
@@ -21698,7 +21705,7 @@ index 9e78dc2..c1f39f9 100644
 +        project::Project::remote(
 +            client,
 +            params.client.clone(),
-+            params.node_runtime.clone(),
++            params.managed_resources.clone(),
 +            params.user_store.clone(),
 +            params.languages.clone(),
 +            params.fs.clone(),
@@ -21725,7 +21732,7 @@ index 9e78dc2..c1f39f9 100644
      let sidebar = setup_sidebar_closed(&multi_workspace, cx);
      for enabled in [false, true, false, true] {
          set_threads_sidebar_in_agent_panel(enabled, cx);
-@@ -22118,37 +25912,63 @@ async fn test_agent_panel_retains_rootless_remote_workspace(
+@@ -22565,37 +26359,63 @@ async fn test_agent_panel_retains_rootless_remote_workspace(
          sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
          cx.run_until_parked();
          if enabled {
@@ -21747,7 +21754,7 @@ index 9e78dc2..c1f39f9 100644
 +    let local = cx.update(|_, cx| {
 +        project::Project::local(
 +            params.client.clone(),
-+            params.node_runtime.clone(),
++            params.managed_resources.clone(),
 +            params.user_store.clone(),
 +            params.languages.clone(),
 +            params.fs.clone(),
@@ -21806,7 +21813,7 @@ index 9e78dc2..c1f39f9 100644
      assert!(sidebar.read_with(cx, |sidebar, _| sidebar.contents.has_open_projects));
  
      // The archived thread still belongs to the remote host without folder paths.
-@@ -22186,29 +26006,61 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
+@@ -22633,29 +26453,61 @@ async fn test_rootless_remote_history_is_visible_without_open_project(cx: &mut T
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
      let sidebar = setup_sidebar_closed(&multi_workspace, cx);
@@ -21885,7 +21892,7 @@ index 9e78dc2..c1f39f9 100644
      });
  }
  
-@@ -22523,12 +26375,15 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
+@@ -22970,12 +26822,15 @@ fn test_terminal_remote_connection_match_distinguishes_ssh_arguments() {
      ));
      let without = connection(&[]);
      let mut restored = without.clone();
@@ -21905,7 +21912,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_project_tab_opens_panel_only_after_closed_target_workspace_loads(
      cx: &mut TestAppContext,
-@@ -22556,8 +26411,7 @@ async fn test_project_tab_opens_panel_only_after_closed_target_workspace_loads(
+@@ -23003,8 +26858,7 @@ async fn test_project_tab_opens_panel_only_after_closed_target_workspace_loads(
          .await;
      cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
  
@@ -21915,7 +21922,7 @@ index 9e78dc2..c1f39f9 100644
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(source_project, window, cx));
      let sidebar = setup_sidebar(&multi_workspace, cx);
-@@ -22577,11 +26431,7 @@ async fn test_project_tab_opens_panel_only_after_closed_target_workspace_loads(
+@@ -23024,11 +26878,7 @@ async fn test_project_tab_opens_panel_only_after_closed_target_workspace_loads(
          PathList::new(&[std::path::PathBuf::from("/closed-target")]),
      );
      sidebar.update_in(cx, |sidebar, window, cx| {
@@ -21928,7 +21935,7 @@ index 9e78dc2..c1f39f9 100644
      });
      cx.run_until_parked();
  
-@@ -22593,9 +26443,12 @@ async fn test_project_tab_opens_panel_only_after_closed_target_workspace_loads(
+@@ -23040,9 +26890,12 @@ async fn test_project_tab_opens_panel_only_after_closed_target_workspace_loads(
      assert!(target_workspace.read_with(cx, |_, cx| {
          AgentPanel::is_visible(&target_workspace, cx)
      }));
@@ -21944,7 +21951,7 @@ index 9e78dc2..c1f39f9 100644
  }
  
  #[gpui::test]
-@@ -22610,33 +26463,65 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
+@@ -23057,33 +26910,65 @@ async fn test_sidebar_close_waits_for_pending_terminal_startup(cx: &mut TestAppC
      let metadata = TerminalThreadMetadata {
          shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
          terminal_id,
@@ -22021,7 +22028,7 @@ index 9e78dc2..c1f39f9 100644
      let project = init_test_project("/local", cx).await;
      let path = PathList::new(&[PathBuf::from("/saved-remote")]);
      let (group, original_route, changed_route) = cx.update(|cx| {
-@@ -22652,17 +26537,25 @@ async fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_ma
+@@ -23099,17 +26984,25 @@ async fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_ma
          };
          recent_projects::RemoteSettings::override_global(configured, cx);
          let restored = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
@@ -22052,7 +22059,7 @@ index 9e78dc2..c1f39f9 100644
  
          let current = recent_projects::RemoteSettings::get_global(cx);
          let mut ssh_connections = current.ssh_connections.clone();
-@@ -22673,10 +26566,18 @@ async fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_ma
+@@ -23120,10 +27013,18 @@ async fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_ma
              read_ssh_config: current.read_ssh_config,
          };
          recent_projects::RemoteSettings::override_global(changed, cx);
@@ -22075,7 +22082,7 @@ index 9e78dc2..c1f39f9 100644
      });
      let (multi_workspace, cx) =
          cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-@@ -22684,39 +26585,129 @@ async fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_ma
+@@ -23131,39 +27032,129 @@ async fn test_restored_ssh_group_rehydrates_execution_options_before_terminal_ma
      let terminal_id = TerminalId::new();
      multi_workspace.update(cx, |mw, cx| {
          mw.restore_project_groups(
@@ -22224,7 +22231,7 @@ index 9e78dc2..c1f39f9 100644
  #[gpui::test]
  async fn test_unresolved_saved_ssh_terminal_is_visible_and_can_be_forgotten(
      cx: &mut TestAppContext,
-@@ -22771,7 +26762,11 @@ async fn test_unresolved_saved_ssh_terminal_is_visible_and_can_be_forgotten(
+@@ -23218,7 +27209,11 @@ async fn test_unresolved_saved_ssh_terminal_is_visible_and_can_be_forgotten(
          assert!(matches!(&terminal.workspace, ThreadEntryWorkspace::Closed {
              project_group_key, ..
          } if project_group_key == &group));
@@ -22237,7 +22244,7 @@ index 9e78dc2..c1f39f9 100644
          assert!(
              ActivatableEntry::from_list_entry(&ListEntry::Terminal(terminal.clone()), cx).is_none()
          );
-@@ -23006,7 +27001,15 @@ async fn test_opening_unresolved_ssh_group_shows_recovery_message(cx: &mut TestA
+@@ -23453,7 +27448,15 @@ async fn test_opening_unresolved_ssh_group_shows_recovery_message(cx: &mut TestA
          assert!(take_error(cx));
          sidebar.open_workspace_and_create_entry(&group, NewEntryTarget::Terminal, window, cx);
          assert!(take_error(cx));
@@ -22254,7 +22261,7 @@ index 9e78dc2..c1f39f9 100644
          assert!(take_error(cx));
          assert!(sidebar.pending_thread_activation.is_none());
      });
-@@ -23136,7 +27139,10 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
+@@ -23583,7 +27586,10 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
  
      let mut distinct_row_ys: Vec<Pixels> = Vec::new();
      for bounds in &thread_tab_bounds {
@@ -22266,7 +22273,7 @@ index 9e78dc2..c1f39f9 100644
              distinct_row_ys.push(bounds.origin.y);
          }
      }
-@@ -23146,8 +27152,14 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
+@@ -23593,8 +27599,14 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
          "threads + terminals tabs must wrap across exactly 3 rows when max_tab_rows = 3, got rows: {distinct_row_ys:?}"
      );
      let (row1_y, row2_y, row3_y) = (distinct_row_ys[0], distinct_row_ys[1], distinct_row_ys[2]);
@@ -22283,7 +22290,7 @@ index 9e78dc2..c1f39f9 100644
  
      // On macOS with title_bar_to_status_bar = true and left panel, row 1 is inset by threads_inset
      // (cap1 = 1) while rows 2 and 3 span the full 300px panel width (cap2 = 2).
-@@ -23271,14 +27283,20 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
+@@ -23718,14 +27730,20 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
      let single_row_y = cx.debug_bounds("TAB-thread-tab-0").unwrap().origin.y;
      for ix in 1..6 {
          assert_eq!(
@@ -22307,10 +22314,10 @@ index 9e78dc2..c1f39f9 100644
              "terminal tab {ix} must return to single row when max_tab_rows = 1"
          );
 diff --git a/crates/workspace/src/multi_workspace.rs b/crates/workspace/src/multi_workspace.rs
-index 920ca4a..c65ed7d 100644
+index 41dc0c7..de2ccac 100644
 --- a/crates/workspace/src/multi_workspace.rs
 +++ b/crates/workspace/src/multi_workspace.rs
-@@ -1024,7 +1024,7 @@ impl MultiWorkspace {
+@@ -1037,7 +1037,7 @@ impl MultiWorkspace {
      ) {
          let live_key = workspace.read(cx).project_group_key(cx);
          let provisional_key = if provisional_key.matches_identity_and_engine(&live_key) {
@@ -22319,7 +22326,7 @@ index 920ca4a..c65ed7d 100644
              live_key
          } else {
              provisional_key
-@@ -1425,7 +1425,7 @@ impl MultiWorkspace {
+@@ -1438,7 +1438,7 @@ impl MultiWorkspace {
      /// connection UI (e.g. password prompts). It receives the connection
      /// options and should return a [`Task`] that resolves to the
      /// [`RemoteClient`] session, or `None` if the connection was
@@ -22328,7 +22335,7 @@ index 920ca4a..c65ed7d 100644
      pub fn find_or_create_workspace(
          &mut self,
          paths: PathList,
-@@ -1435,19 +1435,13 @@ impl MultiWorkspace {
+@@ -1448,19 +1448,13 @@ impl MultiWorkspace {
              RemoteConnectionOptions,
              &mut Window,
              &mut Context<Self>,
@@ -22349,7 +22356,7 @@ index 920ca4a..c65ed7d 100644
          let Some(connection_options) = host else {
              return self.find_or_create_local_workspace(
                  paths,
-@@ -1460,6 +1454,11 @@ impl MultiWorkspace {
+@@ -1473,6 +1467,11 @@ impl MultiWorkspace {
              );
          };
  
@@ -22361,7 +22368,7 @@ index 920ca4a..c65ed7d 100644
          let app_state = self.workspace().read(cx).app_state().clone();
          let window_handle = window.window_handle().downcast::<MultiWorkspace>();
          let connect_task = connect_remote(connection_options.clone(), window, cx);
-@@ -1534,7 +1533,8 @@ impl MultiWorkspace {
+@@ -1547,7 +1546,8 @@ impl MultiWorkspace {
          })
      }
  
@@ -22371,7 +22378,7 @@ index 920ca4a..c65ed7d 100644
          &self,
          path_list: &PathList,
          cx: &App,
-@@ -1700,16 +1700,16 @@ impl MultiWorkspace {
+@@ -1713,16 +1713,16 @@ impl MultiWorkspace {
          }
  
          let new_key = workspace.read(cx).project_group_key(cx);
@@ -22394,7 +22401,7 @@ index 920ca4a..c65ed7d 100644
          cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(old_active_workspace.entity_id()));
          old_active_workspace.update(cx, |workspace, _cx| workspace.clear_serialization_for_detach());
  
-@@ -2915,3 +2915,52 @@ impl Render for MultiWorkspace {
+@@ -2935,3 +2935,52 @@ impl Render for MultiWorkspace {
          )
      }
  }

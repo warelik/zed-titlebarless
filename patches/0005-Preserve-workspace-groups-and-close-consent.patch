@@ -118,7 +118,7 @@ index ec0158b..a662f07 100644
      pub fn read(
          &mut self,
 diff --git a/crates/editor/src/editor.rs b/crates/editor/src/editor.rs
-index 205568d..5c5ceee 100644
+index 88b54f2..cb7b720 100644
 --- a/crates/editor/src/editor.rs
 +++ b/crates/editor/src/editor.rs
 @@ -245,7 +245,7 @@ use snippet::Snippet;
@@ -157,7 +157,7 @@ index 205568d..5c5ceee 100644
      }
  
      pub fn title<'a>(&self, cx: &'a App) -> Cow<'a, str> {
-@@ -6119,19 +6119,14 @@ impl Editor {
+@@ -6128,19 +6128,14 @@ impl Editor {
          cx: &mut Context<Self>,
      ) {
          if let Some(buffer) = self.buffer.read(cx).as_singleton() {
@@ -182,7 +182,7 @@ index 205568d..5c5ceee 100644
      pub fn reload_file(&mut self, _: &ReloadFile, window: &mut Window, cx: &mut Context<Self>) {
          let Some(project) = self.project.clone() else {
              return;
-@@ -11258,6 +11253,7 @@ impl Editor {
+@@ -11267,6 +11262,7 @@ impl Editor {
          &mut self,
          item_id: u64,
          workspace_id: WorkspaceId,
@@ -190,7 +190,7 @@ index 205568d..5c5ceee 100644
          window: &mut Window,
          cx: &mut Context<Editor>,
      ) {
-@@ -11388,7 +11384,7 @@ impl Editor {
+@@ -11397,7 +11393,7 @@ impl Editor {
                      self.fold_ranges(valid_folds, false, window, cx);
  
                      // Migrate from editor_folds to file_folds if we loaded from old table
@@ -951,16 +951,15 @@ index 03e09e5..d424085 100644
          Some(Icon::new(IconName::GitBranch).color(Color::Muted))
      }
 diff --git a/crates/image_viewer/src/image_viewer.rs b/crates/image_viewer/src/image_viewer.rs
-index c81814b..fe8d795 100644
+index ed32c70..5c8b4c5 100644
 --- a/crates/image_viewer/src/image_viewer.rs
 +++ b/crates/image_viewer/src/image_viewer.rs
-@@ -1,7 +1,12 @@
+@@ -1,7 +1,11 @@
  mod image_info;
  mod image_viewer_settings;
  
--use std::{collections::HashMap, path::Path, sync::Arc};
+-use std::{path::Path, sync::Arc};
 +use std::{
-+    collections::HashMap,
 +    hash::{Hash, Hasher},
 +    path::Path,
 +    sync::Arc,
@@ -968,7 +967,7 @@ index c81814b..fe8d795 100644
  
  use anyhow::Context as _;
  use editor::{
-@@ -593,6 +598,16 @@ impl EventEmitter<ImageViewEvent> for ImageView {}
+@@ -561,6 +565,16 @@ impl EventEmitter<ImageViewEvent> for ImageView {}
  impl Item for ImageView {
      type Event = ImageViewEvent;
  
@@ -986,7 +985,7 @@ index c81814b..fe8d795 100644
          match event {
              ImageViewEvent::TitleChanged => {
 diff --git a/crates/language/src/buffer.rs b/crates/language/src/buffer.rs
-index 61990dd..aa683e5 100644
+index dc619e6..c18ab94 100644
 --- a/crates/language/src/buffer.rs
 +++ b/crates/language/src/buffer.rs
 @@ -134,6 +134,7 @@ pub struct Buffer {
@@ -1056,7 +1055,7 @@ index 61990dd..aa683e5 100644
      pub fn did_save(
          &mut self,
 diff --git a/crates/markdown_preview/src/markdown_preview_view.rs b/crates/markdown_preview/src/markdown_preview_view.rs
-index 48aef3c..c675120 100644
+index f93df6b..75647a5 100644
 --- a/crates/markdown_preview/src/markdown_preview_view.rs
 +++ b/crates/markdown_preview/src/markdown_preview_view.rs
 @@ -2,6 +2,7 @@ use std::any::TypeId;
@@ -1067,7 +1066,7 @@ index 48aef3c..c675120 100644
  use std::ops::Range;
  use std::path::{Path, PathBuf};
  use std::sync::Arc;
-@@ -1643,6 +1644,29 @@ impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
+@@ -1639,6 +1640,29 @@ impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
  impl Item for MarkdownPreviewView {
      type Event = MarkdownPreviewEvent;
  
@@ -1113,10 +1112,10 @@ index 5d9bafa..0a0d4d9 100644
  
          if let Some(remote) = self.as_remote_mut() {
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index ea8d827..d588f4a 100644
+index f4be660..d2b491f 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
-@@ -6885,6 +6885,7 @@ pub struct ProjectGroupKey {
+@@ -6918,6 +6918,7 @@ pub struct ProjectGroupKey {
      /// The paths of the main worktrees for this project group.
      paths: PathList,
      host: Option<RemoteConnectionOptions>,
@@ -1124,7 +1123,7 @@ index ea8d827..d588f4a 100644
  }
  
  impl ProjectGroupKey {
-@@ -6892,32 +6893,43 @@ impl ProjectGroupKey {
+@@ -6925,32 +6926,43 @@ impl ProjectGroupKey {
      ///
      /// The path list should point to the git main worktree paths for a project.
      pub fn new(host: Option<RemoteConnectionOptions>, paths: PathList) -> Self {
@@ -1177,7 +1176,7 @@ index ea8d827..d588f4a 100644
      pub fn display_name(
          &self,
          path_detail_map: &std::collections::HashMap<PathBuf, usize>,
-@@ -6938,7 +6950,18 @@ impl ProjectGroupKey {
+@@ -6971,7 +6983,18 @@ impl ProjectGroupKey {
              }
          }
          if names.is_empty() {
@@ -1197,7 +1196,7 @@ index ea8d827..d588f4a 100644
          } else {
              names.join(", ").into()
          }
-@@ -6952,6 +6975,84 @@ impl ProjectGroupKey {
+@@ -6985,6 +7008,84 @@ impl ProjectGroupKey {
          self.paths == other.paths
              && self.host.as_ref().map(|o| o.identity()) == other.host.as_ref().map(|o| o.identity())
      }
@@ -1754,7 +1753,7 @@ index cb8e980..803a3a2 100644
      }
  }
 diff --git a/crates/terminal_view/src/terminal_view.rs b/crates/terminal_view/src/terminal_view.rs
-index 73d87f4..96bb877 100644
+index 72d487b..db2e870 100644
 --- a/crates/terminal_view/src/terminal_view.rs
 +++ b/crates/terminal_view/src/terminal_view.rs
 @@ -24,6 +24,7 @@ use settings::{
@@ -1765,7 +1764,7 @@ index 73d87f4..96bb877 100644
      ops::Range as StdRange,
      path::{Path, PathBuf},
      rc::Rc,
-@@ -1574,6 +1575,21 @@ impl Render for TerminalView {
+@@ -1642,6 +1643,21 @@ impl Render for TerminalView {
  impl Item for TerminalView {
      type Event = ItemEvent;
  
@@ -1787,7 +1786,7 @@ index 73d87f4..96bb877 100644
      fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
          Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
              let terminal = self.terminal().read(cx);
-@@ -2093,6 +2109,9 @@ impl SerializableItem for TerminalView {
+@@ -2161,6 +2177,9 @@ impl SerializableItem for TerminalView {
                      if custom_title.is_some() {
                          view.custom_title = custom_title;
                      }
@@ -1797,7 +1796,7 @@ index 73d87f4..96bb877 100644
                      view
                  })
              })
-@@ -3523,6 +3542,94 @@ mod tests {
+@@ -3662,6 +3681,94 @@ mod tests {
          });
      }
  
@@ -2181,7 +2180,7 @@ index cfa034a..84dfa9c 100644
  
  impl Render for ModalLayer {
 diff --git a/crates/workspace/src/multi_workspace.rs b/crates/workspace/src/multi_workspace.rs
-index 8b9afec..e7cdf4a 100644
+index 3a2d2f0..ef6cafb 100644
 --- a/crates/workspace/src/multi_workspace.rs
 +++ b/crates/workspace/src/multi_workspace.rs
 @@ -1,5 +1,7 @@
@@ -2217,7 +2216,7 @@ index 8b9afec..e7cdf4a 100644
  };
  
  actions!(
-@@ -305,6 +307,78 @@ pub struct SerializedProjectGroupState {
+@@ -318,6 +320,78 @@ pub struct SerializedProjectGroupState {
      pub expanded: bool,
  }
  
@@ -2296,7 +2295,7 @@ index 8b9afec..e7cdf4a 100644
  #[derive(Clone)]
  pub struct ProjectGroupState {
      pub key: ProjectGroupKey,
-@@ -671,7 +745,7 @@ impl MultiWorkspace {
+@@ -684,7 +758,7 @@ impl MultiWorkspace {
          }
  
          let new_key = workspace.read(cx).project_group_key(cx);
@@ -2305,7 +2304,7 @@ index 8b9afec..e7cdf4a 100644
              return;
          }
  
-@@ -700,6 +774,10 @@ impl MultiWorkspace {
+@@ -713,6 +787,10 @@ impl MultiWorkspace {
              .any(|held| held.pinned && held.workspace == *workspace)
      }
  
@@ -2316,7 +2315,7 @@ index 8b9afec..e7cdf4a 100644
      pub fn active_workspace_is_retained(&self) -> bool {
          self.held[self.displayed_index()].pinned
      }
-@@ -716,7 +794,7 @@ impl MultiWorkspace {
+@@ -729,7 +807,7 @@ impl MultiWorkspace {
  
      /// Ensures a project group exists for `key`, creating one if needed.
      fn ensure_project_group_state(&mut self, key: ProjectGroupKey) {
@@ -2325,7 +2324,7 @@ index 8b9afec..e7cdf4a 100644
              return;
          }
  
-@@ -753,7 +831,7 @@ impl MultiWorkspace {
+@@ -766,7 +844,7 @@ impl MultiWorkspace {
              return;
          }
  
@@ -2334,7 +2333,7 @@ index 8b9afec..e7cdf4a 100644
              return;
          }
  
-@@ -853,6 +931,13 @@ impl MultiWorkspace {
+@@ -866,6 +944,13 @@ impl MultiWorkspace {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -2348,7 +2347,7 @@ index 8b9afec..e7cdf4a 100644
          let index = self.hold(workspace.clone(), window, cx);
          self.pin(index, provisional_key, cx);
          self.activate(workspace, None, window, cx);
-@@ -892,21 +977,77 @@ impl MultiWorkspace {
+@@ -905,21 +990,77 @@ impl MultiWorkspace {
  
      pub fn restore_project_groups(
          &mut self,
@@ -2437,7 +2436,7 @@ index 8b9afec..e7cdf4a 100644
                  restored.push(existing);
              }
          }
-@@ -1049,23 +1190,19 @@ impl MultiWorkspace {
+@@ -1062,23 +1203,19 @@ impl MultiWorkspace {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> Task<Result<bool>> {
@@ -2470,7 +2469,7 @@ index 8b9afec..e7cdf4a 100644
          if workspaces.is_empty() {
              let previous_group_count = self.project_groups.len();
              self.project_groups.retain(|group| group.key != *group_key);
-@@ -1261,18 +1398,20 @@ impl MultiWorkspace {
+@@ -1274,18 +1411,20 @@ impl MultiWorkspace {
                          let project = new_project.read(cx);
                          paths_vec
                              .iter()
@@ -2501,7 +2500,7 @@ index 8b9afec..e7cdf4a 100644
                      if all_paths_missing {
                          project_group.path_list().paths().to_vec()
                      } else {
-@@ -1304,6 +1443,20 @@ impl MultiWorkspace {
+@@ -1317,6 +1456,20 @@ impl MultiWorkspace {
          })
      }
  
@@ -2522,7 +2521,7 @@ index 8b9afec..e7cdf4a 100644
      /// Finds an existing workspace in this multi-workspace whose paths match,
      /// or creates a new one (deserializing its saved state from the database).
      /// Never searches other windows or matches workspaces with a superset of
-@@ -1318,18 +1471,7 @@ impl MultiWorkspace {
+@@ -1331,18 +1484,7 @@ impl MultiWorkspace {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> Task<Result<Entity<Workspace>>> {
@@ -2542,7 +2541,7 @@ index 8b9afec..e7cdf4a 100644
              self.activate(workspace.clone(), source_workspace, window, cx);
              return Task::ready(Ok(workspace));
          }
-@@ -1366,7 +1508,8 @@ impl MultiWorkspace {
+@@ -1379,7 +1521,8 @@ impl MultiWorkspace {
              if let Some(requesting_window) = requesting_window
                  && let Some(workspace) = requesting_window
                      .update(cx, |multi_workspace, window, cx| {
@@ -2552,7 +2551,7 @@ index 8b9afec..e7cdf4a 100644
                              .inspect(|workspace| {
                                  multi_workspace.activate(
                                      workspace.clone(),
-@@ -1432,6 +1575,75 @@ impl MultiWorkspace {
+@@ -1445,6 +1588,75 @@ impl MultiWorkspace {
          source_workspace: Option<WeakEntity<Workspace>>,
          window: &mut Window,
          cx: &mut Context<Self>,
@@ -2628,7 +2627,7 @@ index 8b9afec..e7cdf4a 100644
      ) {
          if self.workspace() == &workspace {
              self.focus_active_workspace(window, cx);
-@@ -1442,7 +1654,7 @@ impl MultiWorkspace {
+@@ -1455,7 +1667,7 @@ impl MultiWorkspace {
          let old_active_was_retained = self.active_workspace_is_retained();
          let should_retain_workspaces = self.multi_workspace_enabled(cx);
  
@@ -2637,7 +2636,7 @@ index 8b9afec..e7cdf4a 100644
              let key = old_active_workspace.read(cx).project_group_key(cx);
              let index = self.hold(old_active_workspace.clone(), window, cx);
              self.pin(index, key, cx);
-@@ -1466,14 +1678,14 @@ impl MultiWorkspace {
+@@ -1479,14 +1691,14 @@ impl MultiWorkspace {
              .map_or(0, |max| max + 1);
          self.held[displayed].activated_at = Some(stamp);
  
@@ -2654,7 +2653,7 @@ index 8b9afec..e7cdf4a 100644
          workspace.update(cx, |workspace, cx| {
              workspace.refresh_window_state(window, cx);
          });
-@@ -1523,6 +1735,15 @@ impl MultiWorkspace {
+@@ -1536,6 +1748,15 @@ impl MultiWorkspace {
      /// group key, and emits `WorkspaceRemoved`. The DB row is preserved
      /// so the workspace still appears in the recent-projects list.
      fn detach_workspace(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
@@ -2670,7 +2669,7 @@ index 8b9afec..e7cdf4a 100644
          if let Some(index) = self.held_index(workspace) {
              assert_ne!(
                  index,
-@@ -1532,21 +1753,28 @@ impl MultiWorkspace {
+@@ -1545,21 +1766,28 @@ impl MultiWorkspace {
              self.held.remove(index);
          }
          cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
@@ -2707,7 +2706,7 @@ index 8b9afec..e7cdf4a 100644
          }
      }
  
-@@ -1578,6 +1806,7 @@ impl MultiWorkspace {
+@@ -1591,6 +1819,7 @@ impl MultiWorkspace {
                      crate::persistence::model::SerializedProjectGroup::from_group(
                          &group.key,
                          group.expanded,
@@ -2715,7 +2714,7 @@ index 8b9afec..e7cdf4a 100644
                      )
                  })
                  .collect::<Vec<_>>(),
-@@ -1717,6 +1946,11 @@ impl MultiWorkspace {
+@@ -1730,6 +1959,11 @@ impl MultiWorkspace {
              );
  
              let live_key = workspace.read(cx).project_group_key(cx);
@@ -2727,7 +2726,7 @@ index 8b9afec..e7cdf4a 100644
              anyhow::ensure!(
                  self.project_groups
                      .iter()
-@@ -1749,7 +1983,14 @@ impl MultiWorkspace {
+@@ -1762,7 +1996,14 @@ impl MultiWorkspace {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> Entity<Workspace> {
@@ -2743,7 +2742,7 @@ index 8b9afec..e7cdf4a 100644
          self.activate(workspace.clone(), None, window, cx);
          workspace
      }
-@@ -1890,71 +2131,212 @@ impl MultiWorkspace {
+@@ -1903,71 +2144,212 @@ impl MultiWorkspace {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> Task<Result<bool>> {
@@ -2989,7 +2988,7 @@ index 8b9afec..e7cdf4a 100644
                      });
                      cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
                  }
-@@ -1964,7 +2346,14 @@ impl MultiWorkspace {
+@@ -1977,7 +2359,14 @@ impl MultiWorkspace {
                          continue;
                      }
                      if this.held_index(workspace).is_some() {
@@ -3005,7 +3004,7 @@ index 8b9afec..e7cdf4a 100644
                          removed_any = true;
                      }
                  }
-@@ -2013,15 +2402,16 @@ impl MultiWorkspace {
+@@ -2026,15 +2415,16 @@ impl MultiWorkspace {
                              cx.new(|cx| Workspace::new(None, project, app_state, window, cx))
                          });
  
@@ -3030,7 +3029,7 @@ index 8b9afec..e7cdf4a 100644
                  }
  
                  if removed_any {
-@@ -2029,21 +2419,63 @@ impl MultiWorkspace {
+@@ -2042,21 +2432,63 @@ impl MultiWorkspace {
                      cx.notify();
                  }
  
@@ -3105,7 +3104,7 @@ index 8b9afec..e7cdf4a 100644
                  .await?;
              }
  
-@@ -2059,14 +2491,9 @@ impl MultiWorkspace {
+@@ -2072,14 +2504,9 @@ impl MultiWorkspace {
          cx: &mut Context<Self>,
      ) -> Task<Result<Entity<Workspace>>> {
          if self.multi_workspace_enabled(cx) {
@@ -4004,7 +4003,7 @@ index 48a31d3..61e644c 100644
 +        .unwrap();
 +}
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 84b3c0c..9e29456 100644
+index 8c77404..c7257d1 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -5,7 +5,8 @@ use crate::{
@@ -5392,7 +5391,7 @@ index c536294..8043a38 100644
                  });
                  save_all.ok()
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 66618e9..be648d1 100644
+index ffcd782..2d9c9b6 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
 @@ -70,8 +70,10 @@ use gpui::{
@@ -5408,7 +5407,7 @@ index 66618e9..be648d1 100644
  };
  use itertools::Itertools;
  use language::{Buffer, LanguageRegistry, Rope, language_settings::all_language_settings};
-@@ -99,7 +101,12 @@ use postage::stream::Stream;
+@@ -100,7 +102,12 @@ use postage::stream::Stream;
  use project::{
      DirectoryLister, PathChange, Project, ProjectEntryId, ProjectHost, ProjectPath, ResolvedPath,
      UpdatedEntriesSet, Worktree, WorktreeId, WorktreeSettings,
@@ -5422,7 +5421,7 @@ index 66618e9..be648d1 100644
      git_store::{GitStoreEvent, RepositoryEvent},
      project_settings::ProjectSettings,
      toolchain_store::ToolchainStoreEvent,
-@@ -177,6 +184,82 @@ use crate::{
+@@ -178,6 +185,82 @@ use crate::{
  pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
  pub const MAX_RECENT_SELECTIONS: usize = 20;
  
@@ -5505,7 +5504,7 @@ index 66618e9..be648d1 100644
  /// Which optional window-title variables are actually referenced by the active
  /// template. Used to skip expensive lookups when the template doesn't need them.
  struct WindowTitleNeeds {
-@@ -1859,7 +1942,19 @@ pub struct Workspace {
+@@ -1925,7 +2008,19 @@ pub struct Workspace {
      last_active_project_path: Option<ProjectPath>,
      restoring_workspace: Rc<Cell<bool>>,
      restoring_from: Rc<RefCell<Option<SerializedWorkspace>>>,
@@ -5525,7 +5524,7 @@ index 66618e9..be648d1 100644
  }
  
  impl EventEmitter<Event> for Workspace {}
-@@ -1906,6 +2001,9 @@ pub enum OpenMode {
+@@ -1972,6 +2067,9 @@ pub enum OpenMode {
      Activate,
  }
  
@@ -5535,7 +5534,7 @@ index 66618e9..be648d1 100644
  impl Workspace {
      pub fn new(
          workspace_id: Option<WorkspaceId>,
-@@ -1913,6 +2011,17 @@ impl Workspace {
+@@ -1979,6 +2077,17 @@ impl Workspace {
          app_state: Arc<AppState>,
          window: &mut Window,
          cx: &mut Context<Self>,
@@ -5553,7 +5552,7 @@ index 66618e9..be648d1 100644
      ) -> Self {
          if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
              cx.subscribe(&trusted_worktrees, |_, worktrees_store, e, cx| {
-@@ -2063,12 +2172,77 @@ impl Workspace {
+@@ -2150,12 +2259,77 @@ impl Workspace {
          cx.subscribe_in(
              &project.read(cx).breakpoint_store(),
              window,
@@ -5636,7 +5635,7 @@ index 66618e9..be648d1 100644
              },
          )
          .detach();
-@@ -2087,6 +2261,9 @@ impl Workspace {
+@@ -2174,6 +2348,9 @@ impl Workspace {
          }
  
          cx.on_focus_lost(window, |this, window, cx| {
@@ -5646,7 +5645,7 @@ index 66618e9..be648d1 100644
              let focus_handle = window
                  .focus_lost_restore_target(cx)
                  .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
-@@ -2115,7 +2292,9 @@ impl Workspace {
+@@ -2202,7 +2379,9 @@ impl Workspace {
          cx.subscribe_in(&center_pane, window, Self::handle_pane_event)
              .detach();
  
@@ -5657,7 +5656,7 @@ index 66618e9..be648d1 100644
  
          cx.emit(Event::PaneAdded(center_pane.clone()));
  
-@@ -2300,7 +2479,7 @@ impl Workspace {
+@@ -2387,7 +2566,7 @@ impl Workspace {
  
          #[cfg(target_os = "macos")]
          {
@@ -5666,7 +5665,7 @@ index 66618e9..be648d1 100644
                  update_traffic_light_position(window, cx);
              }
          }
-@@ -2383,7 +2562,11 @@ impl Workspace {
+@@ -2470,7 +2649,11 @@ impl Workspace {
              last_active_project_path: None,
              restoring_workspace: Rc::new(Cell::new(false)),
              restoring_from: Rc::default(),
@@ -5678,7 +5677,7 @@ index 66618e9..be648d1 100644
          }
      }
  
-@@ -2396,6 +2579,52 @@ impl Workspace {
+@@ -2483,6 +2666,52 @@ impl Workspace {
          open_mode: OpenMode,
          cx: &mut App,
      ) -> Task<anyhow::Result<OpenResult>> {
@@ -5731,7 +5730,7 @@ index 66618e9..be648d1 100644
          #[cfg(target_os = "windows")]
          let wsl_path = abs_paths
              .iter()
-@@ -2413,7 +2642,10 @@ impl Workspace {
+@@ -2500,7 +2729,10 @@ impl Workspace {
  
          let db = WorkspaceDb::global(cx);
          let kvp = db::kvp::KeyValueStore::global(cx);
@@ -5743,10 +5742,13 @@ index 66618e9..be648d1 100644
              let mut paths_to_open = Vec::with_capacity(abs_paths.len());
              for path in abs_paths.into_iter() {
                  if let Some(canonical) = app_state.fs.canonicalize(&path).await.ok() {
-@@ -2503,6 +2735,11 @@ impl Workspace {
-                         .unwrap_or(false);
+@@ -2594,8 +2826,13 @@ impl Workspace {
+                     .map(|w| w.centered_layout)
+                     .unwrap_or(false);
  
-                     let workspace = window.update(cx, |multi_workspace, window, cx| {
+-                let (workspace, opening_items) =
++                let Some((workspace, opening_items)) =
+                     window.update(cx, |multi_workspace, window, cx| {
 +                        if should_open
 +                            .is_some_and(|should_open| !should_open(multi_workspace, window, cx))
 +                        {
@@ -5755,20 +5757,21 @@ index 66618e9..be648d1 100644
                          let workspace = cx.new(|cx| {
                              let mut workspace = Workspace::new(
                                  Some(workspace_id),
-@@ -2532,8 +2769,11 @@ impl Workspace {
+@@ -2632,8 +2869,11 @@ impl Workspace {
                                  unreachable!()
                              }
                          }
--                        workspace
-+                        Some(workspace)
-                     })?;
-+                    let Some(workspace) = workspace else {
-+                        return Ok(None);
-+                    };
-                     (window, workspace)
-                 } else {
-                     let window_bounds_override = window_bounds_env_override();
-@@ -2665,7 +2905,7 @@ impl Workspace {
+-                        (workspace, opening_items)
+-                    })?;
++                        Some((workspace, opening_items))
++                    })?
++                else {
++                    return Ok(None);
++                };
+                 (window, workspace, opening_items)
+             } else {
+                 let window_bounds_override = window_bounds_env_override();
+@@ -2745,7 +2985,7 @@ impl Workspace {
                  })
                  .log_err();
  
@@ -5777,7 +5780,7 @@ index 66618e9..be648d1 100644
                  window
                      .update(cx, |_, window, _cx| {
                          window.activate_window();
-@@ -2682,12 +2922,12 @@ impl Workspace {
+@@ -2762,12 +3002,12 @@ impl Workspace {
                  })
                  .log_err();
  
@@ -5793,7 +5796,7 @@ index 66618e9..be648d1 100644
      }
  
      pub fn project_group_key(&self, cx: &App) -> ProjectGroupKey {
-@@ -2716,45 +2956,42 @@ impl Workspace {
+@@ -2796,45 +3036,42 @@ impl Workspace {
  
      pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
          let left_dock = self.left_dock.read(cx);
@@ -5870,7 +5873,7 @@ index 66618e9..be648d1 100644
      }
  
      pub fn set_dock_structure(
-@@ -3984,8 +4221,33 @@ impl Workspace {
+@@ -4064,8 +4301,33 @@ impl Workspace {
          close_intent: CloseIntent,
          window: &mut Window,
          cx: &mut Context<Self>,
@@ -5904,7 +5907,7 @@ index 66618e9..be648d1 100644
  
          cx.spawn_in(window, async move |this, cx| {
              this.update(cx, |this, _| {
-@@ -4049,7 +4311,7 @@ impl Workspace {
+@@ -4129,7 +4391,7 @@ impl Workspace {
                          }
                      }
                  }
@@ -5913,7 +5916,7 @@ index 66618e9..be648d1 100644
                      _ = cx.update(|_window, cx| {
                          let multi_workspace = cx
                              .windows()
-@@ -4092,15 +4354,16 @@ impl Workspace {
+@@ -4172,15 +4434,16 @@ impl Workspace {
                      this.save_all_internal(
                          SaveIntent::Close,
                          allow_hot_exit_serialization,
@@ -5933,7 +5936,7 @@ index 66618e9..be648d1 100644
                  && !save_last_workspace
                  && save_result.as_ref().is_ok_and(|&res| res)
              {
-@@ -4116,6 +4379,7 @@ impl Workspace {
+@@ -4196,6 +4459,7 @@ impl Workspace {
          self.save_all_internal(
              action.save_intent.unwrap_or(SaveIntent::SaveAll),
              true,
@@ -5941,7 +5944,7 @@ index 66618e9..be648d1 100644
              window,
              cx,
          )
-@@ -4204,10 +4468,23 @@ impl Workspace {
+@@ -4284,10 +4548,23 @@ impl Workspace {
          state.task.clone().unwrap()
      }
  
@@ -5965,7 +5968,7 @@ index 66618e9..be648d1 100644
          window: &mut Window,
          cx: &mut Context<Self>,
      ) -> Task<Result<bool>> {
-@@ -4289,6 +4566,7 @@ impl Workspace {
+@@ -4369,6 +4646,7 @@ impl Workspace {
                  dirty_items
              };
  
@@ -5973,7 +5976,7 @@ index 66618e9..be648d1 100644
              for (pane, item) in dirty_items {
                  let (singleton, project_entry_ids) = cx.update(|_, cx| {
                      (
-@@ -4296,12 +4574,31 @@ impl Workspace {
+@@ -4376,12 +4654,31 @@ impl Workspace {
                          item.project_entry_ids(cx),
                      )
                  })?;
@@ -6006,7 +6009,7 @@ index 66618e9..be648d1 100644
              Ok(true)
          })
      }
-@@ -5209,6 +5506,9 @@ impl Workspace {
+@@ -5289,6 +5586,9 @@ impl Workspace {
      // Otherwise, focusing the center pane triggers dismiss_zoomed_items_to_reveal
      // which closes the zoomed dock.
      pub fn fallback_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
@@ -6016,7 +6019,7 @@ index 66618e9..be648d1 100644
          self.all_docks()
              .into_iter()
              .find_map(|dock| {
-@@ -5286,7 +5586,9 @@ impl Workspace {
+@@ -5366,7 +5666,9 @@ impl Workspace {
              .detach();
          self.panes.push(pane.clone());
  
@@ -6027,7 +6030,7 @@ index 66618e9..be648d1 100644
  
          cx.emit(Event::PaneAdded(pane.clone()));
          pane
-@@ -5469,6 +5771,10 @@ impl Workspace {
+@@ -5549,6 +5851,10 @@ impl Workspace {
              };
  
              pane.update_in(cx, |pane, window, cx| {
@@ -6038,7 +6041,7 @@ index 66618e9..be648d1 100644
                  pane.open_item(
                      project_entry_id,
                      project_path,
-@@ -5763,7 +6069,7 @@ impl Workspace {
+@@ -5843,7 +6149,7 @@ impl Workspace {
                          let Some(pane) = pane.upgrade() else {
                              return;
                          };
@@ -6047,7 +6050,7 @@ index 66618e9..be648d1 100644
                          pane.update(cx, |pane, cx| {
                              pane.open_item(
                                  entry_id, path, focus_item, true, true, None, window, cx,
-@@ -7114,17 +7420,12 @@ impl Workspace {
+@@ -7194,17 +7500,12 @@ impl Workspace {
          self.update_window_title(window, cx);
      }
  
@@ -6071,7 +6074,7 @@ index 66618e9..be648d1 100644
          match &self.active_workspace_id {
              Some(active_workspace_id) => active_workspace_id.get() == self.weak_self.entity_id(),
              None => true,
-@@ -7132,7 +7433,7 @@ impl Workspace {
+@@ -7212,7 +7513,7 @@ impl Workspace {
      }
  
      fn update_window_title(&mut self, window: &mut Window, cx: &mut App) {
@@ -6080,7 +6083,7 @@ index 66618e9..be648d1 100644
              return;
          }
          self.apply_window_title(window, cx);
-@@ -7290,7 +7591,7 @@ impl Workspace {
+@@ -7370,7 +7671,7 @@ impl Workspace {
      }
  
      fn update_window_edited(&mut self, window: &mut Window, cx: &mut App) {
@@ -6089,7 +6092,7 @@ index 66618e9..be648d1 100644
              return;
          }
          let is_edited = self.is_window_edited(cx);
-@@ -7975,6 +8276,10 @@ impl Workspace {
+@@ -8055,6 +8356,10 @@ impl Workspace {
          self.database_id
      }
  
@@ -6100,7 +6103,7 @@ index 66618e9..be648d1 100644
      #[cfg(any(test, feature = "test-support"))]
      pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
          self.database_id = Some(id);
-@@ -7985,6 +8290,9 @@ impl Workspace {
+@@ -8065,6 +8370,9 @@ impl Workspace {
      }
  
      fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -6110,7 +6113,7 @@ index 66618e9..be648d1 100644
          let Some(display) = window.display(cx) else {
              return Task::ready(());
          };
-@@ -8030,10 +8338,29 @@ impl Workspace {
+@@ -8110,10 +8418,29 @@ impl Workspace {
      /// to the DB immediately. Returns a task the caller can await to ensure the
      /// writes complete before the process exits.
      pub fn flush_serialization(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -6140,7 +6143,7 @@ index 66618e9..be648d1 100644
          let serializable_items = self
              .panes
              .iter()
-@@ -8043,7 +8370,7 @@ impl Workspace {
+@@ -8123,7 +8450,7 @@ impl Workspace {
                  items.entry(item.item_id()).or_insert(item);
                  items
              });
@@ -6149,7 +6152,7 @@ index 66618e9..be648d1 100644
              .into_values()
              .filter_map(|item| {
                  let item_id = item.item_id();
-@@ -8053,15 +8380,48 @@ impl Workspace {
+@@ -8133,15 +8460,48 @@ impl Workspace {
                          .with_context(|| format!("flushing serialization of item {item_id:?}"))
                  })
              })
@@ -6204,7 +6207,7 @@ index 66618e9..be648d1 100644
          })
      }
  
-@@ -8132,7 +8492,7 @@ impl Workspace {
+@@ -8212,7 +8572,7 @@ impl Workspace {
          } else if removing_active_pane {
              let fallback_pane = self.panes.last().unwrap().clone();
              self.set_active_pane(&fallback_pane, window, cx);
@@ -6213,7 +6216,7 @@ index 66618e9..be648d1 100644
                  fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
              }
          }
-@@ -8143,6 +8503,9 @@ impl Workspace {
+@@ -8223,6 +8583,9 @@ impl Workspace {
      }
  
      fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6223,7 +6226,7 @@ index 66618e9..be648d1 100644
          if self._schedule_serialize_workspace.is_none() {
              self._schedule_serialize_workspace =
                  Some(cx.spawn_in(window, async move |this, cx| {
-@@ -8160,11 +8523,87 @@ impl Workspace {
+@@ -8240,11 +8603,87 @@ impl Workspace {
      }
  
      fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -6311,7 +6314,7 @@ index 66618e9..be648d1 100644
              window: &mut Window,
              cx: &mut App,
          ) -> SerializedPaneGroup {
-@@ -8178,110 +8617,177 @@ impl Workspace {
+@@ -8258,110 +8697,177 @@ impl Workspace {
                      axis: SerializedAxis(*axis),
                      children: members
                          .iter()
@@ -6580,7 +6583,7 @@ index 66618e9..be648d1 100644
      }
  
      fn workspace_location(&self, cx: &App) -> WorkspaceLocation {
-@@ -8351,6 +8857,9 @@ impl Workspace {
+@@ -8431,6 +8937,9 @@ impl Workspace {
          &mut self,
          item: Box<dyn SerializableItemHandle>,
      ) -> Result<()> {
@@ -6590,7 +6593,7 @@ index 66618e9..be648d1 100644
          self.serializable_items_tx
              .unbounded_send(item)
              .map_err(|err| anyhow!("failed to send serializable item over channel: {err}"))
-@@ -8361,6 +8870,18 @@ impl Workspace {
+@@ -8441,6 +8950,18 @@ impl Workspace {
          paths_to_open: Vec<Option<ProjectPath>>,
          window: &mut Window,
          cx: &mut Context<Workspace>,
@@ -6609,7 +6612,7 @@ index 66618e9..be648d1 100644
      ) -> Task<Result<Vec<Option<Box<dyn ItemHandle>>>>> {
          cx.spawn_in(window, async move |workspace, cx| {
              let recent_navigation_history = serialized_workspace.recent_navigation_history.clone();
-@@ -8376,8 +8897,15 @@ impl Workspace {
+@@ -8456,8 +8977,15 @@ impl Workspace {
              // Traverse the splits tree and add to things
              if let Some((group, active_pane, items)) = serialized_workspace
                  .center_group
@@ -6627,7 +6630,7 @@ index 66618e9..be648d1 100644
              {
                  center_items = Some(items);
                  center_group = Some((group, active_pane))
-@@ -8446,7 +8974,11 @@ impl Workspace {
+@@ -8526,7 +9054,11 @@ impl Workspace {
  
                      if let Some(active_pane) = active_pane {
                          workspace.set_active_pane(&active_pane, window, cx);
@@ -6640,7 +6643,7 @@ index 66618e9..be648d1 100644
                      } else {
                          workspace.set_active_pane(&workspace.center.first_pane(), window, cx);
                      }
-@@ -8492,7 +9024,8 @@ impl Workspace {
+@@ -8572,7 +9104,8 @@ impl Workspace {
                          }
                      }
                      if let Some(item) = kept_item_in_use {
@@ -6650,7 +6653,7 @@ index 66618e9..be648d1 100644
                      }
                  }
  
-@@ -8537,12 +9070,20 @@ impl Workspace {
+@@ -8617,12 +9150,20 @@ impl Workspace {
                  workspace.restoring_from.borrow_mut().take();
              })?;
  
@@ -6672,74 +6675,99 @@ index 66618e9..be648d1 100644
                  item_ids_by_kind
                      .into_iter()
                      .map(|(item_kind, loaded_items)| {
-@@ -9982,9 +10523,31 @@ impl Drop for StopRestoringOnDrop {
+@@ -10131,28 +10672,50 @@ impl PendingWorkspaceItems {
+     }
+ 
+     fn open(self, window: &mut Window, cx: &mut Context<Workspace>) -> Task<Result<OpenedItems>> {
++        self.open_internal(false, true, None, window, cx)
++    }
++
++    fn open_internal(
++        self,
++        strict_items: bool,
++        commit_persistence: bool,
++        reconnect_items: Option<ReconnectRestoreState>,
++        window: &mut Window,
++        cx: &mut Context<Workspace>,
++    ) -> Task<Result<OpenedItems>> {
+         let restored_items = self.serialized_workspace.map(|serialized_workspace| {
+-            Workspace::load_workspace(
+-                serialized_workspace,
+-                self.project_paths
+-                    .iter()
+-                    .map(|(_, project_path)| project_path)
+-                    .cloned()
+-                    .collect(),
+-                window,
+-                cx,
+-            )
++            let paths_to_open = self
++                .project_paths
++                .iter()
++                .map(|(_, project_path)| project_path)
++                .cloned()
++                .collect();
++            if commit_persistence {
++                Workspace::load_workspace(serialized_workspace, paths_to_open, window, cx)
++            } else {
++                Workspace::load_workspace_inner(
++                    serialized_workspace,
++                    paths_to_open,
++                    strict_items,
++                    false,
++                    reconnect_items,
++                    window,
++                    cx,
++                )
++            }
+         });
+         finish_opening_items(
+             restored_items,
+             self.project_paths,
+             self.restoring,
++            strict_items,
+             window,
+             cx,
+         )
+     }
  }
  
++#[cfg(test)]
  fn open_items(
+     workspace: &mut Workspace,
+     serialized_workspace: Option<SerializedWorkspace>,
+@@ -10163,10 +10726,30 @@ fn open_items(
+     PendingWorkspaceItems::new(workspace, serialized_workspace, project_paths).open(window, cx)
+ }
+ 
++fn open_items_internal(
 +    workspace: &mut Workspace,
 +    serialized_workspace: Option<SerializedWorkspace>,
-+    project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
++    project_paths: Vec<(PathBuf, Option<ProjectPath>)>,
++    strict_items: bool,
++    commit_persistence: bool,
++    reconnect_items: Option<ReconnectRestoreState>,
 +    window: &mut Window,
 +    cx: &mut Context<Workspace>,
-+) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
-+    open_items_internal(
-+        workspace,
-+        serialized_workspace,
-+        project_paths_to_open,
-+        false,
-+        true,
-+        None,
++) -> Task<Result<OpenedItems>> {
++    PendingWorkspaceItems::new(workspace, serialized_workspace, project_paths).open_internal(
++        strict_items,
++        commit_persistence,
++        reconnect_items,
 +        window,
 +        cx,
 +    )
 +}
 +
-+fn open_items_internal(
-     workspace: &mut Workspace,
-     serialized_workspace: Option<SerializedWorkspace>,
+ fn finish_opening_items(
+     restored_items: Option<Task<Result<Vec<Option<Box<dyn ItemHandle>>>>>>,
      mut project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
+     restoring: Option<StopRestoringOnDrop>,
 +    strict_items: bool,
-+    commit_persistence: bool,
-+    reconnect_items: Option<ReconnectRestoreState>,
-     window: &mut Window,
-     cx: &mut Context<Workspace>,
- ) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
-@@ -10002,16 +10565,24 @@ fn open_items(
-             }
-         });
-     let restored_items = serialized_workspace.map(|serialized_workspace| {
--        Workspace::load_workspace(
--            serialized_workspace,
--            project_paths_to_open
--                .iter()
--                .map(|(_, project_path)| project_path)
--                .cloned()
--                .collect(),
--            window,
--            cx,
--        )
-+        let paths_to_open = project_paths_to_open
-+            .iter()
-+            .map(|(_, project_path)| project_path)
-+            .cloned()
-+            .collect();
-+        if commit_persistence {
-+            Workspace::load_workspace(serialized_workspace, paths_to_open, window, cx)
-+        } else {
-+            Workspace::load_workspace_inner(
-+                serialized_workspace,
-+                paths_to_open,
-+                strict_items,
-+                false,
-+                reconnect_items,
-+                window,
-+                cx,
-+            )
-+        }
-     });
- 
-     cx.spawn_in(window, async move |workspace, cx| {
-@@ -10094,6 +10665,11 @@ fn open_items(
+     window: &Window,
+     cx: &Context<Workspace>,
+ ) -> Task<Result<OpenedItems>> {
+@@ -10250,6 +10833,11 @@ fn finish_opening_items(
  
          let tasks = futures::future::join_all(tasks);
          for (ix, path_open_result) in tasks.await.into_iter().flatten() {
@@ -6751,7 +6779,7 @@ index 66618e9..be648d1 100644
              opened_items[ix] = Some(path_open_result);
          }
  
-@@ -11192,10 +11768,15 @@ pub async fn apply_restored_multiworkspace_state(
+@@ -11348,10 +11936,15 @@ pub async fn apply_restored_multiworkspace_state(
      if !project_groups.is_empty() {
          // Resolve linked worktree paths to their main repo paths so
          // stale keys from previous sessions get normalized and deduped.
@@ -6770,7 +6798,7 @@ index 66618e9..be648d1 100644
                  continue;
              }
              let mut resolved_paths = Vec::new();
-@@ -11211,9 +11792,15 @@ pub async fn apply_restored_multiworkspace_state(
+@@ -11367,9 +11960,15 @@ pub async fn apply_restored_multiworkspace_state(
                      resolved_paths.push(path.to_path_buf());
                  }
              }
@@ -6788,7 +6816,7 @@ index 66618e9..be648d1 100644
                  resolved_groups.push(SerializedProjectGroupState {
                      key: resolved,
                      expanded,
-@@ -11467,6 +12054,8 @@ async fn join_channel_internal(
+@@ -11623,6 +12222,8 @@ async fn join_channel_internal(
  
  fn serialize_pane_handle(
      pane_handle: &Entity<Pane>,
@@ -6797,7 +6825,7 @@ index 66618e9..be648d1 100644
      window: &mut Window,
      cx: &mut App,
  ) -> SerializedPane {
-@@ -11483,7 +12072,13 @@ fn serialize_pane_handle(
+@@ -11639,7 +12240,13 @@ fn serialize_pane_handle(
              .items()
              .enumerate()
              .filter_map(|(index, handle)| {
@@ -6812,7 +6840,7 @@ index 66618e9..be648d1 100644
                      if pinned_region.contains(&index) {
                          pinned_count -= 1;
                      }
-@@ -11491,15 +12086,19 @@ fn serialize_pane_handle(
+@@ -11647,15 +12254,19 @@ fn serialize_pane_handle(
                  };
  
                  Some(SerializedItem {
@@ -6837,7 +6865,7 @@ index 66618e9..be648d1 100644
      };
  
      SerializedPane::new(items, active, pinned_count)
-@@ -11665,8 +12264,13 @@ fn matches_remote_location(
+@@ -11821,8 +12432,13 @@ fn matches_remote_location(
      requested: &RemoteConnectionOptions,
  ) -> bool {
      match (connection, requested) {
@@ -6853,7 +6881,7 @@ index 66618e9..be648d1 100644
          }
          (RemoteConnectionOptions::Wsl(connection), RemoteConnectionOptions::Wsl(requested)) => {
              // The WSL username is not consistently populated in the workspace location, so ignore it for now.
-@@ -11675,7 +12279,10 @@ fn matches_remote_location(
+@@ -11831,7 +12447,10 @@ fn matches_remote_location(
          (
              RemoteConnectionOptions::Docker(connection),
              RemoteConnectionOptions::Docker(requested),
@@ -6865,7 +6893,7 @@ index 66618e9..be648d1 100644
          #[cfg(any(test, feature = "test-support"))]
          (RemoteConnectionOptions::Mock(connection), RemoteConnectionOptions::Mock(requested)) => {
              connection.id == requested.id
-@@ -11684,35 +12291,48 @@ fn matches_remote_location(
+@@ -11840,35 +12459,48 @@ fn matches_remote_location(
      }
  }
  
@@ -6940,7 +6968,7 @@ index 66618e9..be648d1 100644
      }
  }
  
-@@ -11837,16 +12457,23 @@ pub fn find_existing_workspace(
+@@ -11993,16 +12625,23 @@ pub fn find_existing_workspace(
                          }
  
                          let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
@@ -6974,7 +7002,7 @@ index 66618e9..be648d1 100644
                              }
                          };
  
-@@ -12337,6 +12964,28 @@ pub fn create_and_open_local_file(
+@@ -12476,6 +13115,28 @@ pub fn create_and_open_local_file(
      })
  }
  
@@ -7003,7 +7031,7 @@ index 66618e9..be648d1 100644
  pub fn open_remote_project_with_new_connection(
      window: WindowHandle<MultiWorkspace>,
      remote_connection: Arc<dyn RemoteConnection>,
-@@ -12344,27 +12993,51 @@ pub fn open_remote_project_with_new_connection(
+@@ -12483,27 +13144,51 @@ pub fn open_remote_project_with_new_connection(
      delegate: Arc<dyn RemoteClientDelegate>,
      app_state: Arc<AppState>,
      paths: Vec<PathBuf>,
@@ -7065,7 +7093,7 @@ index 66618e9..be648d1 100644
          };
  
          let project = cx.update(|cx| {
-@@ -12380,7 +13053,7 @@ pub fn open_remote_project_with_new_connection(
+@@ -12519,7 +13204,7 @@ pub fn open_remote_project_with_new_connection(
              )
          });
  
@@ -7074,7 +7102,7 @@ index 66618e9..be648d1 100644
              project,
              paths,
              workspace_id,
-@@ -12389,9 +13062,16 @@ pub fn open_remote_project_with_new_connection(
+@@ -12528,9 +13213,16 @@ pub fn open_remote_project_with_new_connection(
              window,
              None,
              None,
@@ -7091,7 +7119,7 @@ index 66618e9..be648d1 100644
          Ok((Some(workspace), items))
      })
  }
-@@ -12419,12 +13099,63 @@ pub fn open_remote_project_with_existing_connection(
+@@ -12558,12 +13250,63 @@ pub fn open_remote_project_with_existing_connection(
              window,
              provisional_project_group_key,
              source_workspace,
@@ -7156,7 +7184,7 @@ index 66618e9..be648d1 100644
  async fn open_remote_project_inner(
      project: Entity<Project>,
      paths: Vec<PathBuf>,
-@@ -12434,17 +13165,32 @@ async fn open_remote_project_inner(
+@@ -12573,17 +13316,32 @@ async fn open_remote_project_inner(
      window: WindowHandle<MultiWorkspace>,
      provisional_project_group_key: Option<ProjectGroupKey>,
      source_workspace: Option<WeakEntity<Workspace>>,
@@ -7195,7 +7223,7 @@ index 66618e9..be648d1 100644
          match result {
              Ok((_, project_path)) => {
                  project_paths_to_open.push((path, Some(project_path)));
-@@ -12455,80 +13201,247 @@ async fn open_remote_project_inner(
+@@ -12594,80 +13352,247 @@ async fn open_remote_project_inner(
          };
      }
  
@@ -7492,7 +7520,7 @@ index 66618e9..be648d1 100644
          && items.iter().all(Option::is_none)
          && let Ok(task) = window.update(cx, |_, window, cx| {
              workspace.update(cx, |workspace, cx| workspace.open_readme(window, cx))
-@@ -12537,6 +13450,138 @@ async fn open_remote_project_inner(
+@@ -12676,6 +13601,144 @@ async fn open_remote_project_inner(
          task.await;
      }
  
@@ -7572,7 +7600,13 @@ index 66618e9..be648d1 100644
 +                return (should_replace.map(|_| None), restore_origin);
 +            }
 +            revoke_remote_workspace_writers(&app_state, workspace_id, &workspace, cx);
-+            workspace.update(cx, |workspace, _| workspace.suppress_serialization = false);
++            workspace.update(cx, |workspace, _cx| {
++                workspace.suppress_serialization = false;
++                #[cfg(target_os = "macos")]
++                if title_bar_in_status_bar(_cx) {
++                    update_traffic_light_position(window, _cx);
++                }
++            });
 +            multi_workspace.replace_active_workspace(workspace.clone(), source_workspace, window, cx);
 +            window.activate_window();
 +            workspace.update(cx, |workspace, cx| workspace.update_window_edited(window, cx));
@@ -7631,7 +7665,7 @@ index 66618e9..be648d1 100644
      workspace.update(cx, |workspace, cx| {
          for error in project_path_errors {
              if error.error_code() == proto::ErrorCode::DevServerProjectPathDoesNotExist {
-@@ -12549,10 +13594,10 @@ async fn open_remote_project_inner(
+@@ -12688,10 +13751,10 @@ async fn open_remote_project_inner(
          }
      });
  
@@ -7644,7 +7678,7 @@ index 66618e9..be648d1 100644
  }
  
  fn deserialize_remote_project(
-@@ -12562,12 +13607,10 @@ fn deserialize_remote_project(
+@@ -12701,12 +13764,10 @@ fn deserialize_remote_project(
  ) -> Task<Result<(WorkspaceId, Option<SerializedWorkspace>)>> {
      let db = cx.update(|cx| WorkspaceDb::global(cx));
      cx.background_spawn(async move {
@@ -7659,7 +7693,7 @@ index 66618e9..be648d1 100644
          let workspace_id = if let Some(workspace_id) =
              serialized_workspace.as_ref().map(|workspace| workspace.id)
          {
-@@ -13305,11 +14348,10 @@ pub fn remote_workspace_position_from_db(
+@@ -13451,11 +14512,10 @@ pub fn remote_workspace_position_from_db(
      let kvp = db::kvp::KeyValueStore::global(cx);
  
      cx.background_spawn(async move {
@@ -7673,7 +7707,7 @@ index 66618e9..be648d1 100644
  
          let (window_bounds, display) = if let Some(bounds) = window_bounds_env_override() {
              (Some(WindowBounds::Windowed(bounds)), None)
-@@ -13507,6 +14549,602 @@ mod tests {
+@@ -14181,6 +15241,602 @@ mod tests {
          );
      }
  
@@ -8276,7 +8310,7 @@ index 66618e9..be648d1 100644
      #[test]
      fn test_render_window_title_format_omits_empty_segments() {
          let context = WindowTitleContext {
-@@ -19871,7 +21509,7 @@ mod tests {
+@@ -20545,7 +22201,7 @@ mod tests {
                  }
                  pane.set_pinned_count(pinned_count);
              });
@@ -8285,7 +8319,7 @@ index 66618e9..be648d1 100644
          })
      }
  
-@@ -19892,6 +21530,8 @@ mod tests {
+@@ -20566,6 +22222,8 @@ mod tests {
                          &weak_pane,
                          WorkspaceId::from_i64(1),
                          workspace,
@@ -8295,7 +8329,7 @@ index 66618e9..be648d1 100644
                      )
                      .await
 diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
-index 1784836..cccbb2f 100644
+index df5e897..4d91702 100644
 --- a/crates/zed/src/zed.rs
 +++ b/crates/zed/src/zed.rs
 @@ -655,7 +655,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {

@@ -4,11 +4,51 @@ Date: Sun, 11 Oct 2026 11:28:27 +0300
 Subject: [PATCH 01/11] Move the macOS title bar into the status bar
 
 
+diff --git a/Cargo.lock b/Cargo.lock
+index b7fbdc6..976b5f1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -22525,6 +22525,7 @@ dependencies = [
+  "managed_resources",
+  "markdown",
+  "menu",
++ "objc2-app-kit 0.3.2",
+  "parking_lot",
+  "paths",
+  "postage",
+@@ -22532,6 +22533,7 @@ dependencies = [
+  "project",
+  "proptest",
+  "proptest-derive",
++ "raw-window-handle",
+  "release_channel",
+  "remote",
+  "schemars 1.0.4",
+diff --git a/Cargo.toml b/Cargo.toml
+index 93ac320..b510cfa 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -668,6 +668,7 @@ nanoid = "0.4"
+ nbformat = "3.0.0"
+ nix = "0.30"
+ nucleo = { package = "nucleo-matcher", version = "0.3" }
++objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
+ objc2-core-foundation = { version = "=0.3.2", default-features = false }
+ objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer"] }
+ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+@@ -728,6 +729,7 @@ pulldown-cmark = { version = "0.13.0", default-features = false }
+ quick-xml = "0.41"
+ quote = "1.0.9"
+ rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
++raw-window-handle = "0.6"
+ rayon = "1.8"
+ regex = { version = "1.5", default-features = false, features = ["std", "perf"] }
+ # WARNING: If you change this, you must also publish a new version of zed-reqwest to crates.io
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index e639389..81c797b 100644
+index 6395cf2..cd96584 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
-@@ -616,6 +616,9 @@
+@@ -623,6 +623,9 @@
    //    on notched displays, the area around the notch.
    //     "simple"
    "fullscreen_mode": "native",
@@ -82,58 +122,6 @@ index 1732ae5..76b86e3 100644
              .when(!right_window_controls, |this| this.pr_1p5())
              .gap_1()
              .justify_between()
-diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index 956dc7d..491f6b2 100644
---- a/crates/gpui/src/platform.rs
-+++ b/crates/gpui/src/platform.rs
-@@ -1439,6 +1439,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
-     fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
-     #[cfg(target_os = "macos")]
-     fn set_native_titlebar_visibility(&self, _visible: bool) {}
-+    #[cfg(target_os = "macos")]
-+    fn traffic_light_size(&self) -> Option<Size<Pixels>> {
-+        None
-+    }
-     fn show_character_palette(&self) {}
-     fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
-     fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
-diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index e53783d..4b74f4c 100644
---- a/crates/gpui/src/window.rs
-+++ b/crates/gpui/src/window.rs
-@@ -3690,6 +3690,12 @@ impl Window {
-         self.platform_window.set_native_titlebar_visibility(visible);
-     }
- 
-+    /// Returns the size of a macOS traffic light button, which depends on the SDK the app links against.
-+    #[cfg(target_os = "macos")]
-+    pub fn traffic_light_size(&self) -> Option<Size<Pixels>> {
-+        self.platform_window.traffic_light_size()
-+    }
-+
-     /// Sets the application identifier.
-     pub fn set_app_id(&mut self, app_id: &str) {
-         self.platform_window.set_app_id(app_id);
-diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index 2052b3a..6db13b9 100644
---- a/crates/gpui_macos/src/window.rs
-+++ b/crates/gpui_macos/src/window.rs
-@@ -1734,6 +1734,15 @@ impl PlatformWindow for MacWindow {
-         state.move_traffic_light();
-     }
- 
-+    fn traffic_light_size(&self) -> Option<Size<Pixels>> {
-+        let state = self.0.lock();
-+        let frame = state.traffic_light_buttons()?.close.frame();
-+        Some(size(
-+            Pixels::from(frame.size.width),
-+            Pixels::from(frame.size.height),
-+        ))
-+    }
-+
-     fn scale_factor(&self) -> f32 {
-         self.0.as_ref().lock().scale_factor()
-     }
 diff --git a/crates/platform_title_bar/src/platform_title_bar.rs b/crates/platform_title_bar/src/platform_title_bar.rs
 index 1620341..9c8c07e 100644
 --- a/crates/platform_title_bar/src/platform_title_bar.rs
@@ -231,10 +219,10 @@ index 55936ef..4200718 100644
              .debug_selector(|| "system-window-tabs".into())
              .w_full()
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 60dece0..d79a5a4 100644
+index 04757dd..2420dc2 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
-@@ -1099,6 +1099,7 @@ impl VsCodeSettings {
+@@ -1100,6 +1100,7 @@ impl VsCodeSettings {
              reveal_if_open: self.read_bool("workbench.editor.revealIfOpen"),
              restore_on_startup: None,
              window_decorations: None,
@@ -259,10 +247,10 @@ index ff17532..ea9acd4 100644
      /// Default: false
      pub focus_follows_mouse: Option<FocusFollowsMouse>,
 diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
-index 306122b..f33dcf4 100644
+index 2cc2e50..fae0e3a 100644
 --- a/crates/sidebar/src/sidebar.rs
 +++ b/crates/sidebar/src/sidebar.rs
-@@ -39,12 +39,14 @@ use menu::{
+@@ -41,12 +41,14 @@ use menu::{
      Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
  };
  use notifications::status_toast::StatusToast;
@@ -279,7 +267,7 @@ index 306122b..f33dcf4 100644
  
  use serde::{Deserialize, Serialize};
  use settings::{Settings as _, SettingsStore};
-@@ -7601,7 +7603,7 @@ impl Sidebar {
+@@ -7656,7 +7658,7 @@ impl Sidebar {
      fn render_sidebar_header(
          &self,
          no_open_projects: bool,
@@ -288,7 +276,7 @@ index 306122b..f33dcf4 100644
          cx: &mut Context<Self>,
      ) -> impl IntoElement {
          let has_query = self.has_filter_query(cx);
-@@ -7611,11 +7613,8 @@ impl Sidebar {
+@@ -7666,11 +7668,8 @@ impl Sidebar {
              right: right_window_controls,
          } = SidebarWindowControls::new(self.side(cx), window, cx);
          let title_bar_visible = TitleBarSettings::is_title_bar_visible(window, cx);
@@ -302,7 +290,7 @@ index 306122b..f33dcf4 100644
  
          h_flex()
              .debug_selector(|| "sidebar-header".into())
-@@ -7632,6 +7631,7 @@ impl Sidebar {
+@@ -7687,6 +7686,7 @@ impl Sidebar {
                          right_window_controls,
                          no_open_projects,
                      ),
@@ -310,7 +298,7 @@ index 306122b..f33dcf4 100644
                      Decorations::Server => header.mt_px().pb_px(),
                  }
              })
-@@ -7647,6 +7647,9 @@ impl Sidebar {
+@@ -7702,6 +7702,9 @@ impl Sidebar {
                      this
                  }
              })
@@ -421,6 +409,21 @@ index 4295f3c..77c01fd 100644
      }
  }
  
+diff --git a/crates/workspace/Cargo.toml b/crates/workspace/Cargo.toml
+index 17b450e..c83290d 100644
+--- a/crates/workspace/Cargo.toml
++++ b/crates/workspace/Cargo.toml
+@@ -73,6 +73,10 @@ util.workspace = true
+ uuid.workspace = true
+ zed_actions.workspace = true
+ 
++[target.'cfg(target_os = "macos")'.dependencies]
++objc2-app-kit.workspace = true
++raw-window-handle.workspace = true
++
+ [dev-dependencies]
+ client = { workspace = true, features = ["test-support"] }
+ db = { workspace = true, features = ["test-support"] }
 diff --git a/crates/workspace/src/dock.rs b/crates/workspace/src/dock.rs
 index aba52db..febd3cb 100644
 --- a/crates/workspace/src/dock.rs
@@ -474,7 +477,7 @@ index aba52db..febd3cb 100644
                              Axis::Vertical => this.h_full().w_full(),
                          })
 diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
-index 2f73cff..3ddd394 100644
+index 2f84ee0..3adf5e8 100644
 --- a/crates/workspace/src/pane.rs
 +++ b/crates/workspace/src/pane.rs
 @@ -9,9 +9,11 @@ use crate::{
@@ -701,10 +704,10 @@ index 3d95d1e..e849fa7 100644
          &mut self,
          multi_workspace: WeakEntity<MultiWorkspace>,
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 9b86cc5..4ce6a5a 100644
+index 6159572..bda9b44 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -325,6 +325,123 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
+@@ -326,6 +326,142 @@ static ZED_WINDOW_POSITION: LazyLock<Option<Point<Pixels>>> = LazyLock::new(|| {
          .and_then(parse_pixel_position_env_var)
  });
  
@@ -726,8 +729,27 @@ index 9b86cc5..4ce6a5a 100644
 +/// (`TRAFFIC_LIGHT_PADDING`) assumes that stock inset, so the centred lights leave up to ~2.5px
 +/// more room before the first tab (compact density): not worth reading the live size every frame.
 +#[cfg(target_os = "macos")]
++fn traffic_light_size(window: &Window) -> Option<Size<Pixels>> {
++    use objc2_app_kit::{NSView, NSWindowButton};
++    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
++
++    let RawWindowHandle::AppKit(appkit) = HasWindowHandle::window_handle(window).ok()?.as_raw()
++    else {
++        return None;
++    };
++    let ns_view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
++    let ns_window = ns_view.window()?;
++    let close_button = ns_window.standardWindowButton(NSWindowButton::CloseButton)?;
++    let frame = close_button.frame();
++    Some(size(
++        Pixels::from(frame.size.width),
++        Pixels::from(frame.size.height),
++    ))
++}
++
++#[cfg(target_os = "macos")]
 +fn update_traffic_light_position(window: &Window, cx: &App) {
-+    let inset = match window.traffic_light_size() {
++    let inset = match traffic_light_size(window) {
 +        Some(button) if title_bar_in_status_bar(cx) => {
 +            // A header shorter than the buttons (tiny UI font) would push them off the window.
 +            ((ui::Tab::content_height(cx) - button.height) / 2.).max(px(0.))
@@ -828,7 +850,7 @@ index 9b86cc5..4ce6a5a 100644
  pub trait TerminalProvider {
      fn spawn(
          &self,
-@@ -1685,6 +1802,12 @@ pub struct Workspace {
+@@ -1732,6 +1868,12 @@ pub struct Workspace {
      /// the window, used to skip title recomputation when unrelated settings
      /// change.
      last_window_title_settings: Option<(String, String)>,
@@ -841,7 +863,7 @@ index 9b86cc5..4ce6a5a 100644
      dirty_items: HashMap<EntityId, Subscription>,
      active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
      leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
-@@ -2074,6 +2197,11 @@ impl Workspace {
+@@ -2142,6 +2284,11 @@ impl Workspace {
  
          let subscriptions = vec![
              cx.observe_window_activation(window, Self::on_window_activation_changed),
@@ -853,7 +875,7 @@ index 9b86cc5..4ce6a5a 100644
              cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                  // Settings can only affect the title through these two values,
                  // so skip the recomputation when they are unchanged.
-@@ -2089,6 +2217,21 @@ impl Workspace {
+@@ -2157,6 +2304,21 @@ impl Workspace {
                  if last_title_settings != Some(title_settings) {
                      this.update_window_title(window, cx);
                  }
@@ -875,7 +897,7 @@ index 9b86cc5..4ce6a5a 100644
              }),
              cx.subscribe_in(
                  &project.read(cx).git_store().clone(),
-@@ -2149,6 +2292,13 @@ impl Workspace {
+@@ -2217,6 +2379,13 @@ impl Workspace {
              this.show_initial_notifications(cx);
          });
  
@@ -889,7 +911,7 @@ index 9b86cc5..4ce6a5a 100644
          let center = PaneGroup::new(center_pane.clone());
  
          Workspace {
-@@ -2184,6 +2334,9 @@ impl Workspace {
+@@ -2252,6 +2421,9 @@ impl Workspace {
              window_edited: false,
              last_window_title: None,
              last_window_title_settings: None,
@@ -899,7 +921,7 @@ index 9b86cc5..4ce6a5a 100644
              dirty_items: Default::default(),
              active_call,
              database_id: workspace_id,
-@@ -3489,12 +3642,18 @@ impl Workspace {
+@@ -3550,12 +3722,18 @@ impl Workspace {
      }
  
      pub fn set_titlebar_item(&mut self, item: AnyView, _: &mut Window, cx: &mut Context<Self>) {
@@ -918,7 +940,7 @@ index 9b86cc5..4ce6a5a 100644
              if self.titlebar_focus_handle.contains_focused(window, cx) {
                  window.focus(&self.fallback_focus_handle(window, cx), cx);
              }
-@@ -9041,6 +9200,35 @@ impl Workspace {
+@@ -9104,6 +9282,35 @@ impl Workspace {
              )
      }
  
@@ -954,7 +976,7 @@ index 9b86cc5..4ce6a5a 100644
      fn render_dock(
          &self,
          position: DockPosition,
-@@ -9159,7 +9347,7 @@ impl Workspace {
+@@ -9222,7 +9429,7 @@ impl Workspace {
          };
  
          let mut parts = Vec::new();
@@ -963,7 +985,7 @@ index 9b86cc5..4ce6a5a 100644
              // The title bar is an ARIA toolbar, so region navigation lands on
              // its first control rather than the toolbar container.
              parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
-@@ -10117,11 +10305,19 @@ impl Render for Workspace {
+@@ -10254,11 +10461,19 @@ impl Render for Workspace {
              log::info!("Rendered first frame");
          }
  
@@ -988,7 +1010,7 @@ index 9b86cc5..4ce6a5a 100644
          let render_padding = |size| {
              (size > 0.0).then(|| {
                  div()
-@@ -10148,6 +10344,18 @@ impl Render for Workspace {
+@@ -10285,6 +10500,18 @@ impl Render for Workspace {
          };
          let centered_paddings = render_centered_paddings(pad_center_pane);
          let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
@@ -1007,7 +1029,7 @@ index 9b86cc5..4ce6a5a 100644
          let ui_font = theme_settings::setup_ui_font(window, cx);
  
          let theme = cx.theme().clone();
-@@ -10185,7 +10393,7 @@ impl Render for Workspace {
+@@ -10322,7 +10549,7 @@ impl Render for Workspace {
              // a tab group: region navigation lands on the first control (per
              // the ARIA toolbar pattern), Tab steps through them, and arrow keys
              // move between them once focus is inside.
@@ -1016,7 +1038,7 @@ index 9b86cc5..4ce6a5a 100644
                  this.child(
                      div()
                          .id("titlebar-region")
-@@ -10215,7 +10423,37 @@ impl Render for Workspace {
+@@ -10352,7 +10579,37 @@ impl Render for Workspace {
                          .child(item),
                  )
              })
@@ -1055,7 +1077,7 @@ index 9b86cc5..4ce6a5a 100644
              .on_modifiers_changed(move |_, _, cx| {
                  for &id in &notification_entities {
                      cx.notify(id);
-@@ -10238,7 +10476,7 @@ impl Render for Workspace {
+@@ -10375,7 +10632,7 @@ impl Render for Workspace {
                              .flex()
                              .flex_col()
                              .overflow_hidden()
@@ -1064,7 +1086,7 @@ index 9b86cc5..4ce6a5a 100644
                              .border_b_1()
                              .border_color(colors.border)
                              .child({
-@@ -10589,6 +10827,17 @@ impl Render for Workspace {
+@@ -10726,6 +10983,17 @@ impl Render for Workspace {
                                          })
                                          .into_any_element(),
                                  };
@@ -1082,7 +1104,7 @@ index 9b86cc5..4ce6a5a 100644
                                  let overlay = div()
                                      .occlude()
                                      .absolute()
-@@ -10603,13 +10852,20 @@ impl Render for Workspace {
+@@ -10740,13 +11008,20 @@ impl Render for Workspace {
                                      return Some(overlay);
                                  }
  
@@ -1104,7 +1126,7 @@ index 9b86cc5..4ce6a5a 100644
                                  })
                              }))
                              .children(self.render_notifications(window, cx)),
-@@ -13827,6 +14083,202 @@ mod tests {
+@@ -14482,6 +14757,202 @@ mod tests {
          );
      }
  
@@ -1330,7 +1352,7 @@ index 7bb4189..8a0a0bf 100644
                  enabled: workspace
                      .focus_follows_mouse
 diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
-index f763a8c..1784836 100644
+index 944a11c..df5e897 100644
 --- a/crates/zed/src/zed.rs
 +++ b/crates/zed/src/zed.rs
 @@ -390,7 +390,10 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
@@ -1346,7 +1368,7 @@ index f763a8c..1784836 100644
          window_bounds: None,
          focus: false,
 diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
-index 1a6f3d0..cea8c48 100644
+index 5f5fd72..3107972 100644
 --- a/docs/src/reference/all-settings.md
 +++ b/docs/src/reference/all-settings.md
 @@ -6475,6 +6475,25 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a

@@ -330,10 +330,10 @@ index 8559bba..1af3763 100644
      }
  }
 diff --git a/crates/git/src/repository.rs b/crates/git/src/repository.rs
-index a6ccbaf..c295338 100644
+index a7bbb3c..a2215fc 100644
 --- a/crates/git/src/repository.rs
 +++ b/crates/git/src/repository.rs
-@@ -4070,6 +4070,9 @@ async fn run_askpass_command(
+@@ -4101,6 +4101,9 @@ async fn run_askpass_command(
          // hooks), so completion is determined by the process itself.
          result = ask_pass.run(None).fuse() => {
              match result {
@@ -344,10 +344,10 @@ index a6ccbaf..c295338 100644
                      Err(anyhow!(REMOTE_CANCELLED_BY_USER))?
                  }
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index ecf1412..ea8d827 100644
+index aa5e760..f4be660 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
-@@ -3996,6 +3996,10 @@ impl Project {
+@@ -4010,6 +4010,10 @@ impl Project {
          }
      }
  
@@ -359,7 +359,7 @@ index ecf1412..ea8d827 100644
          &mut self,
          _: Entity<SettingsObserver>,
 diff --git a/crates/project_benchmarks/src/main.rs b/crates/project_benchmarks/src/main.rs
-index 60afe80..dc9ff10 100644
+index b67c6fe..3ef8948 100644
 --- a/crates/project_benchmarks/src/main.rs
 +++ b/crates/project_benchmarks/src/main.rs
 @@ -48,7 +48,7 @@ impl RemoteClientDelegate for BenchmarkRemoteClient {
@@ -381,7 +381,7 @@ index 60afe80..dc9ff10 100644
                      }
                  }
 diff --git a/crates/recent_projects/src/disconnected_overlay.rs b/crates/recent_projects/src/disconnected_overlay.rs
-index 14b5684..7755fc4 100644
+index 14b5684..a79afa7 100644
 --- a/crates/recent_projects/src/disconnected_overlay.rs
 +++ b/crates/recent_projects/src/disconnected_overlay.rs
 @@ -1,8 +1,12 @@
@@ -730,7 +730,7 @@ index 14b5684..7755fc4 100644
 +            Project::remote(
 +                remote_client.clone(),
 +                app_state.client.clone(),
-+                app_state.node_runtime.clone(),
++                app_state.managed_resources.clone(),
 +                app_state.user_store.clone(),
 +                app_state.languages.clone(),
 +                app_state.fs.clone(),
@@ -893,7 +893,7 @@ index 14b5684..7755fc4 100644
 +            Project::remote(
 +                replacement_remote_client.clone(),
 +                app_state.client.clone(),
-+                app_state.node_runtime.clone(),
++                app_state.managed_resources.clone(),
 +                app_state.user_store.clone(),
 +                app_state.languages.clone(),
 +                app_state.fs.clone(),
@@ -1029,7 +1029,7 @@ index fac31fc..e36b1e0 100644
                      cx.spawn_in(window, async move |_, cx| {
                          open_remote_project(connection.clone(), paths, app_state, open_options, cx)
 diff --git a/crates/recent_projects/src/remote_connections.rs b/crates/recent_projects/src/remote_connections.rs
-index 627687a..22adf7f 100644
+index bfce10e..a9337b0 100644
 --- a/crates/recent_projects/src/remote_connections.rs
 +++ b/crates/recent_projects/src/remote_connections.rs
 @@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
@@ -1166,7 +1166,7 @@ index 627687a..22adf7f 100644
  #[derive(Clone, PartialEq)]
  pub enum Connection {
      Ssh(SshConnection),
-@@ -525,15 +611,20 @@ async fn path_exists(connection: &Arc<dyn RemoteConnection>, path: &Path) -> boo
+@@ -530,15 +616,20 @@ async fn path_exists(connection: &Arc<dyn RemoteConnection>, path: &Path) -> boo
  async fn wait_while_reconnecting(remote_client: &Entity<RemoteClient>, cx: &mut AsyncApp) {
      let (reconnect_ended_tx, reconnect_ended_rx) = oneshot::channel();
      let mut reconnect_ended_tx = Some(reconnect_ended_tx);
@@ -1195,7 +1195,7 @@ index 627687a..22adf7f 100644
      reconnect_ended_rx.await.ok();
  }
  
-@@ -553,6 +644,285 @@ mod tests {
+@@ -557,6 +648,285 @@ mod tests {
      use util::path;
      use workspace::find_existing_workspace;
  
@@ -1481,7 +1481,7 @@ index 627687a..22adf7f 100644
      // Each remote path style is set explicitly, so the client and remote styles differ on every
      // platform the tests run on.
      #[gpui::test]
-@@ -1416,6 +1786,59 @@ mod tests {
+@@ -1431,6 +1801,59 @@ mod tests {
          );
      }
  
@@ -1510,7 +1510,7 @@ index 627687a..22adf7f 100644
 +            Project::remote(
 +                remote_client.clone(),
 +                app_state.client.clone(),
-+                app_state.node_runtime.clone(),
++                app_state.managed_resources.clone(),
 +                app_state.user_store.clone(),
 +                app_state.languages.clone(),
 +                app_state.fs.clone(),
@@ -1542,10 +1542,10 @@ index 627687a..22adf7f 100644
          cx.update(|cx| {
              let state = AppState::test(cx);
 diff --git a/crates/recent_projects/src/remote_servers.rs b/crates/recent_projects/src/remote_servers.rs
-index da25f9f..115bce0 100644
+index bb7d595..64acbe2 100644
 --- a/crates/recent_projects/src/remote_servers.rs
 +++ b/crates/recent_projects/src/remote_servers.rs
-@@ -1606,15 +1606,18 @@ impl RemoteServerProjects {
+@@ -1615,15 +1615,18 @@ impl RemoteServerProjects {
                  return;
              }
          };
@@ -1566,7 +1566,7 @@ index da25f9f..115bce0 100644
          });
  
          let connection = connect(
-@@ -1682,15 +1685,18 @@ impl RemoteServerProjects {
+@@ -1691,15 +1694,18 @@ impl RemoteServerProjects {
              user: None,
          };
  
@@ -2321,7 +2321,7 @@ index bd0e0b9..bcba773 100644
          _cx: &mut AsyncApp,
      ) {
 diff --git a/crates/remote/src/transport/ssh.rs b/crates/remote/src/transport/ssh.rs
-index 1693f5e..85798c7 100644
+index 6822246..035a5d5 100644
 --- a/crates/remote/src/transport/ssh.rs
 +++ b/crates/remote/src/transport/ssh.rs
 @@ -34,6 +34,7 @@ use std::{
@@ -2648,7 +2648,7 @@ index 1693f5e..85798c7 100644
  
              let socket = SshSocket::new(
                  connection_options,
-@@ -1889,6 +2028,14 @@ fn parse_port_forward_spec(spec: &str) -> Result<SshPortForwardOption> {
+@@ -1906,6 +2045,14 @@ fn parse_port_forward_spec(spec: &str) -> Result<SshPortForwardOption> {
  }
  
  impl SshConnectionOptions {
@@ -2663,7 +2663,7 @@ index 1693f5e..85798c7 100644
      pub fn parse_command_line(input: &str) -> Result<Self> {
          let mut hostname: Option<String> = None;
          let mut username: Option<String> = None;
-@@ -2007,6 +2154,7 @@ impl SshConnectionOptions {
+@@ -2024,6 +2171,7 @@ impl SshConnectionOptions {
              nickname: None,
              upload_binary_over_ssh: false,
              connection_timeout: None,
@@ -2671,7 +2671,7 @@ index 1693f5e..85798c7 100644
          })
      }
  
-@@ -3397,4 +3545,125 @@ mod tests {
+@@ -3423,4 +3571,125 @@ mod tests {
              .stderr(Stdio::piped());
          Ok(command)
      }
@@ -3104,10 +3104,10 @@ index a0f8373..cfa034a 100644
          self.active_modal.is_some()
      }
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 056441b..66618e9 100644
+index 881ed02..ffcd782 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -9097,6 +9097,10 @@ impl Workspace {
+@@ -9179,6 +9179,10 @@ impl Workspace {
          self.modal_layer.read(cx).active_modal()
      }
  
@@ -3119,10 +3119,10 @@ index 056441b..66618e9 100644
      /// it will be hidden. If a different modal is active, it will be replaced with the new one.
      /// If no modal is active, the new modal will be shown.
 diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
-index ff6fa55..9fbf74b 100644
+index e9ae583..374fe56 100644
 --- a/crates/zed/src/main.rs
 +++ b/crates/zed/src/main.rs
-@@ -1921,6 +1921,7 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1898,6 +1898,7 @@ pub(crate) async fn restore_or_create_workspace(
      let kvp = cx.update(|cx| KeyValueStore::global(cx));
      if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
          let mut error_count = 0;
@@ -3130,7 +3130,7 @@ index ff6fa55..9fbf74b 100644
          for multi_workspace in multi_workspaces {
              let result = match &multi_workspace.active_workspace.location {
                  SerializedWorkspaceLocation::Local => {
-@@ -1930,12 +1931,6 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1907,12 +1908,6 @@ pub(crate) async fn restore_or_create_workspace(
                  }
                  SerializedWorkspaceLocation::Remote(connection_options) => {
                      let mut connection_options = connection_options.clone();
@@ -3143,7 +3143,7 @@ index ff6fa55..9fbf74b 100644
  
                      let paths = multi_workspace
                          .active_workspace
-@@ -1946,6 +1941,15 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1923,6 +1918,15 @@ pub(crate) async fn restore_or_create_workspace(
                          .collect::<Vec<_>>();
                      let state = multi_workspace.state.clone();
                      async {
@@ -3159,7 +3159,7 @@ index ff6fa55..9fbf74b 100644
                          let window = open_remote_project(
                              connection_options,
                              paths,
-@@ -1979,7 +1983,11 @@ pub(crate) async fn restore_or_create_workspace(
+@@ -1956,7 +1960,11 @@ pub(crate) async fn restore_or_create_workspace(
          }
  
          if error_count > 0 {
