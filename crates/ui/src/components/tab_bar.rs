@@ -66,35 +66,55 @@ pub struct TabRows {
 impl TabRows {
     pub const REMEASURE_EPSILON: Pixels = px(1.);
 
+    pub fn update_width(
+        stored: &mut Option<Pixels>,
+        measured: Option<Pixels>,
+        capacity_widths: Option<(Pixels, Pixels)>,
+    ) -> bool {
+        let Some(new) = measured.filter(|&width| width > px(0.)) else {
+            return false;
+        };
+        let changed = stored.is_none_or(|old| {
+            (old - new).abs() > TabRows::REMEASURE_EPSILON
+                || capacity_widths.is_some_and(|(min_tab_width, filler_width)| {
+                    tab_row_capacity(old, min_tab_width, filler_width)
+                        != tab_row_capacity(new, min_tab_width, filler_width)
+                })
+        });
+        if changed {
+            *stored = Some(new);
+        }
+        changed
+    }
+
     pub fn update_widths(
         &mut self,
         first_row_width: Option<Pixels>,
         full_row_width: Option<Pixels>,
         capacity_widths: Option<(Pixels, Pixels)>,
     ) -> bool {
-        fn update(
-            stored: &mut Option<Pixels>,
-            measured: Option<Pixels>,
-            capacity_widths: Option<(Pixels, Pixels)>,
-        ) -> bool {
-            let Some(new) = measured.filter(|&width| width > px(0.)) else {
-                return false;
-            };
-            let changed = stored.is_none_or(|old| {
-                (old - new).abs() > TabRows::REMEASURE_EPSILON
-                    || capacity_widths.is_some_and(|(min_tab_width, filler_width)| {
-                        tab_row_capacity(old, min_tab_width, filler_width)
-                            != tab_row_capacity(new, min_tab_width, filler_width)
-                    })
-            });
-            if changed {
-                *stored = Some(new);
-            }
-            changed
-        }
-        let changed_first = update(&mut self.first_row_width, first_row_width, capacity_widths);
-        let changed_full = update(&mut self.full_row_width, full_row_width, capacity_widths);
+        let changed_first =
+            Self::update_width(&mut self.first_row_width, first_row_width, capacity_widths);
+        let changed_full =
+            Self::update_width(&mut self.full_row_width, full_row_width, capacity_widths);
         changed_first || changed_full
+    }
+
+    /// Returns the equal grid-column width `(row_width - filler_width) / capacity` for a row
+    /// of `min_width` tabs, so a full row of `capacity` tabs fills `row_width - filler_width`
+    /// with no leftover gap and a partial row aligns each tab to the same column grid.
+    pub fn column_width(
+        row_width: Option<Pixels>,
+        min_width: Pixels,
+        filler_width: Pixels,
+    ) -> Option<Pixels> {
+        let row_width = row_width.filter(|&w| w > px(0.))?;
+        if min_width <= px(0.) {
+            return None;
+        }
+        let cap = tab_row_capacity(row_width, min_width, filler_width);
+        let available = (row_width - filler_width).max(min_width);
+        Some((available / (cap as f32)).max(min_width))
     }
 
     pub fn ranges(
@@ -133,6 +153,27 @@ impl TabRows {
             .max_w(max_width)
             .overflow_hidden()
             .child(tab)
+    }
+
+    /// Wraps a rendered tab in a grid column of `column_width` (falling back to
+    /// `[min_width, fallback_max_width]` before row measurement), keeping `flex-shrink: 1` down
+    /// to `min_width` so an overflowing final row still compresses to `min_width` before scrolling.
+    pub fn wrap_grid_tab(
+        tab: AnyElement,
+        min_width: Pixels,
+        fallback_max_width: Pixels,
+        column_width: Option<Pixels>,
+    ) -> Div {
+        match column_width {
+            Some(col_w) => div()
+                .block()
+                .w(col_w)
+                .min_w(min_width)
+                .max_w(col_w)
+                .overflow_hidden()
+                .child(tab),
+            None => Self::wrap_tab(tab, min_width, fallback_max_width),
+        }
     }
 }
 
@@ -426,6 +467,30 @@ mod tests {
         assert_eq!(
             rows.ranges(7, Some(px(80.)), enlarged_filler_width, 3),
             vec![0..2, 2..5, 5..7]
+        );
+
+        // 4. TabRows::column_width
+        assert_eq!(TabRows::column_width(None, px(100.), px(0.)), None);
+        assert_eq!(TabRows::column_width(Some(px(0.)), px(100.), px(0.)), None);
+        assert_eq!(
+            TabRows::column_width(Some(px(460.)), px(0.), px(0.)),
+            None
+        );
+        assert_eq!(
+            TabRows::column_width(Some(px(460.)), px(-10.), px(0.)),
+            None
+        );
+        assert_eq!(
+            TabRows::column_width(Some(px(460.)), px(100.), px(0.)),
+            Some(px(115.))
+        );
+        assert_eq!(
+            TabRows::column_width(Some(px(484.)), px(100.), filler_width),
+            Some(px(115.))
+        );
+        assert_eq!(
+            TabRows::column_width(Some(px(50.)), px(100.), filler_width),
+            Some(px(100.))
         );
     }
 }

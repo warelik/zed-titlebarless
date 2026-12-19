@@ -2119,7 +2119,7 @@ configured in JSON:
 
 ### Maximum Tab Rows
 
-- Description: Maximum number of rows for unpinned editor and terminal tabs (and the agent panel's unified session tab strip when `agent.threads_sidebar.in_agent_panel` is enabled). Wrapping is active only when both `tabs.min_width` and `tabs.max_width` are set; tabs fill up to `max_tab_rows` rows at `min_width` before the last row scrolls horizontally. A separate pinned row does not count toward this limit. `0` behaves as `1`.
+- Description: Maximum number of rows for unpinned editor and terminal tabs (and the agent panel's unified session tab strip when `agent.threads_sidebar.in_agent_panel` is enabled). Wrapping is active only when both `tabs.min_width` and `tabs.max_width` are set; each row divides its available width into equal `1 / capacity` grid columns (including a separate pinned editor tab row, and with no trailing minimum filler gap in the agent panel) before the last row compresses to `min_width` and scrolls horizontally. A separate pinned row does not count toward this limit. `0` behaves as `1`.
 - Setting: `max_tab_rows`
 - Default: `1`
 

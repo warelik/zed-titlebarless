@@ -110,6 +110,14 @@ impl Tab {
         }
         self
     }
+
+    /// Stretches the tab across its outer grid-column wrapper while keeping slot sizes fixed
+    /// and truncating long titles.
+    pub fn full_width(mut self) -> Self {
+        self.div = self.div.w_full().min_w_0().overflow_hidden();
+        self.has_max_width = true;
+        self
+    }
 }
 
 impl InteractiveElement for Tab {
@@ -239,6 +247,7 @@ impl RenderOnce for Tab {
                     .group("")
                     .relative()
                     .h(Tab::content_height(cx))
+                    .when(self.has_max_width, |this| this.w_full().min_w_0())
                     .px(DynamicSpacing::Base04.px(cx))
                     .gap(DynamicSpacing::Base04.rems(cx))
                     .text_color(text_color)

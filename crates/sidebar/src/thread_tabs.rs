@@ -19,6 +19,10 @@ pub(crate) struct ThreadTabsRow {
     _observe_settings: gpui::Subscription,
 }
 
+/// Wrapped unified session tab rows fill 100% of each row with equal `1 / capacity` grid
+/// columns (no trailing minimum filler gap; empty space on partial rows still drags the window).
+const AGENT_PANEL_TAB_FILLER_WIDTH: Pixels = px(0.);
+
 impl ThreadTabsRow {
     pub(crate) fn new(sidebar: &Entity<Sidebar>, cx: &mut Context<Self>) -> Self {
         Self {
@@ -46,10 +50,10 @@ impl ThreadTabsRow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let make_filler = |id: ElementId, window: &mut Window, cx: &mut App| {
+        let make_filler = |id: ElementId, min_width: Pixels, window: &mut Window, cx: &mut App| {
             let filler = div()
                 .id(id)
-                .min_w(ui::TAB_BAR_FILLER_MIN_WIDTH)
+                .min_w(min_width)
                 .h(Tab::container_height(cx))
                 .flex_grow_1()
                 .child("");
@@ -64,6 +68,11 @@ impl ThreadTabsRow {
         let tab_settings = TabSettings::get(cx);
         let can_wrap =
             max_tab_rows > 1 && tab_settings.min_width.is_some() && tab_settings.max_width.is_some();
+        let filler_width = if can_wrap {
+            AGENT_PANEL_TAB_FILLER_WIDTH
+        } else {
+            ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size())
+        };
 
         let last_row_start = row_ranges.last().map_or(0, |range| range.start);
         let scroll_target = row.active_index.map(|index| (index, last_row_start));
@@ -80,12 +89,9 @@ impl ThreadTabsRow {
         }
 
         let entity = cx.weak_entity();
-        let capacity_widths = tab_settings.min_width.map(|min_width| {
-            (
-                min_width,
-                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
-            )
-        });
+        let capacity_widths = tab_settings
+            .min_width
+            .map(|min_width| (min_width, filler_width));
         let measure_full_width = {
             let entity = entity.clone();
             move |children_bounds: Vec<Bounds<Pixels>>, _: &mut Window, cx: &mut App| {
@@ -145,7 +151,7 @@ impl ThreadTabsRow {
         };
 
         if !can_wrap {
-            let filler = make_filler("tab_bar_filler".into(), window, cx);
+            let filler = make_filler("tab_bar_filler".into(), filler_width, window, cx);
             let bar = TabBar::new("agent-panel-threads-tab-bar")
                 .when_some(start_slot, |this, slot| this.start_child(slot))
                 .end_children(end_slot)
@@ -202,7 +208,7 @@ impl ThreadTabsRow {
             } else {
                 ("tab_bar_filler", row_ix).into()
             };
-            let filler = make_filler(filler_id, window, cx);
+            let filler = make_filler(filler_id, filler_width, window, cx);
 
             let inner_row = h_flex()
                 .id(row_id)
@@ -513,7 +519,7 @@ impl Sidebar {
     pub(crate) fn render_thread_tabs(
         &mut self,
         tab_rows: ui::TabRows,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (RenderedTabsRow, Vec<Range<usize>>) {
         let tab_bar_settings = TabBarSettings::get_global(cx);
@@ -530,7 +536,7 @@ impl Sidebar {
             tab_rows.ranges(
                 count,
                 settings.min_width,
-                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
+                AGENT_PANEL_TAB_FILLER_WIDTH,
                 max_tab_rows,
             )
         } else {
@@ -546,11 +552,12 @@ impl Sidebar {
             .into_iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                let row_range = row_ranges
+                let (row_ix, row_range) = row_ranges
                     .iter()
-                    .find(|range| range.contains(&index))
-                    .cloned()
-                    .unwrap_or(0..count);
+                    .enumerate()
+                    .find(|(_, range)| range.contains(&index))
+                    .map(|(row_ix, range)| (row_ix, range.clone()))
+                    .unwrap_or((0, 0..count));
                 let position = tab_position(
                     index - row_range.start,
                     row_range.len(),
@@ -559,6 +566,15 @@ impl Sidebar {
                         .map(|active| active - row_range.start),
                 );
                 let is_active = active_index == Some(index);
+                let row_width = if row_ix == 0 {
+                    tab_rows.first_row_width
+                } else {
+                    tab_rows.full_row_width.or(tab_rows.first_row_width)
+                };
+                let col_w = wrap_widths.filter(|_| can_wrap).and_then(|(min_w, _)| {
+                    ui::TabRows::column_width(row_width, min_w, AGENT_PANEL_TAB_FILLER_WIDTH)
+                });
+                let use_grid_column = col_w.is_some();
                 let tab = match item.entry {
                     ListEntry::Thread(thread) => Some(self.render_thread_tab(
                         index,
@@ -569,6 +585,7 @@ impl Sidebar {
                         position,
                         is_active,
                         chip,
+                        use_grid_column,
                         cx,
                     )),
                     ListEntry::Terminal(terminal) => Some(self.render_terminal_tab(
@@ -580,12 +597,13 @@ impl Sidebar {
                         position,
                         is_active,
                         chip,
+                        use_grid_column,
                         cx,
                     )),
                     ListEntry::ProjectHeader { .. } => None,
                 }?;
                 Some(if let Some((min_w, max_w)) = wrap_widths.filter(|_| can_wrap) {
-                    ui::TabRows::wrap_tab(tab, min_w, max_w).into_any_element()
+                    ui::TabRows::wrap_grid_tab(tab, min_w, max_w, col_w).into_any_element()
                 } else {
                     tab
                 })
@@ -626,6 +644,7 @@ impl Sidebar {
         position: TabPosition,
         is_active: bool,
         chip: bool,
+        use_grid_column: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let settings = TabSettings::get(cx);
@@ -736,8 +755,14 @@ impl Sidebar {
             .close_side(settings.close_side)
             .toggle_state(is_active)
             .chip(chip)
-            .min_width(settings.min_width)
-            .max_width(settings.max_width)
+            .map(|tab| {
+                if use_grid_column {
+                    tab.full_width()
+                } else {
+                    tab.min_width(settings.min_width)
+                        .max_width(settings.max_width)
+                }
+            })
             .on_click(cx.listener({
                 let title = display_title.clone();
                 move |this, event: &ClickEvent, window, cx| {
@@ -827,6 +852,7 @@ impl Sidebar {
         position: TabPosition,
         is_active: bool,
         chip: bool,
+        use_grid_column: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let settings = TabSettings::get(cx);
@@ -890,8 +916,14 @@ impl Sidebar {
             .close_side(settings.close_side)
             .toggle_state(is_active)
             .chip(chip)
-            .min_width(settings.min_width)
-            .max_width(settings.max_width)
+            .map(|tab| {
+                if use_grid_column {
+                    tab.full_width()
+                } else {
+                    tab.min_width(settings.min_width)
+                        .max_width(settings.max_width)
+                }
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() > 1 {
                     this.start_renaming_entry(

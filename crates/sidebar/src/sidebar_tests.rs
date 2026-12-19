@@ -28192,3 +28192,130 @@ async fn test_open_local_settings_and_files_keep_remote_session_tabs_and_active_
     });
     let _ = fs;
 }
+
+#[gpui::test]
+async fn test_unified_agent_panel_tabs_fill_equal_grid_columns_without_filler_gap(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    cx.update(|cx| {
+        let content = serde_json::json!({
+            "agent": {
+                "flexible": false,
+                "default_width": 460.0,
+                "dock": "right",
+                "threads_sidebar": {
+                    "in_agent_panel": true
+                }
+            },
+            "tabs": {
+                "min_width": 100.0,
+                "max_width": 110.0
+            },
+            "tab_bar": {
+                "max_tab_rows": 3,
+                "unpinned_tab_chips": true
+            }
+        })
+        .to_string();
+        SettingsStore::update_global(cx, |store, cx| {
+            store.set_user_settings(&content, cx).unwrap();
+        });
+    });
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_panel::<AgentPanel>(window, cx);
+    });
+
+    save_n_test_threads(9, &project, cx).await;
+    sidebar.update(cx, |s, cx| s.update_entries(cx));
+    cx.run_until_parked();
+
+    let debug_bounds = |cx: &mut VisualTestContext, selector: String| -> Option<Bounds<Pixels>> {
+        let s: &'static str = Box::leak(selector.into_boxed_str());
+        cx.debug_bounds(s)
+    };
+
+    let tab_bounds: Vec<Bounds<Pixels>> = (0..9)
+        .map(|ix| {
+            debug_bounds(cx, format!("TAB-thread-tab-{ix}"))
+                .unwrap_or_else(|| panic!("TAB-thread-tab-{ix} should be rendered"))
+        })
+        .collect();
+
+    let mut rows: Vec<(Pixels, Vec<Bounds<Pixels>>)> = Vec::new();
+    for bounds in tab_bounds {
+        if let Some((_, row)) = rows
+            .iter_mut()
+            .find(|(y, _)| (*y - bounds.origin.y).abs() < px(1.))
+        {
+            row.push(bounds);
+        } else {
+            rows.push((bounds.origin.y, vec![bounds]));
+        }
+    }
+    assert_eq!(
+        rows.len(),
+        3,
+        "expected 9 session tabs to fill 3 rows (row0 full, row1 full of 4, row2 partial)"
+    );
+
+    // Row 0 fills all available space up to the controls border without leaving a gap.
+    let row0 = &rows[0].1;
+    assert!(!row0.is_empty());
+    let row0_expected_w = row0[0].size.width;
+    for bounds in row0 {
+        assert!(
+            (bounds.size.width - row0_expected_w).abs() < px(1.),
+            "row 0 chips must have equal grid widths"
+        );
+    }
+
+    // Row 1 spans the full panel content width (460px minus dock border = ~458px, > max_width 110px per chip, 0px filler gap).
+    let row1 = &rows[1].1;
+    assert_eq!(row1.len(), 4, "row 1 must hold 4 tabs in a 460px panel");
+    let row1_span = row1.last().unwrap().right() - row1.first().unwrap().left();
+    assert!(
+        row1_span >= px(457.) && row1_span <= px(460.),
+        "full row 1 must span the full ~460px panel width (minus dock border) without filler gap, got {row1_span:?}"
+    );
+    let expected_col_w = row1_span / 4.;
+    assert!(
+        expected_col_w > px(110.),
+        "expected grid column width ({expected_col_w:?}) to exceed max_width (110px)"
+    );
+    for bounds in row1 {
+        assert!(
+            (bounds.size.width - expected_col_w).abs() < px(1.),
+            "row 1 chip width ({:?}) must equal 1/4 grid column ({expected_col_w:?})",
+            bounds.size.width
+        );
+    }
+
+    // Partial row 2 aligns every chip to the exact same 1/4 column grid as row 1.
+    let row2 = &rows[2].1;
+    assert!(!row2.is_empty() && row2.len() < 4);
+    assert_eq!(row2[0].left(), row1[0].left());
+    for bounds in row2 {
+        assert!(
+            (bounds.size.width - expected_col_w).abs() < px(1.),
+            "partial row 2 chip width ({:?}) must match row 1 column width ({expected_col_w:?})",
+            bounds.size.width
+        );
+    }
+
+    // Row 0's right edge plus controls sits inside the 460px panel width and ends flush with row 0's last tab.
+    let plus_bounds = cx
+        .debug_bounds("ICON-Plus")
+        .expect("agent panel new-thread button should be rendered");
+    let row0_to_plus_gap = plus_bounds.left() - row0.last().unwrap().right();
+    assert!(
+        row0_to_plus_gap < px(20.),
+        "row 0 last chip should sit flush against the controls border without a 24px filler gap (gap={row0_to_plus_gap:?})"
+    );
+}
