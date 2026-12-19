@@ -191,6 +191,10 @@
     ],
     [
       "recent_projects",
+      "test_background_disconnected_remote_workspace_hibernates_to_closed_without_duplicate_modals"
+    ],
+    [
+      "recent_projects",
       "test_overlay_message_includes_retained_disconnect_reason"
     ],
     [
@@ -977,6 +981,10 @@
     ],
     [
       "sidebar",
+      "test_closing_last_session_removes_project_group_while_close_project_preserves_sessions"
+    ],
+    [
+      "sidebar",
       "test_closing_terminal_on_mixed_worktree_cancel_preserves_session_items_and_root"
     ],
     [
@@ -1117,7 +1125,15 @@
     ],
     [
       "sidebar",
+      "test_open_local_settings_and_files_keep_remote_session_tabs_and_active_agent_surface"
+    ],
+    [
+      "sidebar",
       "test_open_thread_in_reused_workspace_preserves_unrelated_modal"
+    ],
+    [
+      "sidebar",
+      "test_opening_folder_with_zero_sessions_prompts_session_kind_while_existing_restores"
     ],
     [
       "sidebar",
@@ -1346,6 +1362,10 @@
     [
       "sidebar",
       "test_unavailable_saved_root_keeps_terminal_metadata_and_session"
+    ],
+    [
+      "sidebar",
+      "test_unified_agent_panel_tabs_span_all_projects_in_group_order"
     ],
     [
       "sidebar",

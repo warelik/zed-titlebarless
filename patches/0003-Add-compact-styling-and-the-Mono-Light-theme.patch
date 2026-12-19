@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 11:28:27 +0300
-Subject: [PATCH 03/11] Add compact styling and the Mono Light theme
+Subject: [PATCH 03/12] Add compact styling and the Mono Light theme
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json

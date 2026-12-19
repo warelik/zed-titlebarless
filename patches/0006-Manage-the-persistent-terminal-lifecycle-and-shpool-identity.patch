@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 13:09:08 +0300
-Subject: [PATCH 06/11] Manage the persistent terminal lifecycle and shpool
+Subject: [PATCH 06/12] Manage the persistent terminal lifecycle and shpool
  identity
 
 
