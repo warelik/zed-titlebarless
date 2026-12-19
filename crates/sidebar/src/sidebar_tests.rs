@@ -27555,21 +27555,13 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
         cx.debug_bounds(s)
     };
 
-    // 1. All 5 project tabs ("projects" row) must stay on a single row despite overflowing 300px.
-    let proj0 = cx
-        .debug_bounds("TAB-project-tab-0")
-        .expect("TAB-project-tab-0 should be rendered");
-    for ix in 1..5 {
-        let proj_ix = debug_bounds(cx, format!("TAB-project-tab-{ix}"))
-            .unwrap_or_else(|| panic!("TAB-project-tab-{ix} should be rendered"));
-        assert_eq!(
-            proj_ix.origin.y, proj0.origin.y,
-            "project tab {ix} must remain on the single projects row"
-        );
-    }
+    // 1. No separate projects row exists; controls sit on row 0 of the unified session tab strip.
+    assert!(
+        cx.debug_bounds("TAB-project-tab-0").is_none(),
+        "unified session tabs must not render a separate projects tab row"
+    );
 
-    // 2. The 6 thread tabs + 2 terminal tabs ("threads + terminals" row) must wrap across 3 rows
-    //    below the projects row, with no 4th row created.
+    // 2. The 6 thread tabs + 2 terminal tabs wrap across 3 rows with no 4th row created.
     let mut thread_tab_bounds: Vec<Bounds<Pixels>> = Vec::with_capacity(8);
     for ix in 0..6 {
         thread_tab_bounds.push(
@@ -27600,16 +27592,12 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
     );
     let (row1_y, row2_y, row3_y) = (distinct_row_ys[0], distinct_row_ys[1], distinct_row_ys[2]);
     assert!(
-        proj0.origin.y < row1_y,
-        "threads row 1 must be below projects row"
-    );
-    assert!(
         row1_y < row2_y && row2_y < row3_y,
-        "thread tab rows must increase in y top-to-bottom"
+        "session tab rows must increase in y top-to-bottom"
     );
 
-    // On macOS with title_bar_to_status_bar = true and left panel, row 1 is inset by threads_inset
-    // (cap1 = 1) while rows 2 and 3 span the full 300px panel width (cap2 = 2).
+    // On macOS with title_bar_to_status_bar = true and left panel, row 1 holds the traffic lights
+    // spacer and controls (cap1 = 1) while rows 2 and 3 span the full 300px panel width (cap2 = 2).
     #[cfg(target_os = "macos")]
     {
         assert_eq!(thread_tab_bounds[0].origin.y, row1_y);
@@ -27617,7 +27605,7 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
         assert_eq!(thread_tab_bounds[2].origin.y, row2_y);
         assert!(
             thread_tab_bounds[0].origin.x > thread_tab_bounds[1].origin.x,
-            "row 1 must be indented by threads_inset ({:?}) while row 2 starts at full panel left edge ({:?})",
+            "row 1 must start after the traffic light spacer ({:?}) while row 2 starts at full panel left edge ({:?})",
             thread_tab_bounds[0].origin.x,
             thread_tab_bounds[1].origin.x
         );
@@ -27748,4 +27736,459 @@ async fn test_agent_panel_thread_tabs_wrap_while_project_tabs_stay_single_row(
             "terminal tab {ix} must return to single row when max_tab_rows = 1"
         );
     }
+}
+
+#[gpui::test]
+async fn test_unified_agent_panel_tabs_span_all_projects_in_group_order(
+    cx: &mut TestAppContext,
+) {
+    let project_a = init_test_project_with_agent_panel("/srv/alpha", cx).await;
+    let project_b = init_test_project_with_agent_panel("/srv/beta", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let (sidebar, _panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let ws_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let ws_b = multi_workspace.update_in(cx, |mw, window, cx| {
+        let app_state = mw.workspace().read(cx).app_state().clone();
+        let ws_b = cx.new(|cx| Workspace::new(None, project_b.clone(), app_state, window, cx));
+        mw.retain_active_workspace(cx);
+        mw.add(ws_b.clone(), window, cx);
+        ws_b
+    });
+    let key_a = ws_a.read_with(cx, |ws, cx| ws.project_group_key(cx));
+    let key_b = ws_b.read_with(cx, |ws, cx| ws.project_group_key(cx));
+
+    set_threads_sidebar_in_agent_panel(true, cx);
+    let base_time = Utc::now() - chrono::Duration::seconds(60);
+    let t1 = ThreadMetadata {
+        thread_id: ThreadId::new(),
+        session_id: Some(acp::SessionId::new("alpha-1".to_owned())),
+        agent_id: agent::ZED_AGENT_ID.clone(),
+        title: Some("Alpha One".into()),
+        title_override: None,
+        updated_at: base_time,
+        created_at: Some(base_time),
+        interacted_at: None,
+        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+            "/srv/alpha",
+        )])),
+        archived: false,
+        remote_connection: None,
+    };
+    let t2 = TerminalThreadMetadata {
+        terminal_id: TerminalId::new(),
+        title: "zsh".into(),
+        custom_title: None,
+        created_at: base_time + chrono::Duration::seconds(10),
+        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+            "/srv/beta",
+        )])),
+        remote_connection: None,
+        working_directory: None,
+        shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
+    };
+    let t3 = TerminalThreadMetadata {
+        terminal_id: TerminalId::new(),
+        title: "custom-shell".into(),
+        custom_title: Some("fix-auth".into()),
+        created_at: base_time + chrono::Duration::seconds(5),
+        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+            "/srv/beta",
+        )])),
+        remote_connection: None,
+        working_directory: None,
+        shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
+    };
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(t1.clone(), cx));
+        TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.save(t2.clone(), cx);
+            store.save(t3.clone(), cx);
+        });
+    });
+
+    sidebar.update(cx, |s, cx| s.update_entries(cx));
+    cx.run_until_parked();
+
+    let order = |sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |s, _| {
+            s.ordered_session_tab_entries()
+                .into_iter()
+                .map(|item| match item.entry {
+                    ListEntry::Thread(thread) => {
+                        format!("{}:thread:{}", item.group_label, thread.metadata.display_title())
+                    }
+                    ListEntry::Terminal(term) => {
+                        let label = if crate::thread_tabs::is_default_terminal_title(&term.metadata) {
+                            item.group_label.to_string()
+                        } else {
+                            term.metadata.display_title().to_string()
+                        };
+                        format!("{}:term:{label}", item.group_label)
+                    }
+                    ListEntry::ProjectHeader { .. } => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // MultiWorkspace::ensure_project_group_state prepends newly added groups, so beta precedes alpha.
+    assert_eq!(
+        order(&sidebar, cx),
+        vec!["beta:term:fix-auth", "beta:term:beta", "alpha:thread:Alpha One"]
+    );
+    assert!(crate::thread_tabs::is_default_terminal_title(&t2));
+    assert!(!crate::thread_tabs::is_default_terminal_title(&t3));
+    let beta_tooltip = crate::thread_tabs::format_group_location(&key_b);
+    assert_eq!(beta_tooltip, "/srv/beta");
+
+    // Reordering the project group moves its whole session block together.
+    multi_workspace.update(cx, |mw, cx| {
+        assert!(mw.move_project_group_up(&key_a, cx));
+    });
+    sidebar.update(cx, |s, cx| s.update_entries(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        order(&sidebar, cx),
+        vec!["alpha:thread:Alpha One", "beta:term:fix-auth", "beta:term:beta"]
+    );
+    let _ = key_b;
+}
+
+#[gpui::test]
+async fn test_closing_last_session_removes_project_group_while_close_project_preserves_sessions(
+    cx: &mut TestAppContext,
+) {
+    let project_a = init_test_project_with_agent_panel("/srv/one", cx).await;
+    let project_b = init_test_project_with_agent_panel("/srv/two", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let (sidebar, _panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let ws_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let ws_b = multi_workspace.update_in(cx, |mw, window, cx| {
+        let app_state = mw.workspace().read(cx).app_state().clone();
+        let ws_b = cx.new(|cx| Workspace::new(None, project_b.clone(), app_state, window, cx));
+        mw.retain_active_workspace(cx);
+        mw.add(ws_b.clone(), window, cx);
+        ws_b
+    });
+    let key_a = ws_a.read_with(cx, |ws, cx| ws.project_group_key(cx));
+    let key_b = ws_b.read_with(cx, |ws, cx| ws.project_group_key(cx));
+
+    set_threads_sidebar_in_agent_panel(true, cx);
+    let thread_a = ThreadMetadata {
+        thread_id: ThreadId::new(),
+        session_id: Some(acp::SessionId::new("one-only".to_owned())),
+        agent_id: agent::ZED_AGENT_ID.clone(),
+        title: Some("Only Thread".into()),
+        title_override: None,
+        updated_at: Utc::now(),
+        created_at: Some(Utc::now()),
+        interacted_at: None,
+        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+            "/srv/one",
+        )])),
+        archived: false,
+        remote_connection: None,
+    };
+    let term_b = TerminalThreadMetadata {
+        terminal_id: TerminalId::new(),
+        title: "Build".into(),
+        custom_title: None,
+        created_at: Utc::now(),
+        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+            "/srv/two",
+        )])),
+        remote_connection: None,
+        working_directory: None,
+        shpool_context: Some(project::terminals::ShpoolSessionContext::for_test()),
+    };
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(thread_a.clone(), cx));
+        TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(term_b.clone(), cx));
+    });
+    sidebar.update(cx, |s, cx| s.update_entries(cx));
+    cx.run_until_parked();
+
+    // Closing the last session of /srv/one removes its project group.
+    sidebar.update_in(cx, |s, window, cx| {
+        s.archive_thread(thread_a.session_id.as_ref().unwrap(), window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, _| {
+        assert!(!mw.project_group_keys().contains(&key_a));
+        assert!(mw.project_group_keys().contains(&key_b));
+    });
+
+    // Close Project (remove_project_group) detaches /srv/two without deleting its saved terminal record.
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.remove_project_group(&key_b, window, cx).detach_and_log_err(cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, _| {
+        assert!(!mw.project_group_keys().contains(&key_b));
+    });
+    cx.update(|_, cx| {
+        assert!(
+            TerminalThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(term_b.terminal_id)
+                .is_some(),
+            "Close Project must preserve saved terminal metadata for reopening"
+        );
+    });
+
+    // Closing the last *live* terminal of a project must also remove its project group.
+    let (fs, app_state) = cx.update(|_, cx| {
+        let app_state = ws_b.read(cx).app_state().clone();
+        (<dyn fs::Fs>::global(cx), app_state)
+    });
+    fs.as_fake()
+        .insert_tree("/srv/three", serde_json::json!({ "src": {} }))
+        .await;
+    let project_c = cx.update(|_, cx| {
+        project::Project::local(
+            app_state.client.clone(),
+            app_state.managed_resources.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            fs.clone(),
+            None,
+            project::LocalProjectFlags::default(),
+            cx,
+        )
+    });
+    let worktree_task = project_c.update(cx, |project, cx| {
+        project.find_or_create_worktree("/srv/three", true, cx)
+    });
+    cx.run_until_parked();
+    let _ = worktree_task.await.expect("worktree /srv/three should open");
+    let ws_c = multi_workspace.update_in(cx, |mw, window, cx| {
+        let app_state = mw.workspace().read(cx).app_state().clone();
+        let ws = cx.new(|cx| Workspace::new(None, project_c.clone(), app_state, window, cx));
+        mw.add(ws.clone(), window, cx);
+        mw.activate(ws.clone(), None, window, cx);
+        ws
+    });
+    let panel_c = add_agent_panel(&ws_c, cx);
+    let key_c = ws_c.read_with(cx, |ws, cx| ws.project_group_key(cx));
+    let live_term_id = panel_c
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Only Live Term", true, window, cx)
+        })
+        .expect("live terminal should be inserted");
+    sidebar.update(cx, |s, cx| s.update_entries(cx));
+    cx.run_until_parked();
+    assert!(
+        multi_workspace.read_with(cx, |mw, _| mw.project_group_keys().contains(&key_c)),
+        "project group with one live terminal must be present before closing"
+    );
+    sidebar.update_in(cx, |s, window, cx| {
+        s.close_terminal_entry(
+            live_term_id,
+            &ThreadEntryWorkspace::Open(ws_c.clone()),
+            None,
+            true,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        !multi_workspace.read_with(cx, |mw, _| mw.project_group_keys().contains(&key_c)),
+        "closing the last live terminal must remove its project group in unified mode"
+    );
+}
+
+#[gpui::test]
+async fn test_opening_folder_with_zero_sessions_prompts_session_kind_while_existing_restores(
+    cx: &mut TestAppContext,
+) {
+    let project_empty = init_test_project_with_agent_panel("/srv/empty-folder", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/srv/saved-folder", serde_json::json!({ "src": {} }))
+        .await;
+    fs.as_fake()
+        .insert_tree("/srv/brand-new", serde_json::json!({ "src": {} }))
+        .await;
+    let project_saved = project::Project::test(fs.clone(), ["/srv/saved-folder".as_ref()], cx).await;
+    let project_new_empty =
+        project::Project::test(fs, ["/srv/brand-new".as_ref()], cx).await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_empty.clone(), window, cx));
+    let (sidebar, _panel_empty) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    set_threads_sidebar_in_agent_panel(true, cx);
+
+    let saved_thread = ThreadMetadata {
+        thread_id: ThreadId::new(),
+        session_id: Some(acp::SessionId::new("saved-session".to_owned())),
+        agent_id: agent::ZED_AGENT_ID.clone(),
+        title: Some("Saved Work".into()),
+        title_override: None,
+        updated_at: Utc::now(),
+        created_at: Some(Utc::now()),
+        interacted_at: None,
+        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+            "/srv/saved-folder",
+        )])),
+        archived: false,
+        remote_connection: None,
+    };
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.save(saved_thread.clone(), cx);
+        });
+    });
+
+    // Adding a brand-new folder with 0 sessions opens the session-kind picker on its panel,
+    // even when AgentPanel is attached right after MultiWorkspace::add.
+    let ws_new = multi_workspace.update_in(cx, |mw, window, cx| {
+        let app_state = mw.workspace().read(cx).app_state().clone();
+        let ws = cx.new(|cx| Workspace::new(None, project_new_empty.clone(), app_state, window, cx));
+        mw.retain_active_workspace(cx);
+        mw.add(ws.clone(), window, cx);
+        mw.activate(ws.clone(), None, window, cx);
+        ws
+    });
+    ws_new.update_in(cx, |ws, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(ws, window, cx));
+        ws.add_panel(panel, window, cx);
+    });
+    cx.run_until_parked();
+    let ws_new_panel = ws_new.read_with(cx, |ws, cx| ws.panel::<AgentPanel>(cx).unwrap());
+    assert!(
+        ws_new_panel.read_with(cx, |panel, _| panel.is_session_kind_picker_pending()),
+        "opening a folder with zero sessions must trigger the session-kind picker"
+    );
+
+    // Adding a folder that already has a saved session restores that session instead of prompting.
+    let ws_saved = multi_workspace.update_in(cx, |mw, window, cx| {
+        let app_state = mw.workspace().read(cx).app_state().clone();
+        let ws = cx.new(|cx| Workspace::new(None, project_saved.clone(), app_state, window, cx));
+        mw.add(ws.clone(), window, cx);
+        mw.activate(ws.clone(), None, window, cx);
+        ws
+    });
+    ws_saved.update_in(cx, |ws, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(ws, window, cx));
+        ws.add_panel(panel, window, cx);
+    });
+    cx.run_until_parked();
+    let ws_saved_panel = ws_saved.read_with(cx, |ws, cx| ws.panel::<AgentPanel>(cx).unwrap());
+    assert!(
+        !ws_saved_panel.read_with(cx, |panel, _| panel.is_session_kind_picker_pending()),
+        "opening a folder with existing sessions must not open the empty-folder session-kind picker"
+    );
+    sidebar.read_with(cx, |s, _| {
+        assert!(
+            s.active_entry
+                .as_ref()
+                .is_some_and(|entry| entry.is_active_thread(&saved_thread.thread_id)),
+            "existing saved session must become active when reopening its folder"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_open_local_settings_and_files_keep_remote_session_tabs_and_active_agent_surface(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    agent_ui::test_support::init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/local-notes", serde_json::json!({ "note.md": "hello" }))
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let params = cx.update(workspace::AppState::test);
+
+    let (opts, server_client, connect_guard) = remote::RemoteClient::fake_server(cx, server_cx);
+    let ping_handler = server_cx.new(|_| ());
+    server_client.add_request_handler::<client::proto::Ping, _, _, _>(
+        ping_handler.downgrade(),
+        |_, _, _| async { Ok(client::proto::Ack {}) },
+    );
+    drop(connect_guard);
+    let remote_client = remote::RemoteClient::connect_mock(opts, cx).await;
+    let remote_project = cx.update(|cx| {
+        project::Project::remote(
+            remote_client,
+            params.client.clone(),
+            params.managed_resources.clone(),
+            params.user_store.clone(),
+            params.languages.clone(),
+            params.fs.clone(),
+            false,
+            cx,
+        )
+    });
+    let (multi_workspace, cx) = cx.add_window_view({
+        let params = params.clone();
+        let remote_project = remote_project.clone();
+        move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(None, remote_project, params, window, cx));
+            MultiWorkspace::new(ws, window, cx)
+        }
+    });
+    let (sidebar, remote_panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    set_threads_sidebar_in_agent_panel(true, cx);
+    let remote_ws = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    multi_workspace.update(cx, |mw, cx| mw.retain_active_workspace(cx));
+    let window_count_before = cx.update(|_, cx| cx.windows().len());
+
+    // Calling with_local_or_wsl_workspace from a remote project opens a scratch workspace
+    // inside the SAME MultiWorkspace window rather than spawning a second OS window.
+    let task = remote_ws.update_in(cx, |ws, window, cx| {
+        ws.with_local_or_wsl_workspace(window, cx, |local_ws, _, cx| {
+            (local_ws.project().read(cx).is_local(), local_ws.root_paths(cx))
+        })
+    });
+    cx.run_until_parked();
+    let (is_local, root_paths) = task.await.expect("local scratch workspace should open");
+    assert!(is_local);
+    assert!(root_paths.is_empty());
+    assert_eq!(
+        cx.update(|_, cx| cx.windows().len()),
+        window_count_before,
+        "local settings/files must stay inside the existing MultiWorkspace window"
+    );
+    let scratch_ws = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    assert_ne!(scratch_ws, remote_ws);
+    scratch_ws.update_in(cx, |ws, window, cx| {
+        let panel = cx.new(|cx| AgentPanel::test_new(ws, window, cx));
+        ws.add_panel(panel, window, cx);
+    });
+    let scratch_panel = scratch_ws.read_with(cx, |ws, cx| ws.panel::<AgentPanel>(cx).unwrap());
+
+    // Session tabs stay visible and scratch workspace delegates its AgentPanel surface
+    // to the remote project's live panel.
+    cx.update(|window, cx| {
+        assert!(AgentPanel::test_shows_sidebar_tab_rows(window, cx));
+        let delegated = scratch_panel
+            .read(cx)
+            .test_delegated_session_panel(window, cx);
+        assert_eq!(
+            delegated.map(|(ws, panel)| (ws, panel)),
+            Some((remote_ws.clone(), remote_panel.clone()))
+        );
+    });
+
+    // No session tab is highlighted while focused in the scratch workspace.
+    sidebar.update(cx, |s, cx| {
+        s.active_entry = Some(ActiveEntry::Terminal {
+            terminal_id: TerminalId::new(),
+            workspace: remote_ws.clone(),
+        });
+        s.sync_active_entry_from_active_workspace(cx);
+        assert_eq!(
+            s.active_entry.as_ref().map(|entry| entry.workspace().clone()),
+            Some(remote_ws.clone()),
+            "switching to rootless local scratch workspace must preserve active_entry"
+        );
+    });
+    let _ = fs;
 }

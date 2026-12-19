@@ -97,7 +97,7 @@ use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, GradientFade, IconButton, KeyBinding, PopoverMenu,
-    PopoverMenuHandle, ProjectEmptyState, Tab, TabBar, Tooltip, prelude::*, utils::WithRemSize,
+    PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*, utils::WithRemSize,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -1286,6 +1286,8 @@ pub struct AgentPanel {
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
+    session_kind_picker_for_new_project: Rc<Cell<bool>>,
+    observed_multi_workspace: Option<(gpui::EntityId, Subscription)>,
     _extension_subscription: Option<Subscription>,
     _project_subscription: Subscription,
     _observe_project: Option<Subscription>,
@@ -1767,6 +1769,8 @@ impl AgentPanel {
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
             agent_panel_menu_handle: PopoverMenuHandle::default(),
+            session_kind_picker_for_new_project: Rc::new(Cell::new(false)),
+            observed_multi_workspace: None,
 
             _extension_subscription: extension_subscription,
             _project_subscription,
@@ -7368,11 +7372,10 @@ impl AgentPanel {
                                 if let Some(multi_workspace) =
                                     window.root::<MultiWorkspace>().flatten()
                                 {
-                                    multi_workspace.update(cx, |multi_workspace, cx| {
-                                        if let Some(sidebar) = multi_workspace.sidebar() {
-                                            sidebar.toggle_thread_history(window, cx);
-                                        }
-                                    });
+                                    let sidebar = multi_workspace.read(cx).sidebar_handle();
+                                    if let Some(sidebar) = sidebar {
+                                        sidebar.toggle_thread_history(window, cx);
+                                    }
                                 }
                             })
                         } else {
@@ -7431,8 +7434,93 @@ impl AgentPanel {
         })
     }
 
-    /// The sidebar's projects and threads rows, while `agent.threads_sidebar.in_agent_panel`
-    /// puts them here.
+    pub fn open_new_session_kind_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !workspace::threads_sidebar_in_agent_panel(cx) {
+            return;
+        }
+        self.session_kind_picker_for_new_project.set(true);
+        self.new_thread_menu_handle.show(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_session_kind_picker_pending(&self) -> bool {
+        self.session_kind_picker_for_new_project.get()
+            || self.new_thread_menu_handle.is_deployed()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_delegated_session_panel(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Entity<Workspace>, Entity<AgentPanel>)> {
+        self.delegated_session_panel(window, cx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_shows_sidebar_tab_rows(window: &Window, cx: &App) -> bool {
+        Self::shows_sidebar_tab_rows(window, cx)
+    }
+
+    fn ensure_sidebar_tabs_observed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
+            return;
+        };
+        let mw_id = multi_workspace.entity_id();
+        if self
+            .observed_multi_workspace
+            .as_ref()
+            .is_none_or(|(id, _)| *id != mw_id)
+        {
+            let subscription = cx.subscribe(
+                &multi_workspace,
+                |_, _, _event: &workspace::MultiWorkspaceEvent, cx| cx.notify(),
+            );
+            self.observed_multi_workspace = Some((mw_id, subscription));
+        }
+    }
+
+    fn delegated_session_panel(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Entity<Workspace>, Entity<AgentPanel>)> {
+        if !workspace::threads_sidebar_in_agent_panel(cx) || self.has_open_project(cx) {
+            return None;
+        }
+        let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+        let self_workspace = self.workspace.upgrade()?;
+        let mw = multi_workspace.read(cx);
+        let target_workspace = mw
+            .sidebar()
+            .and_then(|sidebar| sidebar.agent_panel_active_session_workspace(cx))
+            .or_else(|| mw.last_active_project_workspace(cx))?;
+        if target_workspace == self_workspace {
+            return None;
+        }
+        if !mw.workspaces().any(|ws| ws == &target_workspace) {
+            return None;
+        }
+        let target_panel = target_workspace.read(cx).panel::<AgentPanel>(cx)?;
+        if target_panel.entity_id() == self_workspace.read(cx).panel::<AgentPanel>(cx)?.entity_id() {
+            return None;
+        }
+        Some((target_workspace, target_panel))
+    }
+
+    fn current_project_display_name(&self, cx: &App) -> Option<SharedString> {
+        let workspace = self.workspace.upgrade()?;
+        let key = workspace.read(cx).project_group_key(cx);
+        if key.is_empty() {
+            return None;
+        }
+        Some(key.display_name(&std::collections::HashMap::new()))
+    }
+
+    /// The unified session tab strip replaces the title bar inside the agent panel
+    /// whenever `agent.threads_sidebar.in_agent_panel` is on and the window holds
+    /// at least one project group — even while viewing a local scratch file.
     fn shows_sidebar_tab_rows(window: &Window, cx: &App) -> bool {
         workspace::threads_sidebar_in_agent_panel(cx)
             && window
@@ -7441,25 +7529,43 @@ impl AgentPanel {
                 .is_some_and(|multi_workspace| {
                     let multi_workspace = multi_workspace.read(cx);
                     multi_workspace.sidebar().is_some()
-                        && multi_workspace.project_group_keys().contains(
-                            &multi_workspace
-                                .project_group_key_for_workspace(multi_workspace.workspace(), cx),
-                        )
+                        && !multi_workspace.project_group_keys().is_empty()
                 })
     }
 
-    fn sidebar_tab_rows(window: &Window, cx: &mut App) -> Option<workspace::AgentPanelTabRows> {
+    fn render_sidebar_tab_rows(
+        window: &mut Window,
+        slots: workspace::AgentPanelTabSlotsBuilder,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
         if !Self::shows_sidebar_tab_rows(window, cx) {
             return None;
         }
-        window
+        let sidebar = window
             .root::<MultiWorkspace>()
             .flatten()?
-            .update(cx, |multi_workspace, cx| {
-                multi_workspace
-                    .sidebar()
-                    .and_then(|sidebar| sidebar.agent_panel_tab_rows(cx))
-            })
+            .read(cx)
+            .sidebar_handle()?;
+        sidebar.render_agent_panel_tabs(slots, window, cx)
+    }
+
+    fn render_sidebar_recent_projects_popover(
+        window: &Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        if !workspace::threads_sidebar_in_agent_panel(cx) {
+            return None;
+        }
+        let (workspace, window_project_groups, sidebar) = {
+            let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+            let mw = multi_workspace.read(cx);
+            (
+                mw.workspace().downgrade(),
+                mw.project_group_keys(),
+                mw.sidebar_handle()?,
+            )
+        };
+        sidebar.render_agent_panel_recent_projects_popover(workspace, window_project_groups, cx)
     }
 
     fn sidebar_history(window: &Window, cx: &App) -> Option<gpui::AnyView> {
@@ -7471,28 +7577,110 @@ impl AgentPanel {
             .agent_panel_history(cx)
     }
 
-    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_unified_tab_row_slots(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<gpui::AnyElement>, Vec<gpui::AnyElement>) {
         let agent_server_store = self.project.read(cx).agent_server_store().clone();
-        let sidebar_tab_rows = Self::sidebar_tab_rows(window, cx);
-
+        let in_agent_panel = workspace::threads_sidebar_in_agent_panel(cx);
+        let has_sidebar = window
+            .root::<MultiWorkspace>()
+            .flatten()
+            .is_some_and(|mw| mw.read(cx).sidebar().is_some());
+        let project_display_name = self.current_project_display_name(cx);
         let focus_handle = self.focus_handle(cx);
-
         let can_create_entries = self.has_open_project(cx);
         let supports_terminal = self.supports_terminal(cx);
+        let show_add_button = can_create_entries || supports_terminal;
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
+        let is_full_screen = self.is_zoomed(window, cx);
+        let full_screen_button = self.render_full_screen_button(is_full_screen, cx);
+        let new_thread_menu = self.render_new_thread_menu(
+            agent_server_store,
+            in_agent_panel,
+            has_sidebar,
+            project_display_name,
+            focus_handle,
+            can_create_entries,
+            supports_terminal,
+            showing_terminal,
+            cx,
+        );
+        let sandbox_status = self
+            .active_conversation_view()
+            .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
+            .and_then(|thread_view| {
+                thread_view.update(cx, |thread_view, cx| thread_view.render_sandbox_status(cx))
+            });
+        let recent_projects_popover = Self::render_sidebar_recent_projects_popover(window, cx);
 
-        let (selected_agent_custom_icon, selected_agent_label) = if showing_terminal {
-            (None, SharedString::from("Terminal"))
-        } else if let Agent::Custom { id, .. } = &self.selected_agent {
-            let store = agent_server_store.read(cx);
-            let icon = store.agent_icon(&id);
+        let at_traffic_lights = workspace::traffic_lights_overlay_workspace(window, cx)
+            && (self.position(window, cx) == DockPosition::Left || is_full_screen);
+        let start_slot = at_traffic_lights.then(|| {
+            workspace::title_bar_area(div().id("traffic-light-spacer"), window, cx)
+                .h_full()
+                .w(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+                .into_any_element()
+        });
+        let mut end_slot: Vec<gpui::AnyElement> = Vec::new();
+        if let Some(sandbox_status) = sandbox_status {
+            end_slot.push(sandbox_status.into_any_element());
+        }
+        if show_add_button || (in_agent_panel && has_sidebar) {
+            end_slot.push(new_thread_menu.into_any_element());
+        }
+        if let Some(popover) = recent_projects_popover {
+            end_slot.push(popover);
+        }
+        end_slot.push(full_screen_button.into_any_element());
+        end_slot.push(self.render_panel_options_menu(window, cx).into_any_element());
+        (start_slot, end_slot)
+    }
 
-            let label = store
-                .agent_display_name(&id)
-                .unwrap_or_else(|| self.selected_agent.label());
-            (icon, label)
+    fn render_full_screen_button(
+        &self,
+        is_full_screen: bool,
+        cx: &mut Context<Self>,
+    ) -> IconButton {
+        let (icon_name, tooltip_text) = if is_full_screen {
+            (IconName::Minimize, "Disable Full Screen")
         } else {
-            (None, self.selected_agent.label())
+            (IconName::Maximize, "Enable Full Screen")
+        };
+        IconButton::new("toggle-full-screen", icon_name)
+            .icon_size(IconSize::Small)
+            .toggle_state(is_full_screen)
+            .tooltip(move |_, cx| Tooltip::for_action(tooltip_text, &ToggleZoom, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_zoom(&ToggleZoom, window, cx);
+            }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_new_thread_menu(
+        &self,
+        agent_server_store: Entity<project::AgentServerStore>,
+        in_agent_panel: bool,
+        has_sidebar: bool,
+        project_display_name: Option<SharedString>,
+        focus_handle: FocusHandle,
+        can_create_entries: bool,
+        supports_terminal: bool,
+        showing_terminal: bool,
+        cx: &mut Context<Self>,
+    ) -> PopoverMenu<ContextMenu> {
+        let activate_target_workspace = |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
+            if let Some(mw) = workspace
+                .read(cx)
+                .multi_workspace()
+                .and_then(|mw| mw.upgrade())
+                && mw.read(cx).workspace() != workspace
+            {
+                mw.update(cx, |mw, cx| {
+                    mw.activate(workspace.clone(), None, window, cx);
+                });
+            }
         };
 
         let new_thread_menu_builder: Rc<
@@ -7510,61 +7698,51 @@ impl AgentPanel {
 
             let focus_handle = focus_handle.clone();
             let agent_server_store = agent_server_store;
+            let project_display_name = project_display_name.clone();
+            let session_kind_picker_flag = self.session_kind_picker_for_new_project.clone();
 
             Rc::new(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |menu, _window, cx| {
-                    menu.context(focus_handle.clone())
-                        .item(
-                            ContextMenuEntry::new("Zed Agent")
-                                .when(
-                                    !showing_terminal && is_agent_selected(Agent::NativeAgent),
-                                    |this| this.action(Box::new(NewThread)),
-                                )
-                                .icon(IconName::ZedAgent)
-                                .icon_color(Color::Muted)
-                                .handler({
-                                    let workspace = workspace.clone();
-                                    move |window, cx| {
-                                        if let Some(workspace) = workspace.upgrade() {
-                                            workspace.update(cx, |workspace, cx| {
-                                                if let Some(panel) =
-                                                    workspace.panel::<AgentPanel>(cx)
-                                                {
-                                                    panel.update(cx, |panel, cx| {
-                                                        panel.selected_agent = Agent::NativeAgent;
-                                                        panel.activate_new_thread(
-                                                            true,
-                                                            AgentThreadSource::AgentPanel,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            });
-                                        }
-                                    }
-                                }),
-                        )
-                        .when(supports_terminal, |menu| {
-                            menu.item(
-                                ContextMenuEntry::new("Terminal")
-                                    .when(showing_terminal, |this| this.action(Box::new(NewThread)))
-                                    .when(!showing_terminal, |this| {
-                                        this.action(Box::new(NewTerminalThread))
-                                    })
-                                    .icon(IconName::Terminal)
+                let for_new_project = session_kind_picker_flag.replace(false);
+                Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
+                    menu = menu.context(focus_handle.clone());
+                    if in_agent_panel && (can_create_entries || supports_terminal) {
+                        let header = if for_new_project {
+                            match &project_display_name {
+                                Some(name) => format!("Open {name} With…"),
+                                None => "Open With…".to_string(),
+                            }
+                        } else {
+                            match &project_display_name {
+                                Some(name) => format!("In {name}"),
+                                None => "In Current Folder".to_string(),
+                            }
+                        };
+                        menu = menu.header(header);
+                    }
+                    if can_create_entries || supports_terminal {
+                        menu = menu
+                            .item(
+                                ContextMenuEntry::new("Zed Agent")
+                                    .when(
+                                        !showing_terminal && is_agent_selected(Agent::NativeAgent),
+                                        |this| this.action(Box::new(NewThread)),
+                                    )
+                                    .icon(IconName::ZedAgent)
                                     .icon_color(Color::Muted)
                                     .handler({
                                         let workspace = workspace.clone();
                                         move |window, cx| {
                                             if let Some(workspace) = workspace.upgrade() {
+                                                activate_target_workspace(&workspace, window, cx);
                                                 workspace.update(cx, |workspace, cx| {
                                                     if let Some(panel) =
                                                         workspace.panel::<AgentPanel>(cx)
                                                     {
                                                         panel.update(cx, |panel, cx| {
-                                                            panel.new_terminal(
-                                                                Some(workspace),
+                                                            panel.selected_agent =
+                                                                Agent::NativeAgent;
+                                                            panel.activate_new_thread(
+                                                                true,
                                                                 AgentThreadSource::AgentPanel,
                                                                 window,
                                                                 cx,
@@ -7576,110 +7754,221 @@ impl AgentPanel {
                                         }
                                     }),
                             )
-                        })
-                        .map(|mut menu| {
-                            let agent_server_store = agent_server_store.read(cx);
-                            let registry_store = project::AgentRegistryStore::try_global(cx);
-                            let registry_store_ref = registry_store.as_ref().map(|s| s.read(cx));
-
-                            struct AgentMenuItem {
-                                id: AgentId,
-                                display_name: SharedString,
-                            }
-
-                            let agent_items = agent_server_store
-                                .external_agents()
-                                .map(|agent_id| {
-                                    let display_name = agent_server_store
-                                        .agent_display_name(agent_id)
-                                        .or_else(|| {
-                                            registry_store_ref
-                                                .as_ref()
-                                                .and_then(|store| store.agent(agent_id))
-                                                .map(|a| a.name().clone())
+                            .when(supports_terminal, |menu| {
+                                menu.item(
+                                    ContextMenuEntry::new("Terminal")
+                                        .when(showing_terminal, |this| {
+                                            this.action(Box::new(NewThread))
                                         })
-                                        .unwrap_or_else(|| agent_id.0.clone());
-                                    AgentMenuItem {
-                                        id: agent_id.clone(),
-                                        display_name,
-                                    }
-                                })
-                                .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
-                                .collect::<Vec<_>>();
+                                        .when(!showing_terminal, |this| {
+                                            this.action(Box::new(NewTerminalThread))
+                                        })
+                                        .icon(IconName::Terminal)
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    activate_target_workspace(
+                                                        &workspace, window, cx,
+                                                    );
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) =
+                                                            workspace.panel::<AgentPanel>(cx)
+                                                        {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.new_terminal(
+                                                                    Some(workspace),
+                                                                    AgentThreadSource::AgentPanel,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                            })
+                            .map(|mut menu| {
+                                let agent_server_store = agent_server_store.read(cx);
+                                let registry_store = project::AgentRegistryStore::try_global(cx);
+                                let registry_store_ref =
+                                    registry_store.as_ref().map(|s| s.read(cx));
 
-                            if !agent_items.is_empty() {
-                                menu = menu.separator().header("External Agents");
-                            }
-                            for item in &agent_items {
-                                let mut entry = ContextMenuEntry::new(item.display_name.clone());
-
-                                let icon_path =
-                                    agent_server_store.agent_icon(&item.id).or_else(|| {
-                                        registry_store_ref
-                                            .as_ref()
-                                            .and_then(|store| store.agent(&item.id))
-                                            .and_then(|a| a.icon_path().cloned())
-                                    });
-
-                                if let Some(icon_path) = icon_path {
-                                    entry = entry.custom_icon_svg(icon_path);
-                                } else {
-                                    entry = entry.icon(IconName::Sparkle);
+                                struct AgentMenuItem {
+                                    id: AgentId,
+                                    display_name: SharedString,
                                 }
 
-                                entry = entry
-                                    .when(
-                                        !showing_terminal
-                                            && is_agent_selected(Agent::Custom {
-                                                id: item.id.clone(),
-                                            }),
-                                        |this| this.action(Box::new(NewThread)),
-                                    )
-                                    .icon_color(Color::Muted)
-                                    .disabled(is_via_collab)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        let agent_id = item.id.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_external_agent_thread(
-                                                                &NewExternalAgentThread {
-                                                                    agent: agent_id.clone(),
-                                                                },
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
-                                            }
+                                let agent_items = agent_server_store
+                                    .external_agents()
+                                    .map(|agent_id| {
+                                        let display_name = agent_server_store
+                                            .agent_display_name(agent_id)
+                                            .or_else(|| {
+                                                registry_store_ref
+                                                    .as_ref()
+                                                    .and_then(|store| store.agent(agent_id))
+                                                    .map(|a| a.name().clone())
+                                            })
+                                            .unwrap_or_else(|| agent_id.0.clone());
+                                        AgentMenuItem {
+                                            id: agent_id.clone(),
+                                            display_name,
                                         }
-                                    });
+                                    })
+                                    .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
+                                    .collect::<Vec<_>>();
 
-                                menu = menu.item(entry);
-                            }
+                                if !agent_items.is_empty() {
+                                    menu = menu.separator().header("External Agents");
+                                }
+                                for item in &agent_items {
+                                    let mut entry =
+                                        ContextMenuEntry::new(item.display_name.clone());
 
-                            menu
-                        })
-                        .separator()
-                        .item(
-                            ContextMenuEntry::new("Add More Agents")
-                                .icon(IconName::Plus)
+                                    let icon_path =
+                                        agent_server_store.agent_icon(&item.id).or_else(|| {
+                                            registry_store_ref
+                                                .as_ref()
+                                                .and_then(|store| store.agent(&item.id))
+                                                .and_then(|a| a.icon_path().cloned())
+                                        });
+
+                                    if let Some(icon_path) = icon_path {
+                                        entry = entry.custom_icon_svg(icon_path);
+                                    } else {
+                                        entry = entry.icon(IconName::Sparkle);
+                                    }
+
+                                    entry = entry
+                                        .when(
+                                            !showing_terminal
+                                                && is_agent_selected(Agent::Custom {
+                                                    id: item.id.clone(),
+                                                }),
+                                            |this| this.action(Box::new(NewThread)),
+                                        )
+                                        .icon_color(Color::Muted)
+                                        .disabled(is_via_collab)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            let agent_id = item.id.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    activate_target_workspace(
+                                                        &workspace, window, cx,
+                                                    );
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) =
+                                                            workspace.panel::<AgentPanel>(cx)
+                                                        {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.new_external_agent_thread(
+                                                                    &NewExternalAgentThread {
+                                                                        agent: agent_id.clone(),
+                                                                    },
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+
+                                    menu = menu.item(entry);
+                                }
+
+                                menu
+                            });
+                    }
+                    if in_agent_panel && has_sidebar {
+                        if can_create_entries || supports_terminal {
+                            menu = menu.separator();
+                        }
+                        menu = menu.item(
+                            ContextMenuEntry::new("In Another Folder / SSH…")
+                                .icon(IconName::FolderAdd)
                                 .icon_color(Color::Muted)
-                                .handler({
-                                    move |window, cx| {
-                                        window
-                                            .dispatch_action(Box::new(zed_actions::AcpRegistry), cx)
+                                .handler(|window, cx| {
+                                    if let Some(multi_workspace) =
+                                        window.root::<MultiWorkspace>().flatten()
+                                    {
+                                        let sidebar = multi_workspace.read(cx).sidebar_handle();
+                                        if let Some(sidebar) = sidebar {
+                                            sidebar.open_agent_panel_recent_projects(window, cx);
+                                        }
                                     }
                                 }),
-                        )
+                        );
+                    }
+                    menu.separator().item(
+                        ContextMenuEntry::new("Add More Agents")
+                            .icon(IconName::Plus)
+                            .icon_color(Color::Muted)
+                            .handler({
+                                move |window, cx| {
+                                    window.dispatch_action(Box::new(zed_actions::AcpRegistry), cx)
+                                }
+                            }),
+                    )
                 }))
             })
+        };
+
+        PopoverMenu::new("new_thread_menu")
+            .trigger_with_tooltip(
+                IconButton::new("new_thread_menu_btn", IconName::Plus)
+                    .icon_size(IconSize::Small),
+                {
+                    move |_window, cx| {
+                        Tooltip::for_action_in(
+                            "New Thread\u{2026}",
+                            &ToggleNewThreadMenu,
+                            &focus_handle,
+                            cx,
+                        )
+                    }
+                },
+            )
+            .anchor(Anchor::TopRight)
+            .with_handle(self.new_thread_menu_handle.clone())
+            .menu(move |window, cx| new_thread_menu_builder(window, cx))
+    }
+
+    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let agent_server_store = self.project.read(cx).agent_server_store().clone();
+        let shows_tab_rows = Self::shows_sidebar_tab_rows(window, cx);
+        let in_agent_panel = workspace::threads_sidebar_in_agent_panel(cx);
+        let has_sidebar = window
+            .root::<MultiWorkspace>()
+            .flatten()
+            .is_some_and(|mw| mw.read(cx).sidebar().is_some());
+        let project_display_name = self.current_project_display_name(cx);
+
+        let focus_handle = self.focus_handle(cx);
+
+        let can_create_entries = self.has_open_project(cx);
+        let supports_terminal = self.supports_terminal(cx);
+        let show_add_button = can_create_entries || supports_terminal;
+        let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
+
+        let (selected_agent_custom_icon, selected_agent_label) = if showing_terminal {
+            (None, SharedString::from("Terminal"))
+        } else if let Agent::Custom { id, .. } = &self.selected_agent {
+            let store = agent_server_store.read(cx);
+            let icon = store.agent_icon(&id);
+
+            let label = store
+                .agent_display_name(&id)
+                .unwrap_or_else(|| self.selected_agent.label());
+            (icon, label)
+        } else {
+            (None, self.selected_agent.label())
         };
 
         let is_thread_loading = self
@@ -7748,18 +8037,7 @@ impl AgentPanel {
         };
 
         let is_full_screen = self.is_zoomed(window, cx);
-        let (icon_name, tooltip_text) = if is_full_screen {
-            (IconName::Minimize, "Disable Full Screen")
-        } else {
-            (IconName::Maximize, "Enable Full Screen")
-        };
-        let full_screen_button = IconButton::new("toggle-full-screen", icon_name)
-            .icon_size(IconSize::Small)
-            .toggle_state(is_full_screen)
-            .tooltip(move |_, cx| Tooltip::for_action(tooltip_text, &ToggleZoom, cx))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_zoom(&ToggleZoom, window, cx);
-            }));
+        let full_screen_button = self.render_full_screen_button(is_full_screen, cx);
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
 
@@ -7780,24 +8058,17 @@ impl AgentPanel {
         });
 
         let toolbar_content = {
-            let new_thread_menu = PopoverMenu::new("new_thread_menu")
-                .trigger_with_tooltip(
-                    IconButton::new("new_thread_menu_btn", IconName::Plus)
-                        .icon_size(IconSize::Small),
-                    {
-                        move |_window, cx| {
-                            Tooltip::for_action_in(
-                                "New Thread\u{2026}",
-                                &ToggleNewThreadMenu,
-                                &focus_handle,
-                                cx,
-                            )
-                        }
-                    },
-                )
-                .anchor(Anchor::TopRight)
-                .with_handle(self.new_thread_menu_handle.clone())
-                .menu(move |window, cx| new_thread_menu_builder(window, cx));
+            let new_thread_menu = self.render_new_thread_menu(
+                agent_server_store,
+                in_agent_panel,
+                has_sidebar,
+                project_display_name,
+                focus_handle,
+                can_create_entries,
+                supports_terminal,
+                showing_terminal,
+                cx,
+            );
 
             let sandbox_status = self
                 .active_conversation_view()
@@ -7806,41 +8077,39 @@ impl AgentPanel {
                     thread_view.update(cx, |thread_view, cx| thread_view.render_sandbox_status(cx))
                 });
 
-            // The rows replace the title: the active thread's tab carries it.
-            if let Some(rows) = sidebar_tab_rows {
-                // In the window's top-left corner the projects row holds the traffic lights the
-                // way the editor's tab bar does, and the threads row starts where they do.
-                let at_traffic_lights = workspace::traffic_lights_overlay_workspace(window, cx)
-                    && (self.position(window, cx) == DockPosition::Left || is_full_screen);
+            let recent_projects_popover = Self::render_sidebar_recent_projects_popover(window, cx);
+
+            // In unified mode, row 0 of the wrapped session tab strip holds the
+            // traffic-light spacer (left) and panel controls (right); rows 1..N span full width.
+            if shows_tab_rows {
+                let weak_panel = cx.weak_entity();
+                let slots: workspace::AgentPanelTabSlotsBuilder = Rc::new(move |window, cx| {
+                    weak_panel
+                        .update(cx, |panel, cx| panel.render_unified_tab_row_slots(window, cx))
+                        .unwrap_or((None, Vec::new()))
+                });
                 return v_flex()
                     .id("agent-panel-toolbar")
                     .flex_none()
                     .w_full()
-                    .child(
-                        TabBar::new("agent-panel-projects-tab-bar")
-                            .when(at_traffic_lights, |this| {
-                                this.start_child(
-                                    workspace::title_bar_area(
-                                        div().id("traffic-light-spacer"),
-                                        window,
-                                        cx,
-                                    )
-                                    .h_full()
-                                    .w(px(ui::utils::TRAFFIC_LIGHT_PADDING)),
-                                )
-                            })
-                            .child(rows.projects)
-                            .end_children(sandbox_status)
-                            .end_child(rows.add_project)
-                            .when(can_create_entries || supports_terminal, |this| {
-                                this.end_child(new_thread_menu)
-                            })
-                            .end_child(full_screen_button)
-                            .end_child(self.render_panel_options_menu(window, cx)),
-                    )
-                    .child(rows.threads)
+                    .children(Self::render_sidebar_tab_rows(window, slots, cx))
                     .into_any_element();
             }
+
+            let empty_window_add_button = (!shows_tab_rows && in_agent_panel && !show_add_button && has_sidebar)
+                .then(|| {
+                    IconButton::new("new_thread_menu_btn", IconName::Plus)
+                        .icon_size(IconSize::Small)
+                        .tooltip(|_, cx| Tooltip::for_action("Open Project…", &zed_actions::OpenRecent::default(), cx))
+                        .on_click(|_, window, cx| {
+                            if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+                                let sidebar = multi_workspace.read(cx).sidebar_handle();
+                                if let Some(sidebar) = sidebar {
+                                    sidebar.open_agent_panel_recent_projects(window, cx);
+                                }
+                            }
+                        })
+                });
 
             base_container
                 .child(
@@ -7865,9 +8134,9 @@ impl AgentPanel {
                         .flex_none()
                         .gap_1()
                         .children(sandbox_status)
-                        .when(can_create_entries || supports_terminal, |this| {
-                            this.child(new_thread_menu)
-                        })
+                        .when(show_add_button, |this| this.child(new_thread_menu))
+                        .children(empty_window_add_button)
+                        .children(recent_projects_popover)
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )
@@ -8250,6 +8519,12 @@ impl AgentPanel {
 
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if workspace::threads_sidebar_in_agent_panel(cx) {
+            self.ensure_sidebar_tabs_observed(window, cx);
+        }
+        if let Some((_, delegated_panel)) = self.delegated_session_panel(window, cx) {
+            return delegated_panel.into_any_element();
+        }
         let sidebar_history = Self::sidebar_history(window, cx);
         let terminal_load_error = workspace::threads_sidebar_in_agent_panel(cx)
             .then(|| {
@@ -11759,17 +12034,22 @@ mod tests {
             assert!(
                 sidebar
                     .update(cx, |sidebar, cx| {
-                        workspace::Sidebar::agent_panel_tab_rows(sidebar, cx)
+                        workspace::Sidebar::agent_panel_tabs_view(sidebar, cx)
                     })
                     .is_some(),
-                "the provider must offer rows just as the production sidebar does"
+                "the provider must offer the unified tabs view just as the production sidebar does"
             );
             assert!(
                 !AgentPanel::shows_sidebar_tab_rows(window, cx),
                 "empty tab rows must not replace the active entry toolbar"
             );
             assert!(
-                AgentPanel::sidebar_tab_rows(window, cx).is_none(),
+                AgentPanel::render_sidebar_tab_rows(
+                    window,
+                    Rc::new(|_, _| (None, Vec::new())),
+                    cx
+                )
+                .is_none(),
                 "the rendering path must reject replacement rows without an active project group"
             );
         });

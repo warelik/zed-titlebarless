@@ -114,11 +114,17 @@ pub enum MultiWorkspaceEvent {
     WorkspaceAdded(Entity<Workspace>),
     WorkspaceRemoved(EntityId),
     ProjectGroupsChanged,
+    SidebarChanged,
 }
 
 pub enum SidebarEvent {
     SerializeNeeded,
+    ActiveSessionChanged,
 }
+
+pub type AgentPanelTabSlotsBuilder = std::rc::Rc<
+    dyn Fn(&mut Window, &mut App) -> (Option<gpui::AnyElement>, Vec<gpui::AnyElement>),
+>;
 
 pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     fn width(&self, cx: &App) -> Pixels;
@@ -172,9 +178,44 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     ) {
     }
 
-    /// The views the agent panel shows in its header while `agent.threads_sidebar.in_agent_panel`
-    /// is on.
-    fn agent_panel_tab_rows(&mut self, _cx: &mut Context<Self>) -> Option<AgentPanelTabRows> {
+    /// The unified session tab-rows view owned by the sidebar while
+    /// `agent.threads_sidebar.in_agent_panel` is on.
+    fn agent_panel_tabs_view(&mut self, _cx: &mut Context<Self>) -> Option<AnyView> {
+        None
+    }
+
+    /// Renders the unified session tab rows with row-0 start/end controls.
+    fn render_agent_panel_tabs(
+        &mut self,
+        _slots: AgentPanelTabSlotsBuilder,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        None
+    }
+
+    /// Renders the hidden/anchored recent-projects popover trigger for the
+    /// agent panel's unified `+` menu.
+    fn render_agent_panel_recent_projects_popover(
+        &mut self,
+        _workspace: WeakEntity<Workspace>,
+        _window_project_groups: Vec<ProjectGroupKey>,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        None
+    }
+
+    /// Opens the recent-projects picker popover inside the agent panel.
+    fn open_agent_panel_recent_projects(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    /// Returns the workspace holding the last active project session so a
+    /// rootless local scratch workspace can keep displaying it in the agent panel.
+    fn agent_panel_active_session_workspace(&self, _cx: &App) -> Option<Entity<Workspace>> {
         None
     }
 
@@ -186,16 +227,6 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     fn toggle_thread_history(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
-/// The sidebar's contents as the agent panel shows them in place of its title.
-pub struct AgentPanelTabRows {
-    /// The window's projects.
-    pub projects: AnyView,
-    /// The threads and terminals of the active project.
-    pub threads: AnyView,
-    /// The button that adds a project to the window.
-    pub add_project: AnyView,
-}
-
 pub trait SidebarHandle: 'static + Send + Sync {
     fn width(&self, cx: &App) -> Pixels;
     fn set_width(&self, width: Option<Pixels>, cx: &mut App);
@@ -204,6 +235,7 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn prepare_for_focus(&self, window: &mut Window, cx: &mut App);
     fn has_notifications(&self, cx: &App) -> bool;
     fn to_any(&self) -> AnyView;
+    fn clone_handle(&self) -> Box<dyn SidebarHandle>;
     fn entity_id(&self) -> EntityId;
     fn toggle_thread_switcher(&self, select_last: bool, window: &mut Window, cx: &mut App);
     fn cycle_project(&self, forward: bool, window: &mut Window, cx: &mut App);
@@ -222,7 +254,21 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn serialized_state(&self, cx: &App) -> Option<String>;
     fn restore_serialized_state(&self, state: &str, window: &mut Window, cx: &mut App);
 
-    fn agent_panel_tab_rows(&self, cx: &mut App) -> Option<AgentPanelTabRows>;
+    fn agent_panel_tabs_view(&self, cx: &mut App) -> Option<AnyView>;
+    fn render_agent_panel_tabs(
+        &self,
+        slots: AgentPanelTabSlotsBuilder,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement>;
+    fn render_agent_panel_recent_projects_popover(
+        &self,
+        workspace: WeakEntity<Workspace>,
+        window_project_groups: Vec<ProjectGroupKey>,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement>;
+    fn open_agent_panel_recent_projects(&self, window: &mut Window, cx: &mut App);
+    fn agent_panel_active_session_workspace(&self, cx: &App) -> Option<Entity<Workspace>>;
     fn agent_panel_history(&self, cx: &App) -> Option<AnyView>;
     fn toggle_thread_history(&self, window: &mut Window, cx: &mut App);
 }
@@ -264,6 +310,10 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
 
     fn to_any(&self) -> AnyView {
         self.clone().into()
+    }
+
+    fn clone_handle(&self) -> Box<dyn SidebarHandle> {
+        Box::new(self.clone())
     }
 
     fn entity_id(&self) -> EntityId {
@@ -334,8 +384,40 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
         })
     }
 
-    fn agent_panel_tab_rows(&self, cx: &mut App) -> Option<AgentPanelTabRows> {
-        self.update(cx, |this, cx| this.agent_panel_tab_rows(cx))
+    fn agent_panel_tabs_view(&self, cx: &mut App) -> Option<AnyView> {
+        self.update(cx, |this, cx| this.agent_panel_tabs_view(cx))
+    }
+
+    fn render_agent_panel_tabs(
+        &self,
+        slots: AgentPanelTabSlotsBuilder,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        self.update(cx, |this, cx| {
+            this.render_agent_panel_tabs(slots, window, cx)
+        })
+    }
+
+    fn render_agent_panel_recent_projects_popover(
+        &self,
+        workspace: WeakEntity<Workspace>,
+        window_project_groups: Vec<ProjectGroupKey>,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        self.update(cx, |this, cx| {
+            this.render_agent_panel_recent_projects_popover(workspace, window_project_groups, cx)
+        })
+    }
+
+    fn open_agent_panel_recent_projects(&self, window: &mut Window, cx: &mut App) {
+        self.update(cx, |this, cx| {
+            this.open_agent_panel_recent_projects(window, cx);
+        });
+    }
+
+    fn agent_panel_active_session_workspace(&self, cx: &App) -> Option<Entity<Workspace>> {
+        self.read(cx).agent_panel_active_session_workspace(cx)
     }
 
     fn agent_panel_history(&self, cx: &App) -> Option<AnyView> {
@@ -586,12 +668,20 @@ impl MultiWorkspace {
                 SidebarEvent::SerializeNeeded => {
                     this.serialize(cx);
                 }
+                SidebarEvent::ActiveSessionChanged => {
+                    cx.emit(MultiWorkspaceEvent::SidebarChanged);
+                }
             }));
         self.sidebar = Some(Box::new(sidebar));
+        cx.emit(MultiWorkspaceEvent::SidebarChanged);
     }
 
     pub fn sidebar(&self) -> Option<&dyn SidebarHandle> {
         self.sidebar.as_deref()
+    }
+
+    pub fn sidebar_handle(&self) -> Option<Box<dyn SidebarHandle>> {
+        self.sidebar.as_deref().map(SidebarHandle::clone_handle)
     }
 
     pub fn set_sidebar_overlay(&mut self, overlay: Option<AnyView>, cx: &mut Context<Self>) {
@@ -1217,6 +1307,15 @@ impl MultiWorkspace {
             .map(|(_, workspace)| workspace.clone())
     }
 
+    pub fn last_active_project_workspace(&self, cx: &App) -> Option<Entity<Workspace>> {
+        self.held
+            .iter()
+            .filter(|held| !held.workspace.read(cx).project_group_key(cx).is_empty())
+            .filter_map(|held| Some((held.activated_at?, &held.workspace)))
+            .max_by_key(|(activated_at, _)| *activated_at)
+            .map(|(_, workspace)| workspace.clone())
+    }
+
     pub fn group_state_by_key(&self, key: &ProjectGroupKey) -> Option<&ProjectGroupState> {
         self.project_groups.iter().find(|group| group.key == *key)
     }
@@ -1561,6 +1660,24 @@ impl MultiWorkspace {
             .cloned()
     }
 
+    pub(crate) fn local_workspace_for_paths_excluding(
+        &self,
+        path_list: &PathList,
+        exclude_workspace_id: EntityId,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        self.workspaces()
+            .find(|workspace| {
+                if workspace.entity_id() == exclude_workspace_id {
+                    return false;
+                }
+                let workspace = workspace.read(cx);
+                workspace.project().read(cx).is_local()
+                    && PathList::new(&workspace.root_paths(cx)) == *path_list
+            })
+            .cloned()
+    }
+
     /// Finds an existing workspace in this multi-workspace whose paths match,
     /// or creates a new one (deserializing its saved state from the database).
     /// Never searches other windows or matches workspaces with a superset of
@@ -1800,6 +1917,20 @@ impl MultiWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn retain_active_workspace_with_key(
+        &mut self,
+        key: ProjectGroupKey,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.displayed_index();
+        if self.held[index].pinned || key.is_empty() {
+            return;
+        }
+        self.pin(index, key, cx);
+        self.serialize(cx);
+        cx.notify();
+    }
+
     /// Promotes the currently active workspace to persistent if it is
     /// transient, so it is retained across workspace switches even when
     /// the sidebar is closed. No-op if the workspace is already persistent.
@@ -1833,6 +1964,30 @@ impl MultiWorkspace {
         }
         self.project_groups.clear();
         cx.notify();
+    }
+
+    /// Soft-detaches a non-displayed disconnected workspace while keeping its
+    /// project group row intact so its session chips remain reachable in a
+    /// dormant `Closed` state and reopen cleanly over the pooled connection.
+    pub fn hibernate_disconnected_workspace(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if workspace == self.workspace() || !self.is_workspace_retained(workspace) {
+            return false;
+        }
+        if workspace.read(cx).project_group_key(cx).is_empty() {
+            return false;
+        }
+        let snapshot = workspace.update(cx, |workspace, cx| {
+            workspace.serialize_detached_workspace(window, cx)
+        });
+        let _ = self.detach_workspace_internal(workspace, Some(snapshot), cx);
+        self.serialize(cx);
+        cx.notify();
+        true
     }
 
     /// Detaches a workspace: clears session state, DB binding, cached

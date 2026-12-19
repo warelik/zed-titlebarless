@@ -3,7 +3,8 @@ use agent_client_protocol::v2::schema as acp;
 use agent_servers::{AgentServer, AgentServerDelegate};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    Pixels, Render, Task, TestAppContext, VisualTestContext, Window, div, px,
+    ParentElement as _, Pixels, Render, Styled as _, Task, TestAppContext, VisualTestContext,
+    Window, div, px,
 };
 use project::AgentId;
 use project::Project;
@@ -163,9 +164,21 @@ pub async fn record_zed_created_worktree(
     .unwrap();
 }
 
+struct TestAgentPanelTabsView {
+    slots: workspace::AgentPanelTabSlotsBuilder,
+}
+
+impl Render for TestAgentPanelTabsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (start_slot, end_slot) = (self.slots)(window, cx);
+        div().flex().children(start_slot).children(end_slot)
+    }
+}
+
 pub struct TestWorkspaceSidebar {
     focus_handle: FocusHandle,
     threads_list_active: bool,
+    tabs_view: Option<Entity<TestAgentPanelTabsView>>,
 }
 
 impl TestWorkspaceSidebar {
@@ -173,6 +186,7 @@ impl TestWorkspaceSidebar {
         Self {
             focus_handle: cx.focus_handle(),
             threads_list_active,
+            tabs_view: None,
         }
     }
 }
@@ -204,18 +218,34 @@ impl WorkspaceSidebar for TestWorkspaceSidebar {
         self.threads_list_active
     }
 
-    fn agent_panel_tab_rows(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<workspace::AgentPanelTabRows> {
+    fn agent_panel_tabs_view(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyView> {
         if !workspace::threads_sidebar_in_agent_panel(cx) {
             return None;
         }
-        Some(workspace::AgentPanelTabRows {
-            projects: cx.new(|cx| Self::new(self.threads_list_active, cx)).into(),
-            threads: cx.new(|cx| Self::new(self.threads_list_active, cx)).into(),
-            add_project: cx.new(|cx| Self::new(self.threads_list_active, cx)).into(),
-        })
+        Some(cx.new(|cx| Self::new(self.threads_list_active, cx)).into())
+    }
+
+    fn render_agent_panel_tabs(
+        &mut self,
+        slots: workspace::AgentPanelTabSlotsBuilder,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !workspace::threads_sidebar_in_agent_panel(cx) {
+            return None;
+        }
+        let view = match &self.tabs_view {
+            Some(view) => {
+                view.update(cx, |view, _| view.slots = slots);
+                view.clone()
+            }
+            None => {
+                let view = cx.new(|_| TestAgentPanelTabsView { slots });
+                self.tabs_view = Some(view.clone());
+                view
+            }
+        };
+        Some(gpui::AnyView::from(view).into_any_element())
     }
 }
 

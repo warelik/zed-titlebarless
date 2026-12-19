@@ -68,10 +68,70 @@ impl DisconnectedOverlay {
                         server_not_running: true
                     }
                 );
+                if Self::hibernate_if_background_remote(workspace, server_not_running, window, cx) {
+                    return;
+                }
                 Self::show_for_workspace(workspace, server_not_running, window, cx);
             },
         )
         .detach();
+    }
+
+    fn hibernate_if_background_remote(
+        workspace: &Workspace,
+        server_not_running: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> bool {
+        let Some(multi_workspace) = workspace.multi_workspace().and_then(|mw| mw.upgrade()) else {
+            return false;
+        };
+        let workspace_entity = cx.entity();
+        let is_background_remote = multi_workspace.read(cx).multi_workspace_enabled(cx)
+            && multi_workspace.read(cx).workspace().entity_id() != workspace_entity.entity_id()
+            && multi_workspace
+                .read(cx)
+                .is_workspace_retained(&workspace_entity)
+            && !workspace.project_group_key(cx).is_empty()
+            && workspace.project().read(cx).is_via_remote_server();
+        if !is_background_remote {
+            return false;
+        }
+        let weak_workspace = workspace_entity.downgrade();
+        let workspace_id = workspace_entity.entity_id();
+        cx.defer_in(window, move |workspace, window, cx| {
+            let Some(workspace_entity) = weak_workspace.upgrade() else {
+                return;
+            };
+            if !workspace.project().read(cx).is_disconnected(cx) {
+                return;
+            }
+            if multi_workspace.read(cx).workspace().entity_id() == workspace_id {
+                Self::show_for_workspace(workspace, server_not_running, window, cx);
+                return;
+            }
+            // Wait until this workspace borrow ends before calling into MultiWorkspace.
+            window.defer(cx, move |window, cx| {
+                let is_disconnected = workspace_entity
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .is_disconnected(cx);
+                if !is_disconnected {
+                    return;
+                }
+                if multi_workspace.read(cx).workspace().entity_id() != workspace_id {
+                    multi_workspace.update(cx, |mw, cx| {
+                        mw.hibernate_disconnected_workspace(&workspace_entity, window, cx);
+                    });
+                } else {
+                    workspace_entity.update(cx, |workspace, cx| {
+                        Self::show_for_workspace(workspace, server_not_running, window, cx);
+                    });
+                }
+            });
+        });
+        true
     }
 
     fn show_for_workspace(
@@ -749,5 +809,64 @@ mod tests {
         assert!(overlay.read_with(visual_cx, |overlay, _| {
             matches!(&overlay.host, Host::RemoteServerProject(_, true, _))
         }));
+    }
+
+    #[gpui::test]
+    async fn test_background_disconnected_remote_workspace_hibernates_to_closed_without_duplicate_modals(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (window, bg_workspace, bg_remote_client, app_state) =
+            disconnected_remote_workspace(cx, server_cx).await;
+        let bg_key = bg_workspace.read_with(cx, |ws, cx| ws.project_group_key(cx));
+        assert!(!bg_key.is_empty());
+
+        let fg_project = Project::test(fs::FakeFs::new(cx.executor()), ["/fg".as_ref()], cx).await;
+        let visual_cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let fg_workspace = window
+            .update(visual_cx, |mw, window, cx| {
+                mw.retain_active_workspace(cx);
+                let fg_workspace = cx.new(|cx| {
+                    Workspace::new(None, fg_project.clone(), app_state.clone(), window, cx)
+                });
+                mw.activate(fg_workspace.clone(), None, window, cx);
+                fg_workspace
+            })
+            .expect("foreground workspace should activate");
+        bg_workspace.update_in(visual_cx, |ws, window, cx| {
+            if let Some(modal) = ws.active_modal::<DisconnectedOverlay>(cx) {
+                modal.update(cx, |modal, cx| modal.dismiss_for_test(window, cx));
+            }
+        });
+        visual_cx.run_until_parked();
+
+        // Trigger another disconnect event while bg_workspace is in the background.
+        bg_workspace.update(visual_cx, |ws, cx| {
+            ws.project().update(cx, |project, cx| {
+                project.disconnected_from_remote(false, cx);
+            });
+        });
+        visual_cx.run_until_parked();
+
+        assert!(bg_remote_client.read_with(visual_cx, |c, _| c.is_disconnected()));
+        window
+            .read_with(visual_cx, |mw, _| {
+                assert_eq!(mw.workspace(), &fg_workspace);
+                assert!(
+                    !mw.is_workspace_retained(&bg_workspace),
+                    "background disconnected remote workspace must be hibernated out of held"
+                );
+                assert!(
+                    mw.project_group_keys().contains(&bg_key),
+                    "hibernating must preserve ProjectGroupKey so session tabs remain visible"
+                );
+            })
+            .expect("window should remain open");
+        assert!(
+            fg_workspace.read_with(visual_cx, |ws, cx| {
+                ws.active_modal::<DisconnectedOverlay>(cx).is_none()
+            }),
+            "hibernating a background remote workspace must not disturb the active workspace"
+        );
     }
 }

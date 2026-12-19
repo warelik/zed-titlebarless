@@ -31,7 +31,7 @@ mod workspace_settings;
 
 pub use dock::Panel;
 pub use multi_workspace::{
-    AgentPanelTabRows, CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar,
+    AgentPanelTabSlotsBuilder, CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar,
     MoveProjectDown, MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent,
     NewThread, NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup,
     ProjectGroupKey, RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent,
@@ -1209,8 +1209,21 @@ fn prompt_and_open_paths(
     create_new_window: bool,
     cx: &mut App,
 ) {
-    let workspace_window =
-        workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx).next();
+    let workspace_window = workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
+        .next()
+        .or_else(|| {
+            threads_sidebar_in_agent_panel(cx)
+                .then(|| {
+                    cx.active_window()
+                        .and_then(|window| window.downcast::<MultiWorkspace>())
+                })
+                .flatten()
+                .filter(|window| {
+                    window
+                        .read(cx)
+                        .is_ok_and(|mw| mw.multi_workspace_enabled(cx))
+                })
+        });
 
     if let Some(workspace_window) = workspace_window {
         workspace_window
@@ -4239,10 +4252,76 @@ impl Workspace {
         self.titlebar_item.clone()
     }
 
+    fn local_scratch_or_current_window_task<T, F>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        callback: F,
+    ) -> Task<Result<T>>
+    where
+        T: 'static,
+        F: 'static + FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> T,
+    {
+        let current_window = window.window_handle().downcast::<MultiWorkspace>();
+        let mut requesting_window = None;
+        if let Some(window_handle) = current_window
+            && let Some(multi_workspace) = self.multi_workspace().and_then(|mw| mw.upgrade())
+            && multi_workspace.read(cx).multi_workspace_enabled(cx)
+        {
+            let self_id = cx.entity_id();
+            let self_is_local_scratch =
+                self.project.read(cx).is_local() && self.root_paths(cx).is_empty();
+            if self_is_local_scratch {
+                return Task::ready(Ok(callback(self, window, cx)));
+            }
+            let active_key = self.project_group_key(cx);
+            multi_workspace.update(cx, |mw, cx| {
+                mw.retain_active_workspace_with_key(active_key, cx);
+            });
+            if let Some(scratch) = multi_workspace.read(cx).local_workspace_for_paths_excluding(
+                &PathList::default(),
+                self_id,
+                cx,
+            ) {
+                multi_workspace.update(cx, |mw, cx| {
+                    mw.activate(scratch.clone(), None, window, cx);
+                });
+                let result = scratch.update(cx, |workspace, cx| callback(workspace, window, cx));
+                return Task::ready(Ok(result));
+            }
+            requesting_window = Some(window_handle);
+        }
+
+        let env = self.project.read(cx).cli_environment(cx);
+        let app_state = self.app_state.clone();
+        cx.spawn_in(window, async move |_vh, cx| {
+            let task = cx.update(|_window, cx| {
+                Self::new_local(
+                    Vec::new(),
+                    app_state,
+                    requesting_window,
+                    env,
+                    None,
+                    OpenMode::Activate,
+                    cx,
+                )
+            })?;
+            let OpenResult {
+                window: multi_workspace_window,
+                ..
+            } = task.await?;
+            multi_workspace_window.update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                workspace.update(cx, |workspace, cx| callback(workspace, window, cx))
+            })
+        })
+    }
+
     /// Call the given callback with a workspace whose project is local or remote via WSL (allowing host access).
     ///
     /// If the given workspace has a local project, then it will be passed
-    /// to the callback. Otherwise, a new empty window will be created.
+    /// to the callback. Otherwise, a local scratch workspace is opened in the
+    /// current multi-workspace window (or a new window when multi-workspace is disabled).
     pub fn with_local_workspace<T, F>(
         &mut self,
         window: &mut Window,
@@ -4256,33 +4335,15 @@ impl Workspace {
         if self.project.read(cx).is_local() {
             Task::ready(Ok(callback(self, window, cx)))
         } else {
-            let env = self.project.read(cx).cli_environment(cx);
-            let task = Self::new_local(
-                Vec::new(),
-                self.app_state.clone(),
-                None,
-                env,
-                None,
-                OpenMode::Activate,
-                cx,
-            );
-            cx.spawn_in(window, async move |_vh, cx| {
-                let OpenResult {
-                    window: multi_workspace_window,
-                    ..
-                } = task.await?;
-                multi_workspace_window.update(cx, |multi_workspace, window, cx| {
-                    let workspace = multi_workspace.workspace().clone();
-                    workspace.update(cx, |workspace, cx| callback(workspace, window, cx))
-                })
-            })
+            self.local_scratch_or_current_window_task(window, cx, callback)
         }
     }
 
     /// Call the given callback with a workspace whose project is local or remote via WSL (allowing host access).
     ///
     /// If the given workspace has a local project, then it will be passed
-    /// to the callback. Otherwise, a new empty window will be created.
+    /// to the callback. Otherwise, a local scratch workspace is opened in the
+    /// current multi-workspace window (or a new window when multi-workspace is disabled).
     pub fn with_local_or_wsl_workspace<T, F>(
         &mut self,
         window: &mut Window,
@@ -4297,26 +4358,7 @@ impl Workspace {
         if project.is_local() || project.is_via_wsl_with_host_interop(cx) {
             Task::ready(Ok(callback(self, window, cx)))
         } else {
-            let env = self.project.read(cx).cli_environment(cx);
-            let task = Self::new_local(
-                Vec::new(),
-                self.app_state.clone(),
-                None,
-                env,
-                None,
-                OpenMode::Activate,
-                cx,
-            );
-            cx.spawn_in(window, async move |_vh, cx| {
-                let OpenResult {
-                    window: multi_workspace_window,
-                    ..
-                } = task.await?;
-                multi_workspace_window.update(cx, |multi_workspace, window, cx| {
-                    let workspace = multi_workspace.workspace().clone();
-                    workspace.update(cx, |workspace, cx| callback(workspace, window, cx))
-                })
-            })
+            self.local_scratch_or_current_window_task(window, cx, callback)
         }
     }
 
@@ -13010,6 +13052,26 @@ pub fn open_paths(
                         preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx)
                     })
                     .or(reuse_target);
+                if reuse_target.is_none() && creation_window.is_none() {
+                    creation_window = cx.update(|cx| {
+                        let active_window = cx
+                            .active_window()
+                            .and_then(|window| window.downcast::<MultiWorkspace>())
+                            .filter(|window| {
+                                window
+                                    .read(cx)
+                                    .is_ok_and(|mw| mw.multi_workspace_enabled(cx))
+                            })?;
+                        active_window
+                            .update(cx, |mw, _, cx| {
+                                if mw.active_workspace_has_project(cx) {
+                                    mw.retain_active_workspace(cx);
+                                }
+                            })
+                            .log_err();
+                        Some(active_window)
+                    });
+                }
             }
         }
 
@@ -13034,6 +13096,11 @@ pub fn open_paths(
 
                     workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
                         .min_by_key(|window| Some(*window) != active_window)
+                        .or_else(|| {
+                            threads_sidebar_in_agent_panel(cx)
+                                .then_some(active_window)
+                                .flatten()
+                        })
                         .filter(|window| {
                             window
                                 .read(cx)

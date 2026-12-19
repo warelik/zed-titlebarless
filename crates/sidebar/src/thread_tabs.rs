@@ -3,54 +3,49 @@ use gpui::{Bounds, Point, ScrollHandle};
 use std::ops::Range;
 use ui::{IconButtonShape, Indicator, TabBar, TabCloseSide, TabPosition};
 use workspace::TabBarSettings;
-use workspace::dock::{DockPosition, Panel as _};
 use workspace::item::{ClosePosition, ItemSettings, ShowCloseButton};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TabsRowKind {
-    Projects,
-    Threads,
-    /// Not a row: the Add Project button, which sits with the agent panel's own buttons.
-    AddProject,
-}
-
-/// One of the two tab rows that stand in for the sidebar at the top of the agent panel. It
-/// renders from the sidebar's entries, so the rows and the sidebar share one model.
+/// The unified session tab strip that stands in for the sidebar at the top of the agent panel.
+/// It renders threads and terminals from every project group in `MultiWorkspace`, placing
+/// window/panel controls on row 0 and letting rows 1..N span the full width of the panel.
 pub(crate) struct ThreadTabsRow {
     sidebar: WeakEntity<Sidebar>,
-    kind: TabsRowKind,
     scroll_handle: ScrollHandle,
     scrolled_to: Option<(usize, usize)>,
     last_viewport_width: Option<Pixels>,
     tab_rows: ui::TabRows,
+    slots_builder: Option<workspace::AgentPanelTabSlotsBuilder>,
     _observe_sidebar: gpui::Subscription,
     _observe_settings: gpui::Subscription,
 }
 
 impl ThreadTabsRow {
-    pub(crate) fn new(
-        sidebar: &Entity<Sidebar>,
-        kind: TabsRowKind,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub(crate) fn new(sidebar: &Entity<Sidebar>, cx: &mut Context<Self>) -> Self {
         Self {
             sidebar: sidebar.downgrade(),
-            kind,
             scroll_handle: ScrollHandle::new(),
             scrolled_to: None,
             last_viewport_width: None,
             tab_rows: ui::TabRows::default(),
+            slots_builder: None,
             _observe_sidebar: cx.observe(sidebar, |_, _, cx| cx.notify()),
             _observe_settings: cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
         }
     }
-}
 
-impl Render for ThreadTabsRow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(sidebar) = self.sidebar.upgrade() else {
-            return div().into_any_element();
-        };
+    pub(crate) fn set_slots_builder(&mut self, slots: workspace::AgentPanelTabSlotsBuilder) {
+        self.slots_builder = Some(slots);
+    }
+
+    pub(crate) fn render_with_slots(
+        &mut self,
+        row: RenderedTabsRow,
+        row_ranges: Vec<Range<usize>>,
+        start_slot: Option<AnyElement>,
+        end_slot: Vec<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let make_filler = |id: ElementId, window: &mut Window, cx: &mut App| {
             let filler = div()
                 .id(id)
@@ -65,205 +60,223 @@ impl Render for ThreadTabsRow {
             }
         };
 
-        match self.kind {
-            TabsRowKind::AddProject => sidebar.update(cx, |sidebar, cx| {
-                sidebar
-                    .render_recent_projects_button(true, cx)
-                    .into_any_element()
-            }),
-            TabsRowKind::Projects => {
-                let row = sidebar.update(cx, |sidebar, cx| sidebar.render_project_tabs(window, cx));
-                // Like the editor's tab bar, bring the active tab into view when it changes.
-                let scroll_target = row.active_index.map(|index| (index, 0));
-                if scroll_target != self.scrolled_to {
-                    if let Some((index, _)) = scroll_target {
-                        self.scroll_handle.scroll_to_item(index);
-                    }
-                    if self.scroll_handle.bounds().size.width > px(0.) {
-                        self.scrolled_to = scroll_target;
-                    }
-                }
-                let filler = make_filler("tab_bar_filler".into(), window, cx);
-                h_flex()
-                    .id("agent_panel_project_tabs")
-                    .overflow_x_scroll()
-                    .w_full()
-                    .track_scroll(&self.scroll_handle)
-                    .children(row.tabs)
-                    .child(filler)
-                    .into_any_element()
+        let max_tab_rows = TabBarSettings::get_global(cx).max_tab_rows.max(1);
+        let tab_settings = TabSettings::get(cx);
+        let can_wrap =
+            max_tab_rows > 1 && tab_settings.min_width.is_some() && tab_settings.max_width.is_some();
+
+        let last_row_start = row_ranges.last().map_or(0, |range| range.start);
+        let scroll_target = row.active_index.map(|index| (index, last_row_start));
+        if scroll_target != self.scrolled_to {
+            self.scroll_handle.set_offset(Point::default());
+            if let Some((index, start)) = scroll_target
+                && index >= start
+            {
+                self.scroll_handle.scroll_to_item(index - start);
             }
-            TabsRowKind::Threads => {
-                let max_tab_rows = TabBarSettings::get_global(cx).max_tab_rows.max(1);
-                let tab_settings = TabSettings::get(cx);
-                let can_wrap = max_tab_rows > 1
-                    && tab_settings.min_width.is_some()
-                    && tab_settings.max_width.is_some();
-                let threads_inset = sidebar
-                    .read(cx)
-                    .threads_row_traffic_light_inset(window, cx);
-                let tab_rows = self.tab_rows;
-                let (row, row_ranges) = sidebar.update(cx, |sidebar, cx| {
-                    sidebar.render_thread_tabs(tab_rows, window, cx)
-                });
+            if self.scroll_handle.bounds().size.width > px(0.) {
+                self.scrolled_to = scroll_target;
+            }
+        }
 
-                let last_row_start = row_ranges.last().map_or(0, |range| range.start);
-                let scroll_target = row.active_index.map(|index| (index, last_row_start));
-                if scroll_target != self.scrolled_to {
-                    self.scroll_handle.set_offset(Point::default());
-                    if let Some((index, start)) = scroll_target
-                        && index >= start
+        let entity = cx.weak_entity();
+        let capacity_widths = tab_settings.min_width.map(|min_width| {
+            (
+                min_width,
+                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
+            )
+        });
+        let measure_full_width = {
+            let entity = entity.clone();
+            move |children_bounds: Vec<Bounds<Pixels>>, _: &mut Window, cx: &mut App| {
+                let (Some(bounds), Some(row)) = (children_bounds.first(), entity.upgrade()) else {
+                    return;
+                };
+                row.update(cx, |this, cx| {
+                    if this
+                        .tab_rows
+                        .update_widths(None, Some(bounds.size.width), capacity_widths)
                     {
-                        self.scroll_handle.scroll_to_item(index - start);
-                    }
-                    if self.scroll_handle.bounds().size.width > px(0.) {
-                        self.scrolled_to = scroll_target;
-                    }
-                }
-
-                let entity = cx.weak_entity();
-                let capacity_widths = tab_settings.min_width.map(|min_width| {
-                    (
-                        min_width,
-                        ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
-                    )
-                });
-                let measure_row = move |first_row: bool, last_row: bool| {
-                    let entity = entity.clone();
-                    move |children_bounds: Vec<Bounds<Pixels>>, _: &mut Window, cx: &mut App| {
-                        let (Some(bounds), Some(row)) = (children_bounds.first(), entity.upgrade())
-                        else {
-                            return;
-                        };
-                        row.update(cx, |this, cx| {
-                            let first_w = bounds.size.width;
-                            let full_w = first_w + threads_inset.unwrap_or(px(0.));
-                            let widths_changed = first_row
-                                && this.tab_rows.update_widths(
-                                    Some(first_w),
-                                    Some(full_w),
-                                    capacity_widths,
-                                );
-                            let mut scroll_queued = false;
-                            if last_row {
-                                let viewport_width = this.scroll_handle.bounds().size.width;
-                                let previous_width =
-                                    this.last_viewport_width.replace(viewport_width);
-                                // Retry after the viewport is measured, even when the row
-                                // partition is unchanged. Keep user scrolling at a stable width.
-                                if viewport_width > px(0.)
-                                    && previous_width != Some(viewport_width)
-                                    && this.scroll_handle.max_offset().x > px(0.)
-                                    && let Some((index, start)) = scroll_target
-                                    && let Some(local_ix) = index.checked_sub(start)
-                                {
-                                    this.scroll_handle.scroll_to_item(local_ix);
-                                    scroll_queued = true;
-                                }
-                            }
-                            if widths_changed || scroll_queued {
-                                // Prepaint invalidation cannot schedule another frame.
-                                let row = cx.weak_entity();
-                                cx.defer(move |cx| {
-                                    row.update(cx, |_, cx| cx.notify()).ok();
-                                });
-                            }
+                        let row = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            row.update(cx, |_, cx| cx.notify()).ok();
                         });
                     }
+                });
+            }
+        };
+        let measure_row = move |first_row: bool, last_row: bool| {
+            let entity = entity.clone();
+            move |children_bounds: Vec<Bounds<Pixels>>, _: &mut Window, cx: &mut App| {
+                let (Some(bounds), Some(row)) = (children_bounds.first(), entity.upgrade()) else {
+                    return;
                 };
+                row.update(cx, |this, cx| {
+                    let first_w = bounds.size.width;
+                    let widths_changed = first_row
+                        && this
+                            .tab_rows
+                            .update_widths(Some(first_w), None, capacity_widths);
+                    let mut scroll_queued = false;
+                    if last_row {
+                        let viewport_width = this.scroll_handle.bounds().size.width;
+                        let previous_width = this.last_viewport_width.replace(viewport_width);
+                        // Retry after the viewport is measured, even when the row
+                        // partition is unchanged. Keep user scrolling at a stable width.
+                        if viewport_width > px(0.)
+                            && previous_width != Some(viewport_width)
+                            && this.scroll_handle.max_offset().x > px(0.)
+                            && let Some((index, start)) = scroll_target
+                            && let Some(local_ix) = index.checked_sub(start)
+                        {
+                            this.scroll_handle.scroll_to_item(local_ix);
+                            scroll_queued = true;
+                        }
+                    }
+                    if widths_changed || scroll_queued {
+                        // Prepaint invalidation cannot schedule another frame.
+                        let row = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            row.update(cx, |_, cx| cx.notify()).ok();
+                        });
+                    }
+                });
+            }
+        };
 
-                if !can_wrap {
-                    let filler = make_filler("tab_bar_filler".into(), window, cx);
-                    return TabBar::new("agent-panel-threads-tab-bar")
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_x_hidden()
-                                .when_some(threads_inset, |this, inset| this.pl(inset))
-                                .on_children_prepainted(measure_row(true, true))
-                                .child(
-                                    h_flex()
-                                        .id("agent_panel_thread_tabs")
-                                        .overflow_x_scroll()
-                                        .w_full()
-                                        .min_w_0()
-                                        .track_scroll(&self.scroll_handle)
-                                        .children(row.tabs)
-                                        .child(filler),
-                                ),
-                        )
-                        .into_any_element();
-                }
-
-                let mut remaining_tabs = row.tabs.into_iter();
-                let row_count = row_ranges.len();
-                let mut rows_container = v_flex()
-                    .id("agent-panel-threads-tab-rows")
-                    .w_full()
-                    .flex_none();
-
-                for (row_ix, range) in row_ranges.into_iter().enumerate() {
-                    let row_tabs: Vec<AnyElement> =
-                        remaining_tabs.by_ref().take(range.len()).collect();
-                    let is_last_row = row_ix + 1 == row_count;
-                    let tab_bar_id: ElementId = if row_ix == 0 {
-                        "agent-panel-threads-tab-bar".into()
-                    } else {
-                        ("agent-panel-threads-tab-bar", row_ix).into()
-                    };
-                    let row_id: ElementId = if row_ix == 0 {
-                        "agent_panel_thread_tabs".into()
-                    } else {
-                        ("agent_panel_thread_tabs", row_ix).into()
-                    };
-                    let filler_id: ElementId = if row_ix == 0 {
-                        "tab_bar_filler".into()
-                    } else {
-                        ("tab_bar_filler", row_ix).into()
-                    };
-                    let filler = make_filler(filler_id, window, cx);
-
-                    let inner_row = h_flex()
-                        .id(row_id)
-                        .w_full()
-                        .min_w_0()
-                        .h(Tab::container_height(cx))
-                        .map(|this| {
-                            if is_last_row {
-                                this.overflow_x_scroll().track_scroll(&self.scroll_handle)
-                            } else {
-                                this.overflow_x_hidden()
-                            }
-                        })
-                        .children(row_tabs)
-                        .child(filler);
-
-                    let row_wrapper = div()
+        if !can_wrap {
+            let filler = make_filler("tab_bar_filler".into(), window, cx);
+            let bar = TabBar::new("agent-panel-threads-tab-bar")
+                .when_some(start_slot, |this, slot| this.start_child(slot))
+                .end_children(end_slot)
+                .child(
+                    div()
                         .w_full()
                         .min_w_0()
                         .overflow_x_hidden()
-                        .when(row_ix == 0, |this| {
-                            this.when_some(threads_inset, |this, inset| this.pl(inset))
-                        })
-                        .when(row_ix == 0 || is_last_row, |this| {
-                            this.on_children_prepainted(measure_row(row_ix == 0, is_last_row))
-                        })
-                        .child(inner_row);
-
-                    rows_container =
-                        rows_container.child(TabBar::new(tab_bar_id).child(row_wrapper));
-                }
-
-                rows_container.into_any_element()
-            }
+                        .on_children_prepainted(measure_row(true, true))
+                        .child(
+                            h_flex()
+                                .id("agent_panel_thread_tabs")
+                                .overflow_x_scroll()
+                                .w_full()
+                                .min_w_0()
+                                .track_scroll(&self.scroll_handle)
+                                .children(row.tabs)
+                                .child(filler),
+                        ),
+                );
+            return div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .on_children_prepainted(measure_full_width)
+                .child(bar)
+                .into_any_element();
         }
+
+        let mut remaining_tabs = row.tabs.into_iter();
+        let row_count = row_ranges.len();
+        let mut start_slot = start_slot;
+        let mut end_slot = Some(end_slot);
+        let mut rows_container = v_flex()
+            .id("agent-panel-threads-tab-rows")
+            .w_full()
+            .flex_none();
+
+        for (row_ix, range) in row_ranges.into_iter().enumerate() {
+            let row_tabs: Vec<AnyElement> = remaining_tabs.by_ref().take(range.len()).collect();
+            let is_last_row = row_ix + 1 == row_count;
+            let tab_bar_id: ElementId = if row_ix == 0 {
+                "agent-panel-threads-tab-bar".into()
+            } else {
+                ("agent-panel-threads-tab-bar", row_ix).into()
+            };
+            let row_id: ElementId = if row_ix == 0 {
+                "agent_panel_thread_tabs".into()
+            } else {
+                ("agent_panel_thread_tabs", row_ix).into()
+            };
+            let filler_id: ElementId = if row_ix == 0 {
+                "tab_bar_filler".into()
+            } else {
+                ("tab_bar_filler", row_ix).into()
+            };
+            let filler = make_filler(filler_id, window, cx);
+
+            let inner_row = h_flex()
+                .id(row_id)
+                .w_full()
+                .min_w_0()
+                .h(Tab::container_height(cx))
+                .map(|this| {
+                    if is_last_row {
+                        this.overflow_x_scroll().track_scroll(&self.scroll_handle)
+                    } else {
+                        this.overflow_x_hidden()
+                    }
+                })
+                .children(row_tabs)
+                .child(filler);
+
+            let row_wrapper = div()
+                .w_full()
+                .min_w_0()
+                .overflow_x_hidden()
+                .when(row_ix == 0 || is_last_row, |this| {
+                    this.on_children_prepainted(measure_row(row_ix == 0, is_last_row))
+                })
+                .child(inner_row);
+
+            let mut tab_bar = TabBar::new(tab_bar_id).child(row_wrapper);
+            if row_ix == 0 {
+                if let Some(slot) = start_slot.take() {
+                    tab_bar = tab_bar.start_child(slot);
+                }
+                if let Some(slots) = end_slot.take() {
+                    tab_bar = tab_bar.end_children(slots);
+                }
+            }
+            rows_container = rows_container.child(tab_bar);
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .on_children_prepainted(measure_full_width)
+            .child(rows_container)
+            .into_any_element()
+    }
+}
+
+impl Render for ThreadTabsRow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(sidebar) = self.sidebar.upgrade() else {
+            return div().into_any_element();
+        };
+        let (start_slot, end_slot) = self
+            .slots_builder
+            .as_ref()
+            .map(|build| build(window, cx))
+            .unwrap_or((None, Vec::new()));
+        let tab_rows = self.tab_rows;
+        let (row, row_ranges) =
+            sidebar.update(cx, |sidebar, cx| sidebar.render_thread_tabs(tab_rows, window, cx));
+        self.render_with_slots(row, row_ranges, start_slot, end_slot, window, cx)
     }
 }
 
 pub(crate) struct RenderedTabsRow {
     tabs: Vec<AnyElement>,
     active_index: Option<usize>,
+}
+
+pub(crate) struct SessionTabEntry {
+    pub(crate) entry_ix: usize,
+    pub(crate) entry: ListEntry,
+    pub(crate) group_key: ProjectGroupKey,
+    pub(crate) group_label: SharedString,
 }
 
 fn tab_position(index: usize, count: usize, active_index: Option<usize>) -> TabPosition {
@@ -368,166 +381,83 @@ enum CloseTab {
     CloseTerminal(TerminalThreadMetadata, ThreadEntryWorkspace),
 }
 
-impl Sidebar {
-    pub(crate) fn render_project_tabs(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> RenderedTabsRow {
-        let chip = TabBarSettings::get_global(cx).pinned_tab_chips;
-        let headers = self
-            .contents
-            .project_header_indices
-            .iter()
-            .filter_map(|&entry_ix| match self.contents.entries.get(entry_ix)? {
-                ListEntry::ProjectHeader {
-                    key,
-                    label,
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications,
-                    is_active,
-                    has_threads,
-                    ..
-                } => Some((
-                    entry_ix,
-                    key.clone(),
-                    label.clone(),
-                    *has_running_threads,
-                    *waiting_thread_count,
-                    *has_notifications,
-                    *is_active,
-                    *has_threads,
-                )),
-                ListEntry::Thread(_) | ListEntry::Terminal(_) => None,
-            })
-            .collect::<Vec<_>>();
-
-        let count = headers.len();
-        let active_index = headers.iter().position(|header| header.6);
-        let tabs = headers
-            .into_iter()
-            .enumerate()
-            .map(
-                |(
-                    index,
-                    (
-                        entry_ix,
-                        key,
-                        label,
-                        has_running_threads,
-                        waiting_thread_count,
-                        has_notifications,
-                        is_active,
-                        has_threads,
-                    ),
-                )| {
-                    let settings = TabSettings::get(cx);
-                    let indicator = if has_running_threads {
-                        Some(
-                            Icon::new(IconName::LoadCircle)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted)
-                                .with_rotate_animation(2)
-                                .into_any_element(),
-                        )
-                    } else if waiting_thread_count > 0 {
-                        Some(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::XSmall)
-                                .color(Color::Warning)
-                                .into_any_element(),
-                        )
-                    } else if has_notifications {
-                        Some(Indicator::dot().color(Color::Accent).into_any_element())
-                    } else {
-                        None
-                    };
-
-                    self.project_header_menu_handles
-                        .entry(entry_ix)
-                        .or_default();
-                    let menu_handle = self
-                        .project_header_menu_handles
-                        .get(&entry_ix)
-                        .cloned()
-                        .unwrap_or_default();
-                    let menu = self.render_project_header_ellipsis_menu(
-                        entry_ix,
-                        "tab-",
-                        &key,
-                        is_active,
-                        has_threads,
-                        &SharedString::from(""),
-                        true,
-                        cx,
-                    );
-
-                    let tooltip: SharedString = key
-                        .path_list()
-                        .paths()
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .join(", ")
-                        .into();
-                    let mut children = vec![tab_label(label, is_active, settings)];
-                    children.extend(self.render_remote_project_icon(entry_ix, key.host()));
-
-                    Tab::new(("project-tab", index))
-                        .position(tab_position(index, count, active_index))
-                        .close_side(settings.close_side)
-                        .toggle_state(is_active)
-                        .chip(chip)
-                        .min_width(settings.min_width)
-                        .max_width(settings.max_width)
-                        .on_click(cx.listener({
-                            move |this, _: &ClickEvent, window, cx| {
-                                this.activate_project_tab(&key, window, cx);
-                            }
-                        }))
-                        .on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
-                            cx.stop_propagation();
-                            menu_handle.toggle(window, cx);
-                        })
-                        .start_slot::<AnyElement>(indicator)
-                        .end_slot(menu)
-                        .child(tab_content(
-                            ("project-tab-content", index),
-                            tooltip,
-                            children,
-                            settings,
-                        ))
-                        .into_any_element()
-                },
-            )
-            .collect();
-
-        RenderedTabsRow { tabs, active_index }
+pub(crate) fn format_group_location(group_key: &ProjectGroupKey) -> String {
+    let paths = group_key
+        .path_list()
+        .paths()
+        .iter()
+        .map(|path| path.display().to_string())
+        .join(", ");
+    match group_key.host() {
+        Some(host) if !paths.is_empty() => format!("{}:{paths}", host.display_name()),
+        Some(host) => host.display_name(),
+        None => paths,
     }
+}
 
-    pub(crate) fn ordered_thread_tab_entries(&self) -> Vec<(usize, ListEntry)> {
+fn is_bare_shell_name(name: &str) -> bool {
+    let stripped = name.trim_start_matches('-');
+    let base = stripped
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(stripped)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash" | "zsh" | "fish" | "nu" | "pwsh" | "cmd" | "cmd.exe" | "powershell"
+            | "powershell.exe" | "dash" | "ksh" | "tcsh" | "csh" | "ash" | "busybox"
+    )
+}
+
+pub(crate) fn is_default_terminal_title(metadata: &TerminalThreadMetadata) -> bool {
+    if metadata
+        .custom_title
+        .as_ref()
+        .is_some_and(|title| !title.trim().is_empty())
+    {
+        return false;
+    }
+    let raw_title = metadata.title.as_ref();
+    let title = terminal_title_prefix(raw_title)
+        .map(|prefix| &raw_title[prefix.len()..])
+        .unwrap_or(raw_title)
+        .trim();
+    title.is_empty()
+        || title.eq_ignore_ascii_case("Terminal")
+        || title.eq_ignore_ascii_case("Agent Terminal")
+        || is_bare_shell_name(title)
+}
+
+fn session_tooltip(chip_title: &SharedString, group_label: &SharedString, display_title: &SharedString, group_key: &ProjectGroupKey) -> SharedString {
+    let location = format_group_location(group_key);
+    if location.is_empty() {
+        return display_title.clone();
+    }
+    if chip_title == group_label && display_title == group_label {
+        location.into()
+    } else if display_title.trim().is_empty() {
+        location.into()
+    } else {
+        format!("{display_title} — {location}").into()
+    }
+}
+
+impl Sidebar {
+    pub(crate) fn ordered_session_tab_entries(&self) -> Vec<SessionTabEntry> {
         let entries = &self.contents.entries;
-        let Some(active_header) = entries.iter().position(|entry| {
-            matches!(
-                entry,
-                ListEntry::ProjectHeader {
-                    is_active: true,
-                    ..
-                }
-            )
-        }) else {
-            return Vec::new();
-        };
+        let mut result = Vec::new();
+        let mut current_group: Option<(ProjectGroupKey, SharedString)> = None;
+        let mut section: Vec<(usize, ListEntry)> = Vec::new();
 
-        // Tabs keep the order they were opened in, like editor tabs, instead of the sidebar's
-        // most-recent-first order, which would move a tab whenever its thread is used.
-        entries
-            .iter()
-            .enumerate()
-            .skip(active_header + 1)
-            .take_while(|(_, entry)| !matches!(entry, ListEntry::ProjectHeader { .. }))
-            .map(|(entry_ix, entry)| (entry_ix, entry.clone()))
-            .sorted_by_key(|(_, entry)| {
+        let flush_section = |section: &mut Vec<(usize, ListEntry)>,
+                             current_group: &Option<(ProjectGroupKey, SharedString)>,
+                             result: &mut Vec<SessionTabEntry>| {
+            let Some((group_key, group_label)) = current_group.as_ref() else {
+                section.clear();
+                return;
+            };
+            // Keep creation order within each project group so tabs stay put during activity.
+            section.sort_by_key(|(_, entry)| {
                 let is_empty_draft = matches!(
                     entry,
                     ListEntry::Thread(thread) if thread.draft == Some(DraftKind::Empty)
@@ -546,22 +476,38 @@ impl Sidebar {
                     ListEntry::ProjectHeader { .. } => String::new(),
                 };
                 (is_empty_draft, created_at, id_key)
-            })
-            .collect()
+            });
+            for (entry_ix, entry) in section.drain(..) {
+                result.push(SessionTabEntry {
+                    entry_ix,
+                    entry,
+                    group_key: group_key.clone(),
+                    group_label: group_label.clone(),
+                });
+            }
+        };
+
+        for (entry_ix, entry) in entries.iter().enumerate() {
+            match entry {
+                ListEntry::ProjectHeader { key, label, .. } => {
+                    flush_section(&mut section, &current_group, &mut result);
+                    current_group = Some((key.clone(), label.clone()));
+                }
+                ListEntry::Thread(_) | ListEntry::Terminal(_) => {
+                    section.push((entry_ix, entry.clone()));
+                }
+            }
+        }
+        flush_section(&mut section, &current_group, &mut result);
+        result
     }
 
-    pub(crate) fn threads_row_traffic_light_inset(
-        &self,
-        window: &Window,
-        cx: &App,
-    ) -> Option<Pixels> {
-        let panel = self.active_workspace(cx)?.read(cx).panel::<AgentPanel>(cx)?;
-        let panel = panel.read(cx);
-        let at_traffic_lights = workspace::traffic_lights_overlay_workspace(window, cx)
-            && (panel.position(window, cx) == DockPosition::Left || panel.is_zoomed(window, cx));
-        at_traffic_lights.then(|| {
-            workspace::traffic_light_inset(window, cx) - DynamicSpacing::Base02.px(cx)
-        })
+    #[cfg(test)]
+    pub(crate) fn ordered_thread_tab_entries(&self) -> Vec<(usize, ListEntry)> {
+        self.ordered_session_tab_entries()
+            .into_iter()
+            .map(|item| (item.entry_ix, item.entry))
+            .collect()
     }
 
     pub(crate) fn render_thread_tabs(
@@ -576,7 +522,8 @@ impl Sidebar {
         let settings = TabSettings::get(cx);
         let wrap_widths = settings.min_width.zip(settings.max_width);
         let can_wrap = max_tab_rows > 1 && wrap_widths.is_some();
-        let rows = self.ordered_thread_tab_entries();
+        let rows = self.ordered_session_tab_entries();
+        let active_workspace = self.active_workspace(cx);
 
         let count = rows.len();
         let row_ranges = if can_wrap {
@@ -589,15 +536,16 @@ impl Sidebar {
         } else {
             vec![0..count]
         };
-        let active_index = rows.iter().position(|(_, entry)| {
-            self.active_entry
-                .as_ref()
-                .is_some_and(|active| active.matches_entry(entry))
+        let active_index = rows.iter().position(|item| {
+            self.active_entry.as_ref().is_some_and(|active| {
+                active.matches_entry(&item.entry)
+                    && active_workspace.as_ref() == Some(active.workspace())
+            })
         });
         let tabs = rows
             .into_iter()
             .enumerate()
-            .filter_map(|(index, (entry_ix, entry))| {
+            .filter_map(|(index, item)| {
                 let row_range = row_ranges
                     .iter()
                     .find(|range| range.contains(&index))
@@ -611,12 +559,28 @@ impl Sidebar {
                         .map(|active| active - row_range.start),
                 );
                 let is_active = active_index == Some(index);
-                let tab = match entry {
+                let tab = match item.entry {
                     ListEntry::Thread(thread) => Some(self.render_thread_tab(
-                        index, entry_ix, &thread, position, is_active, chip, cx,
+                        index,
+                        item.entry_ix,
+                        &thread,
+                        &item.group_key,
+                        &item.group_label,
+                        position,
+                        is_active,
+                        chip,
+                        cx,
                     )),
                     ListEntry::Terminal(terminal) => Some(self.render_terminal_tab(
-                        index, entry_ix, &terminal, position, is_active, chip, cx,
+                        index,
+                        item.entry_ix,
+                        &terminal,
+                        &item.group_key,
+                        &item.group_label,
+                        position,
+                        is_active,
+                        chip,
+                        cx,
                     )),
                     ListEntry::ProjectHeader { .. } => None,
                 }?;
@@ -629,15 +593,6 @@ impl Sidebar {
             .collect();
 
         (RenderedTabsRow { tabs, active_index }, row_ranges)
-    }
-
-    fn activate_project_tab(
-        &mut self,
-        key: &ProjectGroupKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.activate_or_open_workspace_for_group_and_open_agent_panel(key, window, cx);
     }
 
     fn close_tab(&mut self, close: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -660,11 +615,14 @@ impl Sidebar {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_thread_tab(
         &mut self,
         index: usize,
         entry_ix: usize,
         thread: &Arc<ThreadEntry>,
+        group_key: &ProjectGroupKey,
+        group_label: &SharedString,
         position: TabPosition,
         is_active: bool,
         chip: bool,
@@ -672,7 +630,16 @@ impl Sidebar {
     ) -> AnyElement {
         let settings = TabSettings::get(cx);
         let thread_id = thread.metadata.thread_id;
-        let title = thread.metadata.display_title();
+        let display_title = thread.metadata.display_title();
+        let uses_default_title = thread.draft == Some(DraftKind::Empty)
+            || display_title.trim().is_empty()
+            || display_title == DEFAULT_THREAD_TITLE;
+        let chip_title = if uses_default_title {
+            group_label.clone()
+        } else {
+            display_title.clone()
+        };
+        let tooltip = session_tooltip(&chip_title, group_label, &display_title, group_key);
         let is_running = matches!(
             thread.status,
             AgentThreadStatus::Running
@@ -727,7 +694,7 @@ impl Sidebar {
         let label = if is_renaming {
             self.render_rename_title_editor(cx)
         } else {
-            tab_label(title.clone(), is_active, settings)
+            tab_label(chip_title, is_active, settings)
         };
 
         let close = if is_running {
@@ -772,7 +739,7 @@ impl Sidebar {
             .min_width(settings.min_width)
             .max_width(settings.max_width)
             .on_click(cx.listener({
-                let title = title.clone();
+                let title = display_title.clone();
                 move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() > 1 {
                         this.start_renaming_entry(
@@ -832,25 +799,31 @@ impl Sidebar {
             .end_slot::<IconButton>(close_button)
             .child(tab_content(
                 ("thread-tab-content", index),
-                title,
+                tooltip,
                 vec![icon.into_any_element(), label],
                 settings,
             ));
 
-        match self.thread_context_menu(entry_ix, thread, cx) {
+        match self.thread_context_menu(entry_ix, thread, Some(group_key.clone()), cx) {
             Some(menu) => right_click_menu(("thread-tab-menu", index))
                 .trigger(move |_, _, _| tab)
                 .menu(menu)
                 .into_any_element(),
-            None => tab.into_any_element(),
+            None => right_click_menu(("thread-tab-menu", index))
+                .trigger(move |_, _, _| tab)
+                .menu(self.group_context_menu_for_tab(group_key.clone()))
+                .into_any_element(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_terminal_tab(
         &mut self,
         index: usize,
         entry_ix: usize,
         terminal: &TerminalEntry,
+        group_key: &ProjectGroupKey,
+        group_label: &SharedString,
         position: TabPosition,
         is_active: bool,
         chip: bool,
@@ -859,7 +832,7 @@ impl Sidebar {
         let settings = TabSettings::get(cx);
         let terminal_id = terminal.metadata.terminal_id;
         let display_title = terminal.metadata.display_title();
-        let (icon, title) = match split_leading_icon_char(&display_title, &[]) {
+        let (icon, raw_title) = match split_leading_icon_char(&display_title, &[]) {
             Some((icon_char, title, _)) => (
                 Label::new(icon_char)
                     .size(LabelSize::Small)
@@ -875,12 +848,18 @@ impl Sidebar {
                 display_title.clone(),
             ),
         };
+        let chip_title = if is_default_terminal_title(&terminal.metadata) {
+            group_label.clone()
+        } else {
+            raw_title
+        };
+        let tooltip = session_tooltip(&chip_title, group_label, &display_title, group_key);
 
         let is_renaming = self.rename_target == Some(RenameTarget::Terminal(terminal_id));
         let label = if is_renaming {
             self.render_rename_title_editor(cx)
         } else {
-            tab_label(title, is_active, settings)
+            tab_label(chip_title, is_active, settings)
         };
         let indicator = terminal
             .has_notification
@@ -945,14 +924,19 @@ impl Sidebar {
             .end_slot::<IconButton>(close_button)
             .child(tab_content(
                 ("terminal-tab-content", index),
-                display_title,
+                tooltip,
                 vec![icon, label],
                 settings,
             ));
 
         right_click_menu(("terminal-tab-menu", index))
             .trigger(move |_, _, _| tab)
-            .menu(Self::terminal_context_menu(entry_ix, terminal, cx))
+            .menu(self.terminal_context_menu(
+                entry_ix,
+                terminal,
+                Some(group_key.clone()),
+                cx,
+            ))
             .into_any_element()
     }
 }

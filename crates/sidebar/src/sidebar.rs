@@ -94,7 +94,7 @@ use crate::thread_switcher::{
     ThreadSwitcher, ThreadSwitcherEntry, ThreadSwitcherEvent, ThreadSwitcherSelection,
     ThreadSwitcherTerminalEntry, ThreadSwitcherThreadEntry,
 };
-use crate::thread_tabs::{TabsRowKind, ThreadTabsRow};
+use crate::thread_tabs::ThreadTabsRow;
 
 #[cfg(test)]
 mod sidebar_tests;
@@ -1125,9 +1125,18 @@ pub struct Sidebar {
     /// Display names of other release channels that have threads available to
     /// import.
     cross_channel_import_channels: Vec<SharedString>,
-    /// The projects and threads rows the agent panel shows while
-    /// `agent.threads_sidebar.in_agent_panel` is on; created on first use.
-    agent_panel_tab_rows: Option<[Entity<ThreadTabsRow>; 3]>,
+    /// The unified session tab rows the agent panel shows in place of its title
+    /// while `agent.threads_sidebar.in_agent_panel` is on; created on first use.
+    agent_panel_tabs_row: Option<Entity<ThreadTabsRow>>,
+    /// Tracks workspaces already inspected for the `in_agent_panel` 0-session prompt
+    /// so we ask at most once per added workspace.
+    prompted_new_project_workspaces: HashSet<EntityId>,
+    /// Workspaces added via `MultiWorkspaceEvent::WorkspaceAdded` before their
+    /// `AgentPanel` was attached or while inactive.
+    pending_new_project_session_checks: HashSet<EntityId>,
+    /// Tracks the last workspace ID emitted via `SidebarEvent::ActiveSessionChanged`
+    /// so rootless scratch delegation refreshes only on real transitions.
+    last_notified_active_session_workspace: Option<EntityId>,
 }
 
 impl Drop for Sidebar {
@@ -1204,26 +1213,38 @@ impl Sidebar {
                 MultiWorkspaceEvent::ActiveWorkspaceChanged { .. } => {
                     this.sync_active_entry_from_active_workspace(cx);
                     this.replace_archived_panel_thread(window, cx);
+                    if let Some(active_ws) = this.active_workspace(cx)
+                        && this
+                            .pending_new_project_session_checks
+                            .contains(&active_ws.entity_id())
+                    {
+                        this.schedule_new_project_session_check(&active_ws, window, cx);
+                    }
                     this.schedule_update_entries(false, cx);
                 }
                 MultiWorkspaceEvent::WorkspaceAdded(workspace) => {
                     this.subscribe_to_workspace(workspace, window, cx);
+                    this.schedule_new_project_session_check(workspace, window, cx);
                     this.schedule_update_entries(false, cx);
                 }
                 MultiWorkspaceEvent::WorkspaceRemoved(workspace_id) => {
                     this.agent_panel_subscriptions.remove(workspace_id);
+                    this.prompted_new_project_workspaces.remove(workspace_id);
+                    this.pending_new_project_session_checks.remove(workspace_id);
                     if this
                         .active_entry
                         .as_ref()
                         .is_some_and(|entry| entry.workspace().entity_id() == *workspace_id)
                     {
                         this.active_entry = None;
+                        this.notify_if_active_session_workspace_changed(cx);
                     }
                     this.schedule_update_entries(false, cx);
                 }
                 MultiWorkspaceEvent::ProjectGroupsChanged => {
                     this.schedule_update_entries(false, cx);
                 }
+                MultiWorkspaceEvent::SidebarChanged => {}
             },
         )
         .detach();
@@ -1294,6 +1315,8 @@ impl Sidebar {
             if let Some(multi_workspace) = deferred_multi_workspace.upgrade() {
                 let workspaces: Vec<_> = multi_workspace.read(cx).workspaces().cloned().collect();
                 for workspace in &workspaces {
+                    // Initial workspaces open before Sidebar::new rely on serialized panel
+                    // restoration and intentionally do not auto-open the new-folder picker.
                     this.subscribe_to_workspace(workspace, window, cx);
                 }
             }
@@ -1335,7 +1358,10 @@ impl Sidebar {
             update_task: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
-            agent_panel_tab_rows: None,
+            agent_panel_tabs_row: None,
+            prompted_new_project_workspaces: HashSet::new(),
+            pending_new_project_session_checks: HashSet::new(),
+            last_notified_active_session_workspace: None,
         }
     }
 
@@ -1435,6 +1461,12 @@ impl Sidebar {
                 if let workspace::Event::PanelAdded(view) = event {
                     if let Ok(agent_panel) = view.clone().downcast::<AgentPanel>() {
                         this.subscribe_to_agent_panel(&workspace, &agent_panel, window, cx);
+                        if this
+                            .pending_new_project_session_checks
+                            .remove(&workspace.entity_id())
+                        {
+                            this.schedule_new_project_session_check(&workspace, window, cx);
+                        }
                         this.schedule_update_entries(false, cx);
                     }
                 }
@@ -1586,11 +1618,390 @@ impl Sidebar {
     }
 
     fn sync_active_entry_from_active_workspace(&mut self, cx: &App) {
-        let panel = self
-            .active_workspace(cx)
-            .and_then(|ws| ws.read(cx).panel::<AgentPanel>(cx));
+        let Some(active_workspace) = self.active_workspace(cx) else {
+            return;
+        };
+        if Self::in_agent_panel(cx)
+            && active_workspace.read(cx).project_group_key(cx).is_empty()
+            && active_workspace.read(cx).project().read(cx).is_local()
+        {
+            // Keep the last project session active while viewing a rootless local scratch file.
+            return;
+        }
+        let panel = active_workspace.read(cx).panel::<AgentPanel>(cx);
         if let Some(panel) = panel {
             self.sync_active_entry_from_panel(&panel, cx);
+        }
+    }
+
+    fn notify_if_active_session_workspace_changed(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .active_entry
+            .as_ref()
+            .map(|entry| entry.workspace().entity_id());
+        if current != self.last_notified_active_session_workspace {
+            self.last_notified_active_session_workspace = current;
+            cx.emit(workspace::SidebarEvent::ActiveSessionChanged);
+        }
+    }
+
+    fn schedule_new_project_session_check(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !Self::in_agent_panel(cx) {
+            return;
+        }
+        let workspace_id = workspace.entity_id();
+        if self.prompted_new_project_workspaces.contains(&workspace_id) {
+            return;
+        }
+        if workspace.read(cx).project_group_key(cx).is_empty()
+            || workspace.read(cx).project().read(cx).is_via_collab()
+        {
+            return;
+        }
+        let is_active_now = self
+            .multi_workspace
+            .upgrade()
+            .is_some_and(|mw| mw.read(cx).workspace() == workspace);
+        if !is_active_now || workspace.read(cx).panel::<AgentPanel>(cx).is_none() {
+            self.pending_new_project_session_checks.insert(workspace_id);
+            return;
+        }
+        self.pending_new_project_session_checks.remove(&workspace_id);
+        let group_key = workspace.read(cx).project_group_key(cx);
+        let weak_workspace = workspace.downgrade();
+        let multi_workspace = self.multi_workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (thread_reload, terminal_reload) = gpui::AsyncApp::update(cx, |cx| {
+                let thread_reload = ThreadMetadataStore::try_global(cx)
+                    .map(|store| store.read(cx).reload_task());
+                let terminal_reload = TerminalThreadMetadataStore::try_global(cx)
+                    .map(|store| store.read(cx).reload_task());
+                (thread_reload, terminal_reload)
+            });
+            if let Some(task) = thread_reload {
+                task.await;
+            }
+            if let Some(task) = terminal_reload {
+                task.await;
+            }
+            let Some((workspace, is_active)) = gpui::AsyncApp::update(cx, |cx| {
+                let workspace = weak_workspace.upgrade()?;
+                let mw = multi_workspace.upgrade()?;
+                Some((workspace.clone(), mw.read(cx).workspace() == &workspace))
+            }) else {
+                return;
+            };
+            if !is_active {
+                let _ = this.update(cx, |this, _| {
+                    if !this.prompted_new_project_workspaces.contains(&workspace_id) {
+                        this.pending_new_project_session_checks.insert(workspace_id);
+                    }
+                });
+                return;
+            }
+            let has_sessions = this
+                .read_with(cx, |this, cx| {
+                    this.project_group_has_non_empty_sessions(&group_key, cx)
+                })
+                .unwrap_or(true);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !Self::in_agent_panel(cx) {
+                    return;
+                }
+                if this.prompted_new_project_workspaces.contains(&workspace_id) {
+                    return;
+                }
+                if !this
+                    .multi_workspace
+                    .upgrade()
+                    .is_some_and(|mw| mw.read(cx).workspace() == &workspace)
+                {
+                    this.pending_new_project_session_checks.insert(workspace_id);
+                    return;
+                }
+                this.pending_new_project_session_checks.remove(&workspace_id);
+                this.prompted_new_project_workspaces.insert(workspace_id);
+                if has_sessions {
+                    let already_showing_session = workspace
+                        .read(cx)
+                        .panel::<AgentPanel>(cx)
+                        .is_some_and(|panel| {
+                            let panel = panel.read(cx);
+                            panel.active_terminal_id().is_some()
+                                || panel.active_thread_id(cx).is_some_and(|tid| {
+                                    ThreadMetadataStore::global(cx)
+                                        .read(cx)
+                                        .entry(tid)
+                                        .is_some_and(|m| !m.archived && !m.is_draft())
+                                })
+                        });
+                    if !already_showing_session {
+                        this.activate_most_recent_session_in_group(&group_key, window, cx);
+                    }
+                } else {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_panel::<AgentPanel>(window, cx);
+                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                            panel.update(cx, |panel, cx| {
+                                panel.open_new_session_kind_picker(window, cx);
+                            });
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn project_group_has_non_empty_sessions(&self, group_key: &ProjectGroupKey, cx: &App) -> bool {
+        self.project_group_has_non_empty_sessions_excluding(group_key, None, cx)
+    }
+
+    fn project_group_has_non_empty_sessions_excluding(
+        &self,
+        group_key: &ProjectGroupKey,
+        exclude_terminal: Option<TerminalId>,
+        cx: &App,
+    ) -> bool {
+        let host = group_key.host();
+        let terminal_store = TerminalThreadMetadataStore::global(cx).read(cx);
+        let thread_store = ThreadMetadataStore::global(cx).read(cx);
+        let mw = self.multi_workspace.upgrade();
+        let group_workspaces: Vec<Entity<Workspace>> = mw
+            .as_ref()
+            .map(|mw| {
+                mw.read(cx)
+                    .workspaces_for_project_group(group_key, cx)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let has_live_terminal = group_workspaces.iter().any(|ws| {
+            ws.read(cx).panel::<AgentPanel>(cx).is_some_and(|panel| {
+                panel
+                    .read(cx)
+                    .live_terminal_metadata(cx)
+                    .iter()
+                    .any(|m| Some(m.terminal_id) != exclude_terminal)
+            })
+        });
+        if has_live_terminal {
+            return true;
+        }
+        let terminal_counts = |metadata: &TerminalThreadMetadata| {
+            Some(metadata.terminal_id) != exclude_terminal
+        };
+        if terminal_store
+            .entries_for_main_worktree_path(group_key.path_list(), host)
+            .chain(terminal_store.entries_for_path(group_key.path_list(), host))
+            .any(terminal_counts)
+        {
+            return true;
+        }
+        for ws in &group_workspaces {
+            let ws_paths = workspace_path_list(ws, cx);
+            if !ws_paths.paths().is_empty()
+                && terminal_store
+                    .entries_for_path(&ws_paths, host)
+                    .any(terminal_counts)
+            {
+                return true;
+            }
+        }
+        let thread_counts = |metadata: &ThreadMetadata| !metadata.archived && !metadata.is_draft();
+        if thread_store
+            .entries_for_main_worktree_path(group_key.path_list(), host)
+            .chain(thread_store.entries_for_path(group_key.path_list(), host))
+            .any(thread_counts)
+        {
+            return true;
+        }
+        for ws in &group_workspaces {
+            let ws_paths = workspace_path_list(ws, cx);
+            if !ws_paths.paths().is_empty()
+                && thread_store
+                    .entries_for_path(&ws_paths, host)
+                    .any(thread_counts)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn activate_most_recent_session_in_group(
+        &mut self,
+        group_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = group_key.host();
+        let group_workspaces: Vec<Entity<Workspace>> = self
+            .multi_workspace
+            .upgrade()
+            .map(|mw| {
+                mw.read(cx)
+                    .workspaces_for_project_group(group_key, cx)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let extra_path_lists: Vec<PathList> = group_workspaces
+            .iter()
+            .map(|ws| workspace_path_list(ws, cx))
+            .filter(|paths| !paths.paths().is_empty())
+            .collect();
+
+        let best_terminal = {
+            let store = TerminalThreadMetadataStore::global(cx).read(cx);
+            let mut best = store
+                .entries_for_main_worktree_path(group_key.path_list(), host)
+                .chain(store.entries_for_path(group_key.path_list(), host))
+                .max_by_key(|m| m.created_at)
+                .cloned();
+            for ws_paths in &extra_path_lists {
+                if let Some(candidate) = store
+                    .entries_for_path(ws_paths, host)
+                    .max_by_key(|m| m.created_at)
+                {
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| candidate.created_at > b.created_at)
+                    {
+                        best = Some(candidate.clone());
+                    }
+                }
+            }
+            for ws in &group_workspaces {
+                if let Some(panel) = ws.read(cx).panel::<AgentPanel>(cx) {
+                    if let Some(candidate) = panel
+                        .read(cx)
+                        .live_terminal_metadata(cx)
+                        .into_iter()
+                        .max_by_key(|m| m.created_at)
+                    {
+                        if best
+                            .as_ref()
+                            .is_none_or(|b| candidate.created_at > b.created_at)
+                        {
+                            best = Some(candidate);
+                        }
+                    }
+                }
+            }
+            best
+        };
+        let best_thread = {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            let mut best = store
+                .entries_for_main_worktree_path(group_key.path_list(), host)
+                .chain(store.entries_for_path(group_key.path_list(), host))
+                .filter(|m| !m.archived && !m.is_draft())
+                .max_by_key(|m| Self::thread_display_time(m))
+                .cloned();
+            for ws_paths in &extra_path_lists {
+                if let Some(candidate) = store
+                    .entries_for_path(ws_paths, host)
+                    .filter(|m| !m.archived && !m.is_draft())
+                    .max_by_key(|m| Self::thread_display_time(m))
+                {
+                    if best.as_ref().is_none_or(|b| {
+                        Self::thread_display_time(candidate) > Self::thread_display_time(b)
+                    }) {
+                        best = Some(candidate.clone());
+                    }
+                }
+            }
+            best
+        };
+        let choose_terminal = match (&best_terminal, &best_thread) {
+            (Some(term), Some(thread)) => term.created_at >= Self::thread_display_time(thread),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if choose_terminal && let Some(metadata) = best_terminal {
+            let ws = self
+                .workspace_for_thread_paths(metadata.folder_paths(), host, cx)
+                .or_else(|| group_workspaces.first().cloned())
+                .map(ThreadEntryWorkspace::Open)
+                .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
+                    folder_paths: metadata.folder_paths().clone(),
+                    project_group_key: group_key.clone(),
+                });
+            self.activate_terminal_entry(metadata, ws, false, window, cx);
+        } else if let Some(metadata) = best_thread {
+            if let Some(ws) = self
+                .workspace_for_thread_paths(metadata.folder_paths(), host, cx)
+                .or_else(|| group_workspaces.first().cloned())
+            {
+                self.activate_thread(metadata, &ws, false, None, window, cx);
+            } else {
+                let folder_paths = metadata.folder_paths().clone();
+                self.open_workspace_and_activate_thread(
+                    metadata,
+                    folder_paths,
+                    group_key,
+                    None,
+                    Vec::new(),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn maybe_remove_empty_project_group_in_agent_panel(
+        &mut self,
+        group_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.maybe_remove_empty_project_group_in_agent_panel_excluding(group_key, None, window, cx)
+    }
+
+    fn maybe_remove_empty_project_group_in_agent_panel_excluding(
+        &mut self,
+        group_key: &ProjectGroupKey,
+        exclude_terminal: Option<TerminalId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !Self::in_agent_panel(cx) || group_key.is_empty() {
+            return false;
+        }
+        if self.project_group_has_non_empty_sessions_excluding(group_key, exclude_terminal, cx) {
+            return false;
+        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return false;
+        };
+        let group_key = group_key.clone();
+        multi_workspace.update(cx, |mw, cx| {
+            mw.remove_project_group(&group_key, window, cx)
+                .detach_and_log_err(cx);
+        });
+        true
+    }
+
+    fn group_key_for_entry_workspace(
+        &self,
+        workspace: &ThreadEntryWorkspace,
+        cx: &App,
+    ) -> Option<ProjectGroupKey> {
+        match workspace {
+            ThreadEntryWorkspace::Open(ws) => {
+                let key = ws.read(cx).project_group_key(cx);
+                (!key.is_empty()).then_some(key)
+            }
+            ThreadEntryWorkspace::Closed {
+                project_group_key, ..
+            } => (!project_group_key.is_empty()).then(|| project_group_key.clone()),
         }
     }
 
@@ -2630,6 +3041,7 @@ impl Sidebar {
             });
         }
 
+        self.notify_if_active_session_workspace_changed(cx);
         cx.notify();
     }
 
@@ -6667,6 +7079,41 @@ impl Sidebar {
         });
         let defer_draft_activation = is_active && neighbor.is_some();
 
+        let mut removed_empty_group = false;
+        let group_key = self.group_key_for_entry_workspace(workspace, cx);
+        if Self::in_agent_panel(cx)
+            && let Some(group_key) = group_key.as_ref()
+            && !self.project_group_has_non_empty_sessions_excluding(
+                group_key,
+                Some(terminal_id),
+                cx,
+            )
+        {
+            if let ThreadEntryWorkspace::Open(workspace) = workspace
+                && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
+            {
+                panel.update(cx, |panel, cx| {
+                    panel.close_terminal_after_session_kill(terminal_id, false, window, cx);
+                });
+            }
+            if is_active {
+                self.active_entry = None;
+                let _ = neighbor
+                    .as_ref()
+                    .is_some_and(|neighbor| self.activate_entry(neighbor, window, cx));
+            }
+            removed_empty_group = self.maybe_remove_empty_project_group_in_agent_panel_excluding(
+                group_key,
+                Some(terminal_id),
+                window,
+                cx,
+            );
+            if removed_empty_group {
+                self.update_entries(cx);
+                return;
+            }
+        }
+
         if let ThreadEntryWorkspace::Open(workspace) = workspace
             && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
         {
@@ -6699,6 +7146,7 @@ impl Sidebar {
             }
             self.sync_active_entry_from_active_workspace(cx);
         }
+        let _ = removed_empty_group;
         self.update_entries(cx);
     }
 
@@ -6899,6 +7347,24 @@ impl Sidebar {
             self.active_entry = None;
         }
 
+        let archived_group_key = thread_id
+            .and_then(|id| {
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(id)
+                    .map(|m| {
+                        ProjectGroupKey::from_worktree_paths(
+                            &m.worktree_paths,
+                            m.remote_connection.clone(),
+                        )
+                    })
+            })
+            .or_else(|| {
+                thread_folder_paths.map(|paths| {
+                    ProjectGroupKey::new(thread_remote_connection.cloned(), paths.clone())
+                })
+            });
+
         if !is_active {
             // The user is looking at a different thread/draft. Clear the
             // archived thread from its workspace's panel so that switching
@@ -6923,6 +7389,20 @@ impl Sidebar {
                     }
                 }
             }
+            if let Some(group_key) = archived_group_key.as_ref() {
+                self.maybe_remove_empty_project_group_in_agent_panel(group_key, window, cx);
+            }
+            return;
+        }
+
+        if let Some(group_key) = archived_group_key.as_ref()
+            && Self::in_agent_panel(cx)
+            && !self.project_group_has_non_empty_sessions(group_key, cx)
+        {
+            if let Some(neighbor) = neighbor {
+                let _ = self.activate_entry(neighbor, window, cx);
+            }
+            self.maybe_remove_empty_project_group_in_agent_panel(group_key, window, cx);
             return;
         }
 
@@ -7898,7 +8378,7 @@ impl Sidebar {
                 })
             });
 
-        let Some(menu) = self.thread_context_menu(ix, thread, cx) else {
+        let Some(menu) = self.thread_context_menu(ix, thread, None, cx) else {
             return thread_item.into_any_element();
         };
         right_click_menu(SharedString::from(format!("thread-context-menu-{}", ix)))
@@ -7907,15 +8387,122 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// The right-click menu of a thread row or tab; drafts have none.
+    fn append_project_group_context_menu(
+        mut menu: ContextMenu,
+        group_key: ProjectGroupKey,
+        multi_workspace: WeakEntity<MultiWorkspace>,
+        cx: &App,
+    ) -> ContextMenu {
+        let (group_index, total_groups) = multi_workspace
+            .read_with(cx, |mw, _| {
+                let keys = mw.project_group_keys();
+                let index = keys.iter().position(|k| k == &group_key);
+                (index, keys.len())
+            })
+            .unwrap_or((None, 0));
+        let shows_worktree_picker = multi_workspace
+            .read_with(cx, |mw, cx| {
+                worktree_picker_workspace(mw, &group_key, cx).is_some()
+            })
+            .unwrap_or(false);
+
+        menu = menu.separator();
+        if total_groups >= 2 {
+            let can_move_left = group_index.is_some_and(|i| i > 0);
+            let can_move_right = group_index.is_some_and(|i| i + 1 < total_groups);
+            menu = menu
+                .item(
+                    ContextMenuEntry::new("Move Project Left")
+                        .action(Box::new(MoveProjectUp))
+                        .disabled(!can_move_left)
+                        .handler({
+                            let multi_workspace = multi_workspace.clone();
+                            let group_key = group_key.clone();
+                            move |_, cx| {
+                                multi_workspace
+                                    .update(cx, |mw, cx| {
+                                        mw.move_project_group_up(&group_key, cx);
+                                    })
+                                    .ok();
+                            }
+                        }),
+                )
+                .item(
+                    ContextMenuEntry::new("Move Project Right")
+                        .action(Box::new(MoveProjectDown))
+                        .disabled(!can_move_right)
+                        .handler({
+                            let multi_workspace = multi_workspace.clone();
+                            let group_key = group_key.clone();
+                            move |_, cx| {
+                                multi_workspace
+                                    .update(cx, |mw, cx| {
+                                        mw.move_project_group_down(&group_key, cx);
+                                    })
+                                    .ok();
+                            }
+                        }),
+                );
+        }
+        if shows_worktree_picker {
+            let multi_workspace = multi_workspace.clone();
+            let group_key = group_key.clone();
+            menu = menu.entry("Switch Worktree…", None, move |window, cx| {
+                let multi_workspace = multi_workspace.clone();
+                let group_key = group_key.clone();
+                window.defer(cx, move |window, cx| {
+                    open_worktree_picker(&multi_workspace, &group_key, window, cx);
+                });
+            });
+        }
+        menu.entry("Close Project", None, move |window, cx| {
+            multi_workspace
+                .update(cx, |mw, cx| {
+                    mw.remove_project_group(&group_key, window, cx)
+                        .detach_and_log_err(cx);
+                })
+                .ok();
+        })
+    }
+
+    fn group_context_menu_for_tab(
+        &self,
+        group_key: ProjectGroupKey,
+    ) -> impl Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static {
+        let multi_workspace = self.multi_workspace.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let multi_workspace = multi_workspace.clone();
+            let group_key = group_key.clone();
+            ContextMenu::build(window, cx, move |menu, _window, cx| {
+                Self::append_project_group_context_menu(menu, group_key, multi_workspace, cx)
+            })
+        }
+    }
+
+    /// The right-click menu of a thread row or tab; drafts have none in the classic sidebar.
     fn thread_context_menu(
         &self,
         ix: usize,
         thread: &ThreadEntry,
+        group_key: Option<ProjectGroupKey>,
         cx: &mut Context<Self>,
-    ) -> Option<impl Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static> {
+    ) -> Option<Box<dyn Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static>> {
+        let multi_workspace = self.multi_workspace.clone();
+        let in_agent_panel = Self::in_agent_panel(cx);
         if thread.draft.is_some() {
-            return None;
+            return in_agent_panel
+                .then_some(group_key)
+                .flatten()
+                .map(|key| {
+                    let multi_workspace = multi_workspace.clone();
+                    Box::new(move |window: &mut Window, cx: &mut App| {
+                        let multi_workspace = multi_workspace.clone();
+                        let key = key.clone();
+                        ContextMenu::build(window, cx, move |menu, _window, cx| {
+                            Self::append_project_group_context_menu(menu, key, multi_workspace, cx)
+                        })
+                    }) as Box<dyn Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static>
+                });
         }
         let session_id = thread.metadata.session_id.clone()?;
         let title = thread.metadata.display_title();
@@ -7932,7 +8519,7 @@ impl Sidebar {
         let can_open_as_markdown = thread.is_live || is_zed_thread;
         let folder_paths = thread.metadata.folder_paths().clone();
 
-        Some({
+        Some(Box::new({
             let thread_id = thread.metadata.thread_id;
             let markdown_title = Some(thread.metadata.display_title());
             let rename_title = title;
@@ -7944,7 +8531,9 @@ impl Sidebar {
                 let markdown_title = markdown_title.clone();
                 let rename_title = rename_title.clone();
                 let folder_paths = folder_paths.clone();
-                ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
+                let multi_workspace = multi_workspace.clone();
+                let group_key = group_key.clone();
+                ContextMenu::build(_window, cx, move |mut menu, _window, cx| {
                     menu = menu.entry("Rename Title", None, {
                         let sidebar = sidebar.clone();
                         let rename_title = rename_title.clone();
@@ -8021,7 +8610,7 @@ impl Sidebar {
                         });
                     }
 
-                    menu.separator().entry("Archive Thread", None, {
+                    let menu = menu.separator().entry("Archive Thread", None, {
                         let session_id = session_id.clone();
                         move |window, cx| {
                             sidebar
@@ -8030,10 +8619,20 @@ impl Sidebar {
                                 })
                                 .ok();
                         }
-                    })
+                    });
+                    if in_agent_panel && let Some(group_key) = group_key {
+                        Self::append_project_group_context_menu(
+                            menu,
+                            group_key,
+                            multi_workspace,
+                            cx,
+                        )
+                    } else {
+                        menu
+                    }
                 })
             }
-        })
+        }))
     }
 
     fn render_terminal(
@@ -8133,19 +8732,23 @@ impl Sidebar {
 
         right_click_menu(SharedString::from(format!("terminal-context-menu-{ix}")))
             .trigger(move |_, _, _| terminal_item)
-            .menu(Self::terminal_context_menu(ix, terminal, cx))
+            .menu(self.terminal_context_menu(ix, terminal, None, cx))
             .into_any_element()
     }
 
     /// The right-click menu of a terminal row or tab.
     fn terminal_context_menu(
+        &self,
         ix: usize,
         terminal: &TerminalEntry,
+        group_key: Option<ProjectGroupKey>,
         cx: &mut Context<Self>,
     ) -> impl Fn(&mut Window, &mut App) -> Entity<ContextMenu> + 'static {
         let terminal_id = terminal.metadata.terminal_id;
         let rename_title = terminal.metadata.editable_title();
         let sidebar = cx.weak_entity();
+        let multi_workspace = self.multi_workspace.clone();
+        let in_agent_panel = Self::in_agent_panel(cx);
 
         move |window: &mut Window, cx: &mut App| {
             let store = TerminalThreadMetadataStore::global(cx).read(cx);
@@ -8159,9 +8762,11 @@ impl Sidebar {
                 .cloned();
             let sidebar = sidebar.clone();
             let rename_title = rename_title.clone();
-            ContextMenu::build(window, cx, move |menu, _window, _cx| {
+            let multi_workspace = multi_workspace.clone();
+            let group_key = group_key.clone();
+            ContextMenu::build(window, cx, move |menu, _window, cx| {
                 let rename_sidebar = sidebar.clone();
-                let menu = menu.entry("Rename Title", None, move |window, cx| {
+                let mut menu = menu.entry("Rename Title", None, move |window, cx| {
                     rename_sidebar
                         .update(cx, |sidebar, cx| {
                             sidebar.start_renaming_entry(
@@ -8175,13 +8780,16 @@ impl Sidebar {
                         .ok();
                 });
                 if let Some(metadata) = forget {
-                    menu.entry("Forget Terminal Record…", None, move |window, cx| {
+                    menu = menu.entry("Forget Terminal Record…", None, move |window, cx| {
                         sidebar
                             .update(cx, |sidebar, cx| {
                                 sidebar.forget_terminal_record(metadata.clone(), window, cx);
                             })
                             .ok();
-                    })
+                    });
+                }
+                if in_agent_panel && let Some(group_key) = group_key {
+                    Self::append_project_group_context_menu(menu, group_key, multi_workspace, cx)
                 } else {
                     menu
                 }
@@ -8296,6 +8904,38 @@ impl Sidebar {
                 }),
             )
             .child(self.filter_editor.clone())
+    }
+
+    fn render_recent_projects_popover_anchor(
+        &self,
+        workspace: WeakEntity<Workspace>,
+        window_project_groups: Vec<ProjectGroupKey>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let focus_handle = workspace
+            .upgrade()
+            .map(|w| w.read(cx).focus_handle(cx))
+            .unwrap_or_else(|| cx.focus_handle());
+
+        let popover_handle = self.recent_projects_popover_handle.clone();
+
+        PopoverMenu::new("agent-panel-recent-projects-menu")
+            .with_handle(popover_handle)
+            .menu(move |window, cx| {
+                Some(SidebarRecentProjects::popover(
+                    workspace.clone(),
+                    window_project_groups.clone(),
+                    focus_handle.clone(),
+                    window,
+                    cx,
+                ))
+            })
+            .trigger(
+                ui::ButtonLike::new("agent-panel-recent-projects-anchor")
+                    .size(ButtonSize::None)
+                    .style(ButtonStyle::Transparent),
+            )
+            .anchor(gpui::Anchor::TopRight)
     }
 
     fn render_recent_projects_button(
@@ -8450,6 +9090,7 @@ impl Sidebar {
             });
         }
 
+        let draft_group_key = self.group_key_for_entry_workspace(workspace, cx);
         if was_active {
             self.active_entry = None;
             if !activate_panel_draft {
@@ -8457,10 +9098,16 @@ impl Sidebar {
                     .as_ref()
                     .is_some_and(|neighbor| self.activate_entry(neighbor, window, cx))
                 {
+                    if let Some(group_key) = draft_group_key.as_ref() {
+                        self.maybe_remove_empty_project_group_in_agent_panel(group_key, window, cx);
+                    }
                     return;
                 }
                 self.sync_active_entry_from_active_workspace(cx);
             }
+        }
+        if let Some(group_key) = draft_group_key.as_ref() {
+            self.maybe_remove_empty_project_group_in_agent_panel(group_key, window, cx);
         }
 
         self.update_entries(cx);
@@ -8599,6 +9246,7 @@ impl Sidebar {
         self.activate_or_open_workspace_for_group_internal(key, false, window, cx);
     }
 
+    #[cfg(test)]
     pub(crate) fn activate_or_open_workspace_for_group_and_open_agent_panel(
         &mut self,
         key: &ProjectGroupKey,
@@ -9492,30 +10140,59 @@ impl WorkspaceSidebar for Sidebar {
         self.show_thread_import_modal("action", window, cx);
     }
 
-    fn agent_panel_tab_rows(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<workspace::AgentPanelTabRows> {
+    fn agent_panel_tabs_view(&mut self, cx: &mut Context<Self>) -> Option<AnyView> {
         if !Self::in_agent_panel(cx) {
             return None;
         }
-        let [projects, threads, add_project] = self
-            .agent_panel_tab_rows
-            .get_or_insert_with(|| {
-                let sidebar = cx.entity();
-                [
-                    TabsRowKind::Projects,
-                    TabsRowKind::Threads,
-                    TabsRowKind::AddProject,
-                ]
-                .map(|kind| cx.new(|cx| ThreadTabsRow::new(&sidebar, kind, cx)))
-            })
+        let sidebar = cx.entity();
+        let row = self
+            .agent_panel_tabs_row
+            .get_or_insert_with(|| cx.new(|cx| ThreadTabsRow::new(&sidebar, cx)))
             .clone();
-        Some(workspace::AgentPanelTabRows {
-            projects: projects.into(),
-            threads: threads.into(),
-            add_project: add_project.into(),
-        })
+        Some(row.into())
+    }
+
+    fn render_agent_panel_tabs(
+        &mut self,
+        slots: workspace::AgentPanelTabSlotsBuilder,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !Self::in_agent_panel(cx) {
+            return None;
+        }
+        let sidebar = cx.entity();
+        let row = self
+            .agent_panel_tabs_row
+            .get_or_insert_with(|| cx.new(|cx| ThreadTabsRow::new(&sidebar, cx)))
+            .clone();
+        row.update(cx, |row, _| row.set_slots_builder(slots));
+        Some(AnyView::from(row).into_any_element())
+    }
+
+    fn render_agent_panel_recent_projects_popover(
+        &mut self,
+        workspace: WeakEntity<Workspace>,
+        window_project_groups: Vec<ProjectGroupKey>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !Self::in_agent_panel(cx) {
+            return None;
+        }
+        Some(
+            self.render_recent_projects_popover_anchor(workspace, window_project_groups, cx)
+                .into_any_element(),
+        )
+    }
+
+    fn open_agent_panel_recent_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_projects_popover_handle.show(window, cx);
+    }
+
+    fn agent_panel_active_session_workspace(&self, cx: &App) -> Option<Entity<Workspace>> {
+        let entry = self.active_entry.as_ref()?;
+        let workspace = entry.workspace();
+        (!workspace.read(cx).project_group_key(cx).is_empty()).then(|| workspace.clone())
     }
 
     fn agent_panel_history(&self, cx: &App) -> Option<AnyView> {
