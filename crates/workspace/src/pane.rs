@@ -3677,6 +3677,10 @@ impl Pane {
         let unpinned_count = tab_count.saturating_sub(self.pinned_tab_count);
         let use_separate_pinned_row =
             use_separate_rows && self.pinned_tab_count > 0 && unpinned_count > 0;
+        let grid_pinned_only = max_tab_rows > 1
+            && self.pinned_tab_count > 0
+            && unpinned_count == 0
+            && wrap_widths.is_some();
         let can_wrap = max_tab_rows > 1 && unpinned_count > 0 && wrap_widths.is_some();
         let filler_width = ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size());
         let row_ranges = if can_wrap {
@@ -3723,7 +3727,15 @@ impl Pane {
             } else {
                 unpinned_tab_chips
             };
-            let (tab_position, grid_column_width) = if !can_wrap {
+            let (tab_position, grid_column_width) = if grid_pinned_only {
+                let col_w = wrap_widths.and_then(|(min_w, _)| {
+                    ui::TabRows::column_width(self.pinned_tab_row_width, min_w, filler_width)
+                });
+                (
+                    self.tab_position_for_index(ix, 0, self.pinned_tab_count),
+                    col_w,
+                )
+            } else if !can_wrap {
                 (self.tab_position_for_index(ix, 0, tab_count), None)
             } else if ix < self.pinned_tab_count {
                 if use_separate_pinned_row {
@@ -3776,7 +3788,8 @@ impl Pane {
                 .into_any_element();
             tab_items.push(
                 if let Some((min_w, max_w)) = wrap_widths.filter(|_| {
-                    can_wrap && (ix >= self.pinned_tab_count || use_separate_pinned_row)
+                    (can_wrap && (ix >= self.pinned_tab_count || use_separate_pinned_row))
+                        || grid_pinned_only
                 }) {
                     ui::TabRows::wrap_grid_tab(tab, min_w, max_w, grid_column_width)
                         .into_any_element()
@@ -3795,6 +3808,15 @@ impl Pane {
                 row_ranges,
                 min_tab_width,
                 use_separate_pinned_row,
+                navigate_backward,
+                navigate_forward,
+                window,
+                cx,
+            )
+        } else if let Some((min_tab_width, _)) = wrap_widths.filter(|_| grid_pinned_only) {
+            self.render_grid_pinned_only_tab_bar(
+                pinned_tabs,
+                min_tab_width,
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3883,6 +3905,55 @@ impl Pane {
                     tab_bar
                 }
             })
+    }
+
+    fn render_grid_pinned_only_tab_bar(
+        &mut self,
+        pinned_tabs: Vec<AnyElement>,
+        min_tab_width: Pixels,
+        navigate_backward: IconButton,
+        navigate_forward: IconButton,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) -> AnyElement {
+        let entity = cx.entity().downgrade();
+        let filler_width = ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size());
+        let pinned_row = div()
+            .w_full()
+            .overflow_x_hidden()
+            .on_children_prepainted(move |children_bounds, _, cx| {
+                if let Some(pinned_w) = children_bounds.first().map(|b| b.size.width) {
+                    if let Some(pane) = entity.upgrade() {
+                        pane.update(cx, |pane, cx| {
+                            if ui::TabRows::update_width(
+                                &mut pane.pinned_tab_row_width,
+                                Some(pinned_w),
+                                Some((min_tab_width, filler_width)),
+                            ) {
+                                Self::notify_wrapped_tabs_after_prepaint(cx);
+                            }
+                        });
+                    }
+                }
+            })
+            .child(
+                h_flex()
+                    .id("pinned_tabs_row")
+                    .debug_selector(|| "pinned_tabs_row".into())
+                    .overflow_x_scroll()
+                    .w_full()
+                    .children(pinned_tabs)
+                    .child(self.render_pinned_tab_bar_drop_target(window, cx)),
+            );
+        self.configure_tab_bar_start(
+            TabBar::new("tab_bar"),
+            navigate_backward,
+            navigate_forward,
+            window,
+            cx,
+        )
+        .child(pinned_row)
+        .into_any_element()
     }
 
     fn render_wrapped_tab_bar(
@@ -4903,12 +4974,12 @@ impl Pane {
 
 fn default_render_tab_bar_buttons(
     pane: &mut Pane,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<Pane>,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
-    if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
-        return (None, None);
-    }
+    let focus_handle = pane.focus_handle(cx);
+    let new_item_focus_handle = focus_handle.clone();
+    let split_focus_handle = focus_handle;
     let (can_clone, can_split_move) = match pane.active_item() {
         Some(active_item) if active_item.can_split(cx) => (true, false),
         Some(_) => (false, pane.items_len() > 1),
@@ -4928,8 +4999,10 @@ fn default_render_tab_bar_buttons(
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.new_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
+                    let focus_handle = new_item_focus_handle.clone();
                     Some(ContextMenu::build(window, cx, |menu, _, _| {
-                        menu.action("New File", NewFile.boxed_clone())
+                        menu.context(focus_handle.clone())
+                            .action("New File", NewFile.boxed_clone())
                             .action("Open File", ToggleFileFinder::default().boxed_clone())
                             .separator()
                             .action("Search Project", DeploySearch::default().boxed_clone())
@@ -4954,7 +5027,9 @@ fn default_render_tab_bar_buttons(
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.split_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
+                    let focus_handle = split_focus_handle.clone();
                     ContextMenu::build(window, cx, |menu, _, _| {
+                        let menu = menu.context(focus_handle.clone());
                         let mode = SplitMode::MovePane;
                         if can_split_move {
                             menu.action("Split Right", SplitRight { mode }.boxed_clone())
@@ -10883,6 +10958,198 @@ mod tests {
                 b.size.width
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_pinned_only_grid_and_focus_stability(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let right_panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| {
+                crate::dock::test::TestPanel::new(crate::DockPosition::Right, 100, cx)
+            });
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(crate::DockPosition::Right, window, cx);
+            panel
+        });
+        // Give the pane enough width for the 484px grid measurement alongside the right dock.
+        let right_panel_width = right_panel.read_with(cx, |p, _| p.default_size);
+        cx.simulate_resize(size(px(484.) + right_panel_width, px(300.)));
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                let tab_bar = settings.tab_bar.get_or_insert_default();
+                tab_bar.max_tab_rows = Some(3);
+                tab_bar.show_pinned_tabs_in_separate_row = Some(true);
+                tab_bar.pinned_tab_chips = Some(true);
+                tab_bar.unpinned_tab_chips = Some(true);
+                let tabs = settings.tabs.get_or_insert_default();
+                tabs.min_width = Some(100.0.into());
+                tabs.max_width = Some(110.0.into());
+            });
+        });
+
+        for label in ["P0", "P1", "P2"] {
+            add_labeled_item(&pane, label, false, cx);
+        }
+        pane.update_in(cx, |pane, window, cx| {
+            pane.pin_tab_at(0, window, cx);
+            pane.pin_tab_at(1, window, cx);
+            pane.pin_tab_at(2, window, cx);
+        });
+        cx.run_until_parked();
+
+        // Focus the editor pane initially.
+        pane.update_in(cx, |pane, window, cx| {
+            let fh = pane.focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+
+        let filler_width =
+            cx.update(|window, _| ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()));
+
+        let assert_pinned_only_stable = |cx: &mut VisualTestContext, separate_row: bool| {
+            let pinned_w = pane.read_with(cx, |pane, _| {
+                pane.pinned_tab_row_width
+                    .expect("pinned_tab_row_width should be measured for pinned-only row")
+            });
+            let expected_col_w =
+                ui::TabRows::column_width(Some(pinned_w), px(100.), filler_width).unwrap();
+            assert!(
+                expected_col_w > px(110.),
+                "pinned-only column width ({expected_col_w:?}) should exceed max_width (110px)"
+            );
+
+            let plus_focused = cx
+                .debug_bounds("ICON-Plus")
+                .expect("ICON-Plus should be rendered while pane is focused");
+            assert!(
+                cx.debug_bounds("pinned_tabs_border").is_some(),
+                "pinned_tabs_border drop target should be rendered in pinned-only grid mode (separate_row={separate_row})"
+            );
+            let tabs_focused: Vec<gpui::Bounds<Pixels>> = (0..3)
+                .map(|ix| {
+                    let b = tab_debug_bounds(cx, ix).unwrap();
+                    assert!(
+                        (b.size.width - expected_col_w).abs() < px(1.),
+                        "pinned-only TAB-{ix} width ({:?}) should match grid column width ({expected_col_w:?}) when separate_row={separate_row}",
+                        b.size.width
+                    );
+                    b
+                })
+                .collect();
+
+            // Move focus outside the pane to the right dock panel (simulating AgentPanel / Terminal).
+            right_panel.update_in(cx, |panel, window, cx| {
+                let fh = panel.focus_handle(cx);
+                window.focus(&fh, cx);
+            });
+            cx.run_until_parked();
+
+            let pane_focused = {
+                let pane = pane.clone();
+                cx.update(|window, app| pane.read(app).has_focus(window, app))
+            };
+            assert!(!pane_focused, "pane should no longer have focus");
+
+            let plus_unfocused = cx
+                .debug_bounds("ICON-Plus")
+                .expect("ICON-Plus should stay rendered while pane is unfocused");
+            assert_eq!(
+                plus_unfocused, plus_focused,
+                "ICON-Plus bounds must not shift on focus loss (separate_row={separate_row})"
+            );
+            for ix in 0..3 {
+                let b = tab_debug_bounds(cx, ix).unwrap();
+                assert_eq!(
+                    b, tabs_focused[ix],
+                    "pinned TAB-{ix} bounds must stay identical on focus loss (separate_row={separate_row})"
+                );
+            }
+
+            // Refocus the pane and verify bounds remain identical.
+            pane.update_in(cx, |pane, window, cx| {
+                let fh = pane.focus_handle(cx);
+                window.focus(&fh, cx);
+            });
+            cx.run_until_parked();
+            for ix in 0..3 {
+                assert_eq!(tab_debug_bounds(cx, ix).unwrap(), tabs_focused[ix]);
+            }
+            assert_eq!(cx.debug_bounds("ICON-Plus").unwrap(), plus_focused);
+        };
+
+        // 1. Pinned-only with show_pinned_tabs_in_separate_row = true.
+        assert_pinned_only_stable(cx, true);
+
+        // 2. Pinned-only with show_pinned_tabs_in_separate_row = false.
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                let tab_bar = settings.tab_bar.get_or_insert_default();
+                tab_bar.show_pinned_tabs_in_separate_row = Some(false);
+            });
+        });
+        cx.run_until_parked();
+        assert_pinned_only_stable(cx, false);
+
+        // 3. Pinned + unpinned rows stay completely motionless on focus loss/refocus.
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                let tab_bar = settings.tab_bar.get_or_insert_default();
+                tab_bar.show_pinned_tabs_in_separate_row = Some(true);
+            });
+        });
+        add_labeled_item(&pane, "U0", false, cx);
+        add_labeled_item(&pane, "U1", false, cx);
+        cx.run_until_parked();
+
+        let plus_before = cx.debug_bounds("ICON-Plus").unwrap();
+        let bounds_before: Vec<gpui::Bounds<Pixels>> = (0..5)
+            .map(|ix| tab_debug_bounds(cx, ix).unwrap())
+            .collect();
+
+        right_panel.update_in(cx, |panel, window, cx| {
+            let fh = panel.focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+
+        let pane_focused = {
+            let pane = pane.clone();
+            cx.update(|window, app| pane.read(app).has_focus(window, app))
+        };
+        assert!(!pane_focused, "pane should no longer have focus");
+
+        assert_eq!(cx.debug_bounds("ICON-Plus").unwrap(), plus_before);
+        for ix in 0..5 {
+            assert_eq!(
+                tab_debug_bounds(cx, ix).unwrap(),
+                bounds_before[ix],
+                "TAB-{ix} must not shift when pane loses focus with pinned+unpinned rows"
+            );
+        }
+
+        // 4. Verify split menu button opens and dispatches SplitRight to the unfocused pane.
+        let split_bounds = cx
+            .debug_bounds("ICON-Split")
+            .expect("ICON-Split should stay rendered while pane is unfocused");
+        cx.simulate_click(split_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        let split_right_item = cx
+            .debug_bounds("MENU_ITEM-Split Right")
+            .expect("Split Right menu item should open from unfocused pane");
+        cx.simulate_click(split_right_item.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        let pane_count = workspace.read_with(cx, |ws, _| ws.center.panes().len());
+        assert_eq!(
+            pane_count, 2,
+            "clicking Split Right on an unfocused pane must split that pane"
+        );
     }
 
     mod property_test {
