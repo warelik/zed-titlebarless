@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Thu, 15 Oct 2026 00:00:00 +0000
-Subject: [PATCH 05/13] Preserve workspace groups and close consent
+Subject: [PATCH 05/14] Preserve workspace groups and close consent
 
 
 diff --git a/crates/component_preview/src/component_preview.rs b/crates/component_preview/src/component_preview.rs

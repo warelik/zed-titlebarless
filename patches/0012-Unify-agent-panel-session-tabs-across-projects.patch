@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: "github-actions[bot]"
  <41898282+github-actions[bot]@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 10:08:26 +0000
-Subject: [PATCH 12/13] Unify agent panel session tabs across projects
+Subject: [PATCH 12/14] Unify agent panel session tabs across projects
 
 
 diff --git a/assets/settings/default.json b/assets/settings/default.json

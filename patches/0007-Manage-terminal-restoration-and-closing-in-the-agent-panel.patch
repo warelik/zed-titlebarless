@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 11:03:26 +0300
-Subject: [PATCH 07/13] Manage terminal restoration and closing in the agent
+Subject: [PATCH 07/14] Manage terminal restoration and closing in the agent
  panel
 
 

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 22:14:51 +0000
-Subject: [PATCH 13/13] Size wrapped tab rows to equal grid columns
+Subject: [PATCH 13/14] Size wrapped tab rows to equal grid columns
 
 
 diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs

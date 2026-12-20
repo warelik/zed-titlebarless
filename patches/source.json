@@ -1581,6 +1581,10 @@
     ],
     [
       "workspace",
+      "test_tab_bar_pinned_only_grid_and_focus_stability"
+    ],
+    [
+      "workspace",
       "test_title_bar_to_status_bar_keeps_title_when_status_bar_hidden"
     ],
     [

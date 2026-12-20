@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 13:09:08 +0300
-Subject: [PATCH 04/13] Handle SSH authentication, reconnect and feedback
+Subject: [PATCH 04/14] Handle SSH authentication, reconnect and feedback
 
 
 diff --git a/crates/askpass/src/askpass.rs b/crates/askpass/src/askpass.rs
