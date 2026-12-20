@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: warelik <warelik@users.noreply.github.com>
 Date: Wed, 14 Oct 2026 10:36:47 +0300
-Subject: [PATCH 11/12] Protect worktree archive and restore checkpoints
+Subject: [PATCH 11/13] Protect worktree archive and restore checkpoints
 
 
 diff --git a/Cargo.lock b/Cargo.lock

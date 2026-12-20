@@ -1,0 +1,858 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: warelik <warelik@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:14:51 +0000
+Subject: [PATCH 13/13] Size wrapped tab rows to equal grid columns
+
+
+diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
+index c701905..d6712eb 100644
+--- a/crates/sidebar/src/sidebar_tests.rs
++++ b/crates/sidebar/src/sidebar_tests.rs
+@@ -28192,3 +28192,130 @@ async fn test_open_local_settings_and_files_keep_remote_session_tabs_and_active_
+     });
+     let _ = fs;
+ }
++
++#[gpui::test]
++async fn test_unified_agent_panel_tabs_fill_equal_grid_columns_without_filler_gap(
++    cx: &mut TestAppContext,
++) {
++    let project = init_test_project_with_agent_panel("/my-project", cx).await;
++    cx.update(|cx| {
++        let content = serde_json::json!({
++            "agent": {
++                "flexible": false,
++                "default_width": 460.0,
++                "dock": "right",
++                "threads_sidebar": {
++                    "in_agent_panel": true
++                }
++            },
++            "tabs": {
++                "min_width": 100.0,
++                "max_width": 110.0
++            },
++            "tab_bar": {
++                "max_tab_rows": 3,
++                "unpinned_tab_chips": true
++            }
++        })
++        .to_string();
++        SettingsStore::update_global(cx, |store, cx| {
++            store.set_user_settings(&content, cx).unwrap();
++        });
++    });
++
++    let (multi_workspace, cx) =
++        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
++    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
++
++    workspace.update_in(cx, |workspace, window, cx| {
++        workspace.open_panel::<AgentPanel>(window, cx);
++    });
++
++    save_n_test_threads(9, &project, cx).await;
++    sidebar.update(cx, |s, cx| s.update_entries(cx));
++    cx.run_until_parked();
++
++    let debug_bounds = |cx: &mut VisualTestContext, selector: String| -> Option<Bounds<Pixels>> {
++        let s: &'static str = Box::leak(selector.into_boxed_str());
++        cx.debug_bounds(s)
++    };
++
++    let tab_bounds: Vec<Bounds<Pixels>> = (0..9)
++        .map(|ix| {
++            debug_bounds(cx, format!("TAB-thread-tab-{ix}"))
++                .unwrap_or_else(|| panic!("TAB-thread-tab-{ix} should be rendered"))
++        })
++        .collect();
++
++    let mut rows: Vec<(Pixels, Vec<Bounds<Pixels>>)> = Vec::new();
++    for bounds in tab_bounds {
++        if let Some((_, row)) = rows
++            .iter_mut()
++            .find(|(y, _)| (*y - bounds.origin.y).abs() < px(1.))
++        {
++            row.push(bounds);
++        } else {
++            rows.push((bounds.origin.y, vec![bounds]));
++        }
++    }
++    assert_eq!(
++        rows.len(),
++        3,
++        "expected 9 session tabs to fill 3 rows (row0 full, row1 full of 4, row2 partial)"
++    );
++
++    // Row 0 fills all available space up to the controls border without leaving a gap.
++    let row0 = &rows[0].1;
++    assert!(!row0.is_empty());
++    let row0_expected_w = row0[0].size.width;
++    for bounds in row0 {
++        assert!(
++            (bounds.size.width - row0_expected_w).abs() < px(1.),
++            "row 0 chips must have equal grid widths"
++        );
++    }
++
++    // Row 1 spans the full panel content width (460px minus dock border = ~458px, > max_width 110px per chip, 0px filler gap).
++    let row1 = &rows[1].1;
++    assert_eq!(row1.len(), 4, "row 1 must hold 4 tabs in a 460px panel");
++    let row1_span = row1.last().unwrap().right() - row1.first().unwrap().left();
++    assert!(
++        row1_span >= px(457.) && row1_span <= px(460.),
++        "full row 1 must span the full ~460px panel width (minus dock border) without filler gap, got {row1_span:?}"
++    );
++    let expected_col_w = row1_span / 4.;
++    assert!(
++        expected_col_w > px(110.),
++        "expected grid column width ({expected_col_w:?}) to exceed max_width (110px)"
++    );
++    for bounds in row1 {
++        assert!(
++            (bounds.size.width - expected_col_w).abs() < px(1.),
++            "row 1 chip width ({:?}) must equal 1/4 grid column ({expected_col_w:?})",
++            bounds.size.width
++        );
++    }
++
++    // Partial row 2 aligns every chip to the exact same 1/4 column grid as row 1.
++    let row2 = &rows[2].1;
++    assert!(!row2.is_empty() && row2.len() < 4);
++    assert_eq!(row2[0].left(), row1[0].left());
++    for bounds in row2 {
++        assert!(
++            (bounds.size.width - expected_col_w).abs() < px(1.),
++            "partial row 2 chip width ({:?}) must match row 1 column width ({expected_col_w:?})",
++            bounds.size.width
++        );
++    }
++
++    // Row 0's right edge plus controls sits inside the 460px panel width and ends flush with row 0's last tab.
++    let plus_bounds = cx
++        .debug_bounds("ICON-Plus")
++        .expect("agent panel new-thread button should be rendered");
++    let row0_to_plus_gap = plus_bounds.left() - row0.last().unwrap().right();
++    assert!(
++        row0_to_plus_gap < px(20.),
++        "row 0 last chip should sit flush against the controls border without a 24px filler gap (gap={row0_to_plus_gap:?})"
++    );
++}
+diff --git a/crates/sidebar/src/thread_tabs.rs b/crates/sidebar/src/thread_tabs.rs
+index f3da373..6c613a4 100644
+--- a/crates/sidebar/src/thread_tabs.rs
++++ b/crates/sidebar/src/thread_tabs.rs
+@@ -19,6 +19,10 @@ pub(crate) struct ThreadTabsRow {
+     _observe_settings: gpui::Subscription,
+ }
+ 
++/// Wrapped unified session tab rows fill 100% of each row with equal `1 / capacity` grid
++/// columns (no trailing minimum filler gap; empty space on partial rows still drags the window).
++const AGENT_PANEL_TAB_FILLER_WIDTH: Pixels = px(0.);
++
+ impl ThreadTabsRow {
+     pub(crate) fn new(sidebar: &Entity<Sidebar>, cx: &mut Context<Self>) -> Self {
+         Self {
+@@ -46,10 +50,10 @@ impl ThreadTabsRow {
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> AnyElement {
+-        let make_filler = |id: ElementId, window: &mut Window, cx: &mut App| {
++        let make_filler = |id: ElementId, min_width: Pixels, window: &mut Window, cx: &mut App| {
+             let filler = div()
+                 .id(id)
+-                .min_w(ui::TAB_BAR_FILLER_MIN_WIDTH)
++                .min_w(min_width)
+                 .h(Tab::container_height(cx))
+                 .flex_grow_1()
+                 .child("");
+@@ -64,6 +68,11 @@ impl ThreadTabsRow {
+         let tab_settings = TabSettings::get(cx);
+         let can_wrap =
+             max_tab_rows > 1 && tab_settings.min_width.is_some() && tab_settings.max_width.is_some();
++        let filler_width = if can_wrap {
++            AGENT_PANEL_TAB_FILLER_WIDTH
++        } else {
++            ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size())
++        };
+ 
+         let last_row_start = row_ranges.last().map_or(0, |range| range.start);
+         let scroll_target = row.active_index.map(|index| (index, last_row_start));
+@@ -80,12 +89,9 @@ impl ThreadTabsRow {
+         }
+ 
+         let entity = cx.weak_entity();
+-        let capacity_widths = tab_settings.min_width.map(|min_width| {
+-            (
+-                min_width,
+-                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
+-            )
+-        });
++        let capacity_widths = tab_settings
++            .min_width
++            .map(|min_width| (min_width, filler_width));
+         let measure_full_width = {
+             let entity = entity.clone();
+             move |children_bounds: Vec<Bounds<Pixels>>, _: &mut Window, cx: &mut App| {
+@@ -145,7 +151,7 @@ impl ThreadTabsRow {
+         };
+ 
+         if !can_wrap {
+-            let filler = make_filler("tab_bar_filler".into(), window, cx);
++            let filler = make_filler("tab_bar_filler".into(), filler_width, window, cx);
+             let bar = TabBar::new("agent-panel-threads-tab-bar")
+                 .when_some(start_slot, |this, slot| this.start_child(slot))
+                 .end_children(end_slot)
+@@ -202,7 +208,7 @@ impl ThreadTabsRow {
+             } else {
+                 ("tab_bar_filler", row_ix).into()
+             };
+-            let filler = make_filler(filler_id, window, cx);
++            let filler = make_filler(filler_id, filler_width, window, cx);
+ 
+             let inner_row = h_flex()
+                 .id(row_id)
+@@ -513,7 +519,7 @@ impl Sidebar {
+     pub(crate) fn render_thread_tabs(
+         &mut self,
+         tab_rows: ui::TabRows,
+-        window: &mut Window,
++        _window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> (RenderedTabsRow, Vec<Range<usize>>) {
+         let tab_bar_settings = TabBarSettings::get_global(cx);
+@@ -530,7 +536,7 @@ impl Sidebar {
+             tab_rows.ranges(
+                 count,
+                 settings.min_width,
+-                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
++                AGENT_PANEL_TAB_FILLER_WIDTH,
+                 max_tab_rows,
+             )
+         } else {
+@@ -546,11 +552,12 @@ impl Sidebar {
+             .into_iter()
+             .enumerate()
+             .filter_map(|(index, item)| {
+-                let row_range = row_ranges
++                let (row_ix, row_range) = row_ranges
+                     .iter()
+-                    .find(|range| range.contains(&index))
+-                    .cloned()
+-                    .unwrap_or(0..count);
++                    .enumerate()
++                    .find(|(_, range)| range.contains(&index))
++                    .map(|(row_ix, range)| (row_ix, range.clone()))
++                    .unwrap_or((0, 0..count));
+                 let position = tab_position(
+                     index - row_range.start,
+                     row_range.len(),
+@@ -559,6 +566,15 @@ impl Sidebar {
+                         .map(|active| active - row_range.start),
+                 );
+                 let is_active = active_index == Some(index);
++                let row_width = if row_ix == 0 {
++                    tab_rows.first_row_width
++                } else {
++                    tab_rows.full_row_width.or(tab_rows.first_row_width)
++                };
++                let col_w = wrap_widths.filter(|_| can_wrap).and_then(|(min_w, _)| {
++                    ui::TabRows::column_width(row_width, min_w, AGENT_PANEL_TAB_FILLER_WIDTH)
++                });
++                let use_grid_column = col_w.is_some();
+                 let tab = match item.entry {
+                     ListEntry::Thread(thread) => Some(self.render_thread_tab(
+                         index,
+@@ -569,6 +585,7 @@ impl Sidebar {
+                         position,
+                         is_active,
+                         chip,
++                        use_grid_column,
+                         cx,
+                     )),
+                     ListEntry::Terminal(terminal) => Some(self.render_terminal_tab(
+@@ -580,12 +597,13 @@ impl Sidebar {
+                         position,
+                         is_active,
+                         chip,
++                        use_grid_column,
+                         cx,
+                     )),
+                     ListEntry::ProjectHeader { .. } => None,
+                 }?;
+                 Some(if let Some((min_w, max_w)) = wrap_widths.filter(|_| can_wrap) {
+-                    ui::TabRows::wrap_tab(tab, min_w, max_w).into_any_element()
++                    ui::TabRows::wrap_grid_tab(tab, min_w, max_w, col_w).into_any_element()
+                 } else {
+                     tab
+                 })
+@@ -626,6 +644,7 @@ impl Sidebar {
+         position: TabPosition,
+         is_active: bool,
+         chip: bool,
++        use_grid_column: bool,
+         cx: &mut Context<Self>,
+     ) -> AnyElement {
+         let settings = TabSettings::get(cx);
+@@ -736,8 +755,14 @@ impl Sidebar {
+             .close_side(settings.close_side)
+             .toggle_state(is_active)
+             .chip(chip)
+-            .min_width(settings.min_width)
+-            .max_width(settings.max_width)
++            .map(|tab| {
++                if use_grid_column {
++                    tab.full_width()
++                } else {
++                    tab.min_width(settings.min_width)
++                        .max_width(settings.max_width)
++                }
++            })
+             .on_click(cx.listener({
+                 let title = display_title.clone();
+                 move |this, event: &ClickEvent, window, cx| {
+@@ -827,6 +852,7 @@ impl Sidebar {
+         position: TabPosition,
+         is_active: bool,
+         chip: bool,
++        use_grid_column: bool,
+         cx: &mut Context<Self>,
+     ) -> AnyElement {
+         let settings = TabSettings::get(cx);
+@@ -890,8 +916,14 @@ impl Sidebar {
+             .close_side(settings.close_side)
+             .toggle_state(is_active)
+             .chip(chip)
+-            .min_width(settings.min_width)
+-            .max_width(settings.max_width)
++            .map(|tab| {
++                if use_grid_column {
++                    tab.full_width()
++                } else {
++                    tab.min_width(settings.min_width)
++                        .max_width(settings.max_width)
++                }
++            })
+             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                 if event.click_count() > 1 {
+                     this.start_renaming_entry(
+diff --git a/crates/ui/src/components/tab.rs b/crates/ui/src/components/tab.rs
+index 8b197a9..97232f1 100644
+--- a/crates/ui/src/components/tab.rs
++++ b/crates/ui/src/components/tab.rs
+@@ -110,6 +110,14 @@ impl Tab {
+         }
+         self
+     }
++
++    /// Stretches the tab across its outer grid-column wrapper while keeping slot sizes fixed
++    /// and truncating long titles.
++    pub fn full_width(mut self) -> Self {
++        self.div = self.div.w_full().min_w_0().overflow_hidden();
++        self.has_max_width = true;
++        self
++    }
+ }
+ 
+ impl InteractiveElement for Tab {
+@@ -239,6 +247,7 @@ impl RenderOnce for Tab {
+                     .group("")
+                     .relative()
+                     .h(Tab::content_height(cx))
++                    .when(self.has_max_width, |this| this.w_full().min_w_0())
+                     .px(DynamicSpacing::Base04.px(cx))
+                     .gap(DynamicSpacing::Base04.rems(cx))
+                     .text_color(text_color)
+diff --git a/crates/ui/src/components/tab_bar.rs b/crates/ui/src/components/tab_bar.rs
+index b659a44..05f19a6 100644
+--- a/crates/ui/src/components/tab_bar.rs
++++ b/crates/ui/src/components/tab_bar.rs
+@@ -66,37 +66,57 @@ pub struct TabRows {
+ impl TabRows {
+     pub const REMEASURE_EPSILON: Pixels = px(1.);
+ 
++    pub fn update_width(
++        stored: &mut Option<Pixels>,
++        measured: Option<Pixels>,
++        capacity_widths: Option<(Pixels, Pixels)>,
++    ) -> bool {
++        let Some(new) = measured.filter(|&width| width > px(0.)) else {
++            return false;
++        };
++        let changed = stored.is_none_or(|old| {
++            (old - new).abs() > TabRows::REMEASURE_EPSILON
++                || capacity_widths.is_some_and(|(min_tab_width, filler_width)| {
++                    tab_row_capacity(old, min_tab_width, filler_width)
++                        != tab_row_capacity(new, min_tab_width, filler_width)
++                })
++        });
++        if changed {
++            *stored = Some(new);
++        }
++        changed
++    }
++
+     pub fn update_widths(
+         &mut self,
+         first_row_width: Option<Pixels>,
+         full_row_width: Option<Pixels>,
+         capacity_widths: Option<(Pixels, Pixels)>,
+     ) -> bool {
+-        fn update(
+-            stored: &mut Option<Pixels>,
+-            measured: Option<Pixels>,
+-            capacity_widths: Option<(Pixels, Pixels)>,
+-        ) -> bool {
+-            let Some(new) = measured.filter(|&width| width > px(0.)) else {
+-                return false;
+-            };
+-            let changed = stored.is_none_or(|old| {
+-                (old - new).abs() > TabRows::REMEASURE_EPSILON
+-                    || capacity_widths.is_some_and(|(min_tab_width, filler_width)| {
+-                        tab_row_capacity(old, min_tab_width, filler_width)
+-                            != tab_row_capacity(new, min_tab_width, filler_width)
+-                    })
+-            });
+-            if changed {
+-                *stored = Some(new);
+-            }
+-            changed
+-        }
+-        let changed_first = update(&mut self.first_row_width, first_row_width, capacity_widths);
+-        let changed_full = update(&mut self.full_row_width, full_row_width, capacity_widths);
++        let changed_first =
++            Self::update_width(&mut self.first_row_width, first_row_width, capacity_widths);
++        let changed_full =
++            Self::update_width(&mut self.full_row_width, full_row_width, capacity_widths);
+         changed_first || changed_full
+     }
+ 
++    /// Returns the equal grid-column width `(row_width - filler_width) / capacity` for a row
++    /// of `min_width` tabs, so a full row of `capacity` tabs fills `row_width - filler_width`
++    /// with no leftover gap and a partial row aligns each tab to the same column grid.
++    pub fn column_width(
++        row_width: Option<Pixels>,
++        min_width: Pixels,
++        filler_width: Pixels,
++    ) -> Option<Pixels> {
++        let row_width = row_width.filter(|&w| w > px(0.))?;
++        if min_width <= px(0.) {
++            return None;
++        }
++        let cap = tab_row_capacity(row_width, min_width, filler_width);
++        let available = (row_width - filler_width).max(min_width);
++        Some((available / (cap as f32)).max(min_width))
++    }
++
+     pub fn ranges(
+         &self,
+         count: usize,
+@@ -134,6 +154,27 @@ impl TabRows {
+             .overflow_hidden()
+             .child(tab)
+     }
++
++    /// Wraps a rendered tab in a grid column of `column_width` (falling back to
++    /// `[min_width, fallback_max_width]` before row measurement), keeping `flex-shrink: 1` down
++    /// to `min_width` so an overflowing final row still compresses to `min_width` before scrolling.
++    pub fn wrap_grid_tab(
++        tab: AnyElement,
++        min_width: Pixels,
++        fallback_max_width: Pixels,
++        column_width: Option<Pixels>,
++    ) -> Div {
++        match column_width {
++            Some(col_w) => div()
++                .block()
++                .w(col_w)
++                .min_w(min_width)
++                .max_w(col_w)
++                .overflow_hidden()
++                .child(tab),
++            None => Self::wrap_tab(tab, min_width, fallback_max_width),
++        }
++    }
+ }
+ 
+ #[derive(IntoElement, RegisterComponent)]
+@@ -427,5 +468,29 @@ mod tests {
+             rows.ranges(7, Some(px(80.)), enlarged_filler_width, 3),
+             vec![0..2, 2..5, 5..7]
+         );
++
++        // 4. TabRows::column_width
++        assert_eq!(TabRows::column_width(None, px(100.), px(0.)), None);
++        assert_eq!(TabRows::column_width(Some(px(0.)), px(100.), px(0.)), None);
++        assert_eq!(
++            TabRows::column_width(Some(px(460.)), px(0.), px(0.)),
++            None
++        );
++        assert_eq!(
++            TabRows::column_width(Some(px(460.)), px(-10.), px(0.)),
++            None
++        );
++        assert_eq!(
++            TabRows::column_width(Some(px(460.)), px(100.), px(0.)),
++            Some(px(115.))
++        );
++        assert_eq!(
++            TabRows::column_width(Some(px(484.)), px(100.), filler_width),
++            Some(px(115.))
++        );
++        assert_eq!(
++            TabRows::column_width(Some(px(50.)), px(100.), filler_width),
++            Some(px(100.))
++        );
+     }
+ }
+diff --git a/crates/workspace/src/pane.rs b/crates/workspace/src/pane.rs
+index e261760..362fe80 100644
+--- a/crates/workspace/src/pane.rs
++++ b/crates/workspace/src/pane.rs
+@@ -450,6 +450,7 @@ pub struct Pane {
+     _subscriptions: Vec<Subscription>,
+     tab_bar_scroll_handle: ScrollHandle,
+     tab_rows: ui::TabRows,
++    pinned_tab_row_width: Option<Pixels>,
+     last_row_start_unpinned_ix: usize,
+     scrolled_to_unpinned_in_last_row: Option<(usize, usize)>,
+     /// This is set to true if a user scroll has occurred more recently than a system scroll
+@@ -613,6 +614,7 @@ impl Pane {
+             toolbar: cx.new(|_| Toolbar::new()),
+             tab_bar_scroll_handle: ScrollHandle::new(),
+             tab_rows: ui::TabRows::default(),
++            pinned_tab_row_width: None,
+             last_row_start_unpinned_ix: 0,
+             scrolled_to_unpinned_in_last_row: None,
+             suppress_scroll: false,
+@@ -2965,6 +2967,7 @@ impl Pane {
+         item: &dyn ItemHandle,
+         detail: usize,
+         is_chip: bool,
++        use_grid_column: bool,
+         tab_position: TabPosition,
+         focus_handle: &FocusHandle,
+         window: &mut Window,
+@@ -3037,8 +3040,14 @@ impl Pane {
+             })
+             .toggle_state(is_active)
+             .chip(is_chip)
+-            .min_width(settings.min_width)
+-            .max_width(settings.max_width)
++            .map(|tab| {
++                if use_grid_column {
++                    tab.full_width()
++                } else {
++                    tab.min_width(settings.min_width)
++                        .max_width(settings.max_width)
++                }
++            })
+             .on_click(cx.listener({
+                 let item_handle = item.boxed_clone();
+                 move |pane: &mut Self, event: &ClickEvent, window, cx| {
+@@ -3669,6 +3678,7 @@ impl Pane {
+         let use_separate_pinned_row =
+             use_separate_rows && self.pinned_tab_count > 0 && unpinned_count > 0;
+         let can_wrap = max_tab_rows > 1 && unpinned_count > 0 && wrap_widths.is_some();
++        let filler_width = ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size());
+         let row_ranges = if can_wrap {
+             let effective_tab_rows = if use_separate_pinned_row {
+                 let full_w = self
+@@ -3685,7 +3695,7 @@ impl Pane {
+             effective_tab_rows.ranges(
+                 unpinned_count,
+                 item_settings.min_width,
+-                ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()),
++                filler_width,
+                 max_tab_rows,
+             )
+         } else {
+@@ -3713,30 +3723,43 @@ impl Pane {
+             } else {
+                 unpinned_tab_chips
+             };
+-            let tab_position = if !can_wrap {
+-                self.tab_position_for_index(ix, 0, tab_count)
++            let (tab_position, grid_column_width) = if !can_wrap {
++                (self.tab_position_for_index(ix, 0, tab_count), None)
+             } else if ix < self.pinned_tab_count {
+                 if use_separate_pinned_row {
+-                    self.tab_position_for_index(ix, 0, self.pinned_tab_count)
++                    let col_w = wrap_widths.and_then(|(min_w, _)| {
++                        ui::TabRows::column_width(self.pinned_tab_row_width, min_w, filler_width)
++                    });
++                    (self.tab_position_for_index(ix, 0, self.pinned_tab_count), col_w)
+                 } else {
+                     let row_0_end =
+                         self.pinned_tab_count + row_ranges.first().map_or(0, |range| range.end);
+-                    self.tab_position_for_index(ix, 0, row_0_end)
++                    (self.tab_position_for_index(ix, 0, row_0_end), None)
+                 }
+             } else {
+                 let unpinned_ix = ix - self.pinned_tab_count;
+-                let row_range = row_ranges
++                let (row_ix, row_range) = row_ranges
+                     .iter()
+-                    .find(|range| range.contains(&unpinned_ix))
+-                    .cloned()
+-                    .unwrap_or(0..unpinned_count);
++                    .enumerate()
++                    .find(|(_, range)| range.contains(&unpinned_ix))
++                    .map(|(row_ix, range)| (row_ix, range.clone()))
++                    .unwrap_or((0, 0..unpinned_count));
+                 let row_start_ix = if row_range.start == 0 && !use_separate_pinned_row {
+                     0
+                 } else {
+                     self.pinned_tab_count + row_range.start
+                 };
+                 let row_end_ix = self.pinned_tab_count + row_range.end;
+-                self.tab_position_for_index(ix, row_start_ix, row_end_ix)
++                let row_width = if row_ix == 0 && !use_separate_pinned_row {
++                    self.tab_rows.first_row_width
++                } else {
++                    self.tab_rows
++                        .full_row_width
++                        .or(self.tab_rows.first_row_width)
++                };
++                let col_w = wrap_widths
++                    .and_then(|(min_w, _)| ui::TabRows::column_width(row_width, min_w, filler_width));
++                (self.tab_position_for_index(ix, row_start_ix, row_end_ix), col_w)
+             };
+             let tab = self
+                 .render_tab(
+@@ -3744,6 +3767,7 @@ impl Pane {
+                     &**item,
+                     detail,
+                     is_chip,
++                    grid_column_width.is_some(),
+                     tab_position,
+                     &focus_handle,
+                     window,
+@@ -3751,10 +3775,11 @@ impl Pane {
+                 )
+                 .into_any_element();
+             tab_items.push(
+-                if let Some((min_w, max_w)) =
+-                    wrap_widths.filter(|_| can_wrap && ix >= self.pinned_tab_count)
+-                {
+-                    ui::TabRows::wrap_tab(tab, min_w, max_w).into_any_element()
++                if let Some((min_w, max_w)) = wrap_widths.filter(|_| {
++                    can_wrap && (ix >= self.pinned_tab_count || use_separate_pinned_row)
++                }) {
++                    ui::TabRows::wrap_grid_tab(tab, min_w, max_w, grid_column_width)
++                        .into_any_element()
+                 } else {
+                     tab
+                 },
+@@ -3902,14 +3927,26 @@ impl Pane {
+ 
+         if use_separate_pinned_row {
+             let (nav_back, nav_fwd) = nav_buttons.take().unwrap();
+-            let pinned_tab_bar = self
+-                .configure_tab_bar_start(
+-                    TabBar::new("pinned_tab_bar"),
+-                    nav_back,
+-                    nav_fwd,
+-                    window,
+-                    cx,
+-                )
++            let entity = cx.entity().downgrade();
++            let filler_width = ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size());
++            let pinned_row = div()
++                .w_full()
++                .overflow_x_hidden()
++                .on_children_prepainted(move |children_bounds, _, cx| {
++                    if let Some(pinned_w) = children_bounds.first().map(|b| b.size.width) {
++                        if let Some(pane) = entity.upgrade() {
++                            pane.update(cx, |pane, cx| {
++                                if ui::TabRows::update_width(
++                                    &mut pane.pinned_tab_row_width,
++                                    Some(pinned_w),
++                                    Some((min_tab_width, filler_width)),
++                                ) {
++                                    Self::notify_wrapped_tabs_after_prepaint(cx);
++                                }
++                            });
++                        }
++                    }
++                })
+                 .child(
+                     h_flex()
+                         .id("pinned_tabs_row")
+@@ -3919,6 +3956,15 @@ impl Pane {
+                         .children(pinned_tabs)
+                         .child(self.render_pinned_tab_bar_drop_target(window, cx)),
+                 );
++            let pinned_tab_bar = self
++                .configure_tab_bar_start(
++                    TabBar::new("pinned_tab_bar"),
++                    nav_back,
++                    nav_fwd,
++                    window,
++                    cx,
++                )
++                .child(pinned_row);
+             rows.push(pinned_tab_bar.into_any_element());
+ 
+             for (row_ix, range) in row_ranges.into_iter().enumerate() {
+@@ -10395,25 +10441,27 @@ mod tests {
+         let cap2 = ui::tab_row_capacity(full_w, px(30.), filler_width);
+         assert_eq!(cap2, 6);
+ 
+-        // Add tabs so Row 1 has `cap1` tabs and Row 2 has 2 tabs (which fit at natural width ~44px in 220px).
++        // Add tabs so Row 1 has `cap1` tabs and Row 2 has 2 tabs.
+         for ix in 1..(cap1 + 2) {
+             add_labeled_item(&pane, &ix.to_string(), false, cx);
+         }
+         cx.run_until_parked();
+ 
++        let expected_col_w =
++            ui::TabRows::column_width(Some(full_w), px(30.), filler_width).unwrap();
+         let row1_y = cx.debug_bounds("TAB-0").unwrap().origin.y;
+         let row2_first_bounds =
+             tab_debug_bounds(cx, cap1).expect("first tab in row 2 should be rendered");
+         let row2_y = row2_first_bounds.origin.y;
+         assert!(row2_y > row1_y, "tabs should wrap onto row 2");
+         assert!(
+-            (row2_first_bounds.size.width - natural_width).abs() < px(1.),
+-            "tabs in non-full row 2 ({:?}) should keep their natural width ({natural_width:?})",
++            (row2_first_bounds.size.width - expected_col_w).abs() < px(1.),
++            "tabs in non-full row 2 ({:?}) should use the 1/capacity grid column width ({expected_col_w:?})",
+             row2_first_bounds.size.width
+         );
+ 
+-        // Fill Row 2 to its capacity `cap2 = 6` (6 * 44 + 24 = 288 > 220 >= 6 * 30 + 24 = 204),
+-        // so tabs in Row 2 shrink below natural_width but never below min_width (30px).
++        // Fill Row 2 to its capacity `cap2 = 6`, so every tab occupies `1 / cap2` of
++        // `full_w - filler_width` (leaving only the drop-target filler at the right edge).
+         for ix in (cap1 + 2)..(cap1 + cap2) {
+             add_labeled_item(&pane, &ix.to_string(), false, cx);
+         }
+@@ -10424,9 +10472,9 @@ mod tests {
+                 .unwrap_or_else(|| panic!("TAB-{ix} should be rendered in row 2"));
+             assert_eq!(bounds.origin.y, row2_y, "TAB-{ix} should remain in row 2");
+             assert!(
+-                bounds.size.width < natural_width - px(1.)
++                (bounds.size.width - expected_col_w).abs() < px(1.)
+                     && bounds.size.width >= px(30.) - px(0.5),
+-                "TAB-{ix} in full row 2 should shrink below natural width ({natural_width:?}) and >= min_width (30px), got {:?}",
++                "TAB-{ix} in full row 2 should match grid column width ({expected_col_w:?}) and >= min_width (30px), got {:?}",
+                 bounds.size.width
+             );
+         }
+@@ -10742,6 +10790,101 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    async fn test_tab_bar_max_tab_rows_equal_grid_columns_and_separate_pinned_row(
++        cx: &mut TestAppContext,
++    ) {
++        init_test(cx);
++        let fs = FakeFs::new(cx.executor());
++        let project = Project::test(fs, None, cx).await;
++        let (workspace, cx) =
++            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
++        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
++
++        // With window width 484px and filler 24px, available width is 460px -> cap = 4 at min_width 100px,
++        // giving column width 115px (exceeding max_width 110px to confirm grid sizing is not capped).
++        cx.simulate_resize(size(px(484.), px(300.)));
++        cx.update_global(|store: &mut SettingsStore, cx| {
++            store.update_user_settings(cx, |settings| {
++                let tab_bar = settings.tab_bar.get_or_insert_default();
++                tab_bar.max_tab_rows = Some(3);
++                tab_bar.show_pinned_tabs_in_separate_row = Some(true);
++                tab_bar.pinned_tab_chips = Some(true);
++                tab_bar.unpinned_tab_chips = Some(true);
++                let tabs = settings.tabs.get_or_insert_default();
++                tabs.min_width = Some(100.0.into());
++                tabs.max_width = Some(110.0.into());
++            });
++        });
++
++        for label in ["P0", "P1", "U0", "U1", "U2", "U3", "U4"] {
++            add_labeled_item(&pane, label, false, cx);
++        }
++        pane.update_in(cx, |pane, window, cx| {
++            pane.pin_tab_at(0, window, cx);
++            pane.pin_tab_at(1, window, cx);
++        });
++        cx.run_until_parked();
++
++        let (full_w, pinned_w) = pane.read_with(cx, |pane, _| {
++            (
++                pane.tab_rows
++                    .full_row_width
++                    .expect("full_row_width should be measured"),
++                pane.pinned_tab_row_width
++                    .expect("pinned_tab_row_width should be measured"),
++            )
++        });
++        let filler_width =
++            cx.update(|window, _| ui::TAB_BAR_FILLER_MIN_WIDTH.to_pixels(window.rem_size()));
++        let unpinned_col_w =
++            ui::TabRows::column_width(Some(full_w), px(100.), filler_width).unwrap();
++        let pinned_col_w =
++            ui::TabRows::column_width(Some(pinned_w), px(100.), filler_width).unwrap();
++
++        assert!(
++            unpinned_col_w > px(110.),
++            "expected unpinned column width ({unpinned_col_w:?}) to exceed max_width (110px)"
++        );
++
++        // Full unpinned row 0 (U0..U3) fills full_w - filler_width with equal columns.
++        let u0 = cx.debug_bounds("TAB-2").unwrap();
++        let u3 = cx.debug_bounds("TAB-5").unwrap();
++        for ix in 2..=5 {
++            let b = tab_debug_bounds(cx, ix).unwrap();
++            assert_eq!(b.origin.y, u0.origin.y);
++            assert!(
++                (b.size.width - unpinned_col_w).abs() < px(1.),
++                "TAB-{ix} width ({:?}) should equal unpinned column width ({unpinned_col_w:?})",
++                b.size.width
++            );
++        }
++        assert!(
++            ((u3.right() - u0.left()) - (full_w - filler_width)).abs() < px(2.),
++            "full unpinned row should fill full_w - filler_width"
++        );
++
++        // Partial unpinned row 1 (U4) keeps the same 1/capacity column width aligned with column 0.
++        let u4 = cx.debug_bounds("TAB-6").unwrap();
++        assert!(u4.origin.y > u0.origin.y);
++        assert_eq!(u4.left(), u0.left());
++        assert!(
++            (u4.size.width - unpinned_col_w).abs() < px(1.),
++            "partial row tab U4 width ({:?}) should match column width ({unpinned_col_w:?})",
++            u4.size.width
++        );
++
++        // Separate pinned row sizes P0 and P1 to 1/capacity of pinned_tab_row_width.
++        for ix in 0..=1 {
++            let b = tab_debug_bounds(cx, ix).unwrap();
++            assert!(
++                (b.size.width - pinned_col_w).abs() < px(1.),
++                "pinned TAB-{ix} width ({:?}) should match pinned column width ({pinned_col_w:?})",
++                b.size.width
++            );
++        }
++    }
++
+     mod property_test {
+         use super::*;
+         use proptest::prelude::*;
+diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
+index a85f867..1fb82c1 100644
+--- a/docs/src/reference/all-settings.md
++++ b/docs/src/reference/all-settings.md
+@@ -2119,7 +2119,7 @@ configured in JSON:
+ 
+ ### Maximum Tab Rows
+ 
+-- Description: Maximum number of rows for unpinned editor and terminal tabs (and the agent panel's unified session tab strip when `agent.threads_sidebar.in_agent_panel` is enabled). Wrapping is active only when both `tabs.min_width` and `tabs.max_width` are set; tabs fill up to `max_tab_rows` rows at `min_width` before the last row scrolls horizontally. A separate pinned row does not count toward this limit. `0` behaves as `1`.
++- Description: Maximum number of rows for unpinned editor and terminal tabs (and the agent panel's unified session tab strip when `agent.threads_sidebar.in_agent_panel` is enabled). Wrapping is active only when both `tabs.min_width` and `tabs.max_width` are set; each row divides its available width into equal `1 / capacity` grid columns (including a separate pinned editor tab row, and with no trailing minimum filler gap in the agent panel) before the last row compresses to `min_width` and scrolls horizontally. A separate pinned row does not count toward this limit. `0` behaves as `1`.
+ - Setting: `max_tab_rows`
+ - Default: `1`
+ 

@@ -1365,6 +1365,10 @@
     ],
     [
       "sidebar",
+      "test_unified_agent_panel_tabs_fill_equal_grid_columns_without_filler_gap"
+    ],
+    [
+      "sidebar",
       "test_unified_agent_panel_tabs_span_all_projects_in_group_order"
     ],
     [
@@ -1558,6 +1562,10 @@
     [
       "workspace",
       "test_tab_bar_max_tab_rows_drop_in_row_empty_space"
+    ],
+    [
+      "workspace",
+      "test_tab_bar_max_tab_rows_equal_grid_columns_and_separate_pinned_row"
     ],
     [
       "workspace",
